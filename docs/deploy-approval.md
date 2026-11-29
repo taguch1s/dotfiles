@@ -46,7 +46,7 @@ dev（監督役）: dev-infra-viewer でビルドの結果・ジョブの image�
 
 - 単位: 1 つのビルド ID = 1 つの対象（トリガー 1 つ）× 1 つの commit SHA。tag 名は識別に使いません（tag を消して別の commit に付け直すと、同じ tag 名で SHA の違うビルドが並ぶため）。
 - 承認の根拠は Console のビルドの画面に出る SHA です。chat の【確認】は案内にすぎません（dev のエージェントが書くので、ずれて書かれうる）。ユーザーは Console の SHA が【確認】の SHA と同じことを確かめてから Approve します。
-- 対象（ジョブ・イメージの置き場・設定ファイルの object・tag の形）は、トリガーのインラインの手順と deploy SA の権限で固定されます。対象を変えるには admin の `--apply` が要ります。`--apply` は付与を足すだけで外さないので、定義から外した対象・ジョブ・SA・image・object への古い付与は残ります。admin で手で外します（下の「止め方」の「全部消す」と同じコマンドを、外したものに使う）。
+- 対象（ジョブ・イメージの置き場・設定ファイルの object・tag の形）は、トリガーのインラインの手順と deploy SA の権限で固定されます。対象を変えるには admin の `--apply` が要ります。`--apply` は付与を足すだけで外さないので、定義から外した対象・ジョブ・SA・image・object への古い付与は残ります。admin で手で外します（下の「止め方」の「定義から一部だけ外したときの古い付与を外す」と「全部消す」）。
 - ビルドは tag を push した commit 1 つだけを checkout します。イメージの tag は `$COMMIT_SHA` です。承認した後に tag を付け替えても、そのビルドの commit は変わりません。
 - 承認できるのは、ビルドの作成から 2 か月までです。ほかに承認待ちのビルドがあれば、監督役は【確認】に並べて書きます（要らないものはユーザーが Console で Reject します）。
 - 記録: 承認者・時刻・コメントはビルドに残ります（`gcloud builds describe` の `approval`）。ビルドのログは Cloud Logging（`CLOUD_LOGGING_ONLY`）。監督役は判断記録に、ビルド ID・commit・結果を 1 件残します。
@@ -211,6 +211,25 @@ gcloud projects remove-iam-policy-binding first-impression-490413 \
   ```
 
 - 全部消す（admin）: トリガー（`gcloud builds triggers delete <対象名> --region=asia-northeast1`）、deploy SA（`gcloud iam service-accounts delete prod-deployer-<対象名>@…`）、カスタムロール（`gcloud iam roles delete deployJobImage --project=first-impression-490413`、`deployConfigObject` も）。
+- 定義から一部だけ外したときの古い付与を外す（admin）: 対象を残したまま、ジョブを外す・`runtime_sa`・`image`・`config_dest` を変えたときは、deploy SA を消せないので、外したものの付与だけを外します。`<member>` は `serviceAccount:prod-deployer-<対象名>@first-impression-490413.iam.gserviceaccount.com` です。
+
+  ```bash
+  # 外したジョブ
+  gcloud run jobs remove-iam-policy-binding <ジョブ> --region=asia-northeast1 --project=first-impression-490413 \
+    --member=<member> --role=projects/first-impression-490413/roles/deployJobImage
+  # 前の runtime_sa
+  gcloud iam service-accounts remove-iam-policy-binding <前の runtime_sa> --project=first-impression-490413 \
+    --member=<member> --role=roles/iam.serviceAccountUser
+  # 前の image のリポジトリ（ほかの対象が同じリポジトリを使っていても、付与は対象ごとの SA なので外してよい）
+  gcloud artifacts repositories remove-iam-policy-binding <前のリポジトリ> --location=asia-northeast1 --project=first-impression-490413 \
+    --member=<member> --role=roles/artifactregistry.writer
+  # 前の config_dest（条件つきの付与なので、付けたときと同じ条件を渡す）
+  gcloud storage buckets remove-iam-policy-binding gs://<前のバケット> --project=first-impression-490413 \
+    --member=<member> --role=projects/first-impression-490413/roles/deployConfigObject \
+    --condition='expression=resource.name == "projects/_/buckets/<前のバケット>/objects/<前の object>",title=deploy-config-<対象名>'
+  ```
+
+  対象ごと外すときは、上の「全部消す」でその対象のトリガーと deploy SA を消します（SA を消すと、その SA への付与は効かなくなります）。
 
 dev に deploy SA の資格情報が無いことは、`wsl/dev/verify-dev-boundary.sh` が確かめます（どの gcloud の設定・`~/.config` の下の鍵のファイルにも `prod-deployer-*` があれば NG）。
 
