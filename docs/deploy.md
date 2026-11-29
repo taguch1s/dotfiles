@@ -54,6 +54,7 @@ gcloud scheduler jobs describe <ジョブ> --location=asia-northeast1 --format='
 | カスタムロール `devDeployer`（`storage.buckets.list`） | project | `gcloud builds submit` が source のバケットの持ち主を一覧で確かめる |
 | `roles/iam.serviceAccountUser`（actAs） | SA 単位: `mlbot-bot`・`mlbot-fetch`（ジョブと Scheduler の実行 SA）、`mlbot-builder`（ビルド用 SA） | ジョブ・Scheduler のジョブの実行 SA の指定と、`builds submit --service-account` |
 | カスタムロール `devDeployerSource`（`storage.buckets.get`・`storage.objects.create`・`get`・`list`） | バケット `gs://first-impression-490413_cloudbuild` | `gcloud builds submit` の source の upload |
+| `roles/artifactregistry.reader` | Artifact Registry のリポジトリ単位: `mlbot`（`asia-northeast1`）だけ。project には付けない | `gcloud run jobs deploy` でジョブの image を更新すると、Cloud Run は呼び出し元に image の読み取り（`artifactregistry.repositories.downloadArtifacts`）を求める（実機で確認、2026-11-30。無いと `schedule` が `PERMISSION_DENIED` で失敗した） |
 | カスタムロール `devDeployerConfigObject`（`storage.objects.create`・`delete`）+ IAM 条件 `resource.name == "projects/_/buckets/mlbot-data-first-impression-490413/objects/<object>"` | バケット `gs://mlbot-data-first-impression-490413`、object `nursery/live/nursery.toml` だけ | 設定ファイルの置き直し（上書きには delete が要る）。条件は均一なバケットレベルのアクセス制御のバケットでだけ使えるので、違えば dry-run も止まる（バケット全体の付与には切り替えない。D-20261130-0142-3） |
 
 持たせないもの（スクリプトの `forbidden_permission`・`forbidden_roles`。付けるロールの中身を毎回 `gcloud iam roles describe` で読み、入っていれば止まる）:
@@ -66,7 +67,7 @@ gcloud scheduler jobs describe <ジョブ> --location=asia-northeast1 --format='
 
 | 場面 | 起こせること |
 | --- | --- |
-| dev から（`dev-deployer` の鍵で、OK の有無にかかわらず） | project の Cloud Run のジョブ・サービスの作成・変更・削除・実行（実行 SA は actAs のある 3 つか、actAs の要らない SA）、動いているジョブのコンテナへの接続（`roles/run.developer` の `run.jobs.sshRead`・`sshRoot`。Secret を環境変数に持つジョブを含む）、全 Scheduler のジョブ、ビルドの作成、ログの読み取り、上の設定ファイルの上書き・削除 |
+| dev から（`dev-deployer` の鍵で、OK の有無にかかわらず） | project の Cloud Run のジョブ・サービスの作成・変更・削除・実行（実行 SA は actAs のある 3 つか、actAs の要らない SA）、動いているジョブのコンテナへの接続（`roles/run.developer` の `run.jobs.sshRead`・`sshRoot`。Secret を環境変数に持つジョブを含む）、全 Scheduler のジョブ、ビルドの作成、ログの読み取り、上の設定ファイルの上書き・削除、Artifact Registry のリポジトリ `mlbot` の image の読み取り（取り出しを含む） |
 | deploy したコード（ジョブが動いたとき） | 実行 SA（`mlbot-bot`・`mlbot-fetch`・`mlbot-builder`）の権限すべて（Secret の値を読むこと、データのバケットの読み書きを含む）。今の admin での deploy と同じ |
 | `--service-account` なしのビルド | 既定のビルド SA の権限。2026-11-30 の dev の dry-run では既定のビルド SA が Compute Engine の既定の SA（`<project 番号>-compute@developer.gserviceaccount.com`）で、これが `roles/editor` を持っていれば、dev から editor 相当まで届く（actAs が要るかは一次情報で確定できなかった。D-20261130-0142） |
 
@@ -77,7 +78,8 @@ gcloud scheduler jobs describe <ジョブ> --location=asia-northeast1 --format='
 
 - fetch の `deploy`（`deploy/fetch/cloudrun.sh` の `gcloud run jobs add-iam-policy-binding … --role roles/run.invoker`）は `run.jobs.setIamPolicy` が要るので、`dev-deployer` では失敗します。今は admin から実行します。後続: mlbot-dev でその行を `setup` へ移す（D-20261130-0142-2）。
 - `mlbot-builder` は admin の `cloudrun.sh setup` が作ります。無いうちは、スクリプトはその actAs を飛ばします（setup の後に `--apply` をやり直す）。それまで dev から `image` はできません。
-- 実機で確かめること: `BROKER=bitflyer` のジョブの `--set-secrets` で、deploy する主体に Secret の参照の権限が要らないこと（値を読むのは実行 SA）。`gcloud storage cp` の上書きが `storage.objects.get` を求めないこと。求められたら、足す権限を監督役に相談する（IAM の変更・Secret の値は足さない）。
+- 実機で確かめたこと（2026-11-30）: `image` の `gcloud builds submit` は、上の source のバケットの権限（`devDeployer`・`devDeployerSource`）で足りた。`schedule` の `gcloud run jobs deploy` は image の読み取りが足りずに失敗したので、リポジトリ `mlbot` だけに `roles/artifactregistry.reader` を足した（D-20261130-0234）。
+- 実機でまだ確かめていないこと: `BROKER=bitflyer` のジョブの `--set-secrets` で、deploy する主体に Secret の参照の権限が要らないこと（値を読むのは実行 SA）。`gcloud storage cp` の上書きが `storage.objects.get` を求めないこと。求められたら、足す権限を監督役に相談する（IAM の変更・Secret の値は足さない）。
 
 ## 最初の 1 回（ユーザー、admin）
 
@@ -88,7 +90,7 @@ git -C ~/dotfiles pull --ff-only
 bash ~/dotfiles/wsl/admin/setup-dev-deployer-gcp.sh
 ```
 
-dry-run の表示で、「付けない権限は入っていない」と、`(dry-run) gcloud …` の行が SA の作成・カスタムロール 3 つ・project の付与 6 件・actAs 3 件・バケットの付与 2 件・鍵の作成だけであることを確かめます。`remove-iam-policy-binding` があれば、外してよい付与かを確かめます。
+dry-run の表示で、「付けない権限は入っていない」と、`(dry-run) gcloud …` の行が SA の作成・カスタムロール 3 つ・project の付与 6 件・actAs 3 件・バケットの付与 2 件・Artifact Registry のリポジトリ `mlbot` への付与 1 件・鍵の作成だけであることを確かめます。`remove-iam-policy-binding` があれば、外してよい付与かを確かめます。
 
 ```bash
 bash ~/dotfiles/wsl/admin/setup-dev-deployer-gcp.sh --apply

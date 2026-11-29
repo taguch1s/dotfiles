@@ -99,7 +99,7 @@ run_setup() {
   out="$(HOME="$home" PATH="$fixture/bin:$PATH" FAKE_LOG="$log" FAKE_STATE="$state" \
     DOTFILES_ROLE_FILE="$role_file" DEV_INFRA_SETUP_RETRY_SLEEP=0 bash "$script" "$@" 2>&1)" || status=$?
 }
-mutating='^(services enable|iam service-accounts (create|delete|add-iam-policy-binding|keys create|keys delete|keys disable)|iam roles (create|update|undelete|delete)|projects (add|remove)-iam-policy-binding|projects set-iam-policy|storage buckets add-iam-policy-binding)'
+mutating='^(services enable|iam service-accounts (create|delete|add-iam-policy-binding|keys create|keys delete|keys disable)|iam roles (create|update|undelete|delete)|projects (add|remove)-iam-policy-binding|projects set-iam-policy|storage buckets add-iam-policy-binding|artifacts repositories (add|remove)-iam-policy-binding)'
 called() { grep -qE -- "$1" "$log"; }
 not_called() { ! grep -qE -- "$1" "$log"; }
 out_has() { grep -qF -- "$1" <<<"$out"; }
@@ -109,6 +109,7 @@ sa=dev-deployer@$project.iam.gserviceaccount.com
 member=serviceAccount:$sa
 roles=(roles/run.developer roles/cloudscheduler.admin roles/cloudbuild.builds.editor roles/logging.viewer
   roles/serviceusage.serviceUsageConsumer "projects/$project/roles/devDeployer")
+ar_binding="artifacts repositories add-iam-policy-binding mlbot --location asia-northeast1 --project $project --member=$member --role=roles/artifactregistry.reader --format=none"
 config_condition='--condition=expression=resource.name == "projects/_/buckets/mlbot-data-first-impression-490413/objects/nursery/live/nursery.toml",title=dev-deployer-config'
 
 # 1. dry-run: 変更系を呼ばず、SA・ロール・actAs・バケットの付与・鍵の場所・外す付与を表示する
@@ -126,7 +127,10 @@ for id in mlbot-bot mlbot-fetch mlbot-builder; do
 done
 check 'dry-run は source のバケットの付与を表示する' out_has "(dry-run) gcloud storage buckets add-iam-policy-binding gs://${project}_cloudbuild --project $project --member=$member --role=projects/$project/roles/devDeployerSource"
 check 'dry-run は設定ファイルの付与を object の条件つきで表示する' out_has "$config_condition"
+check 'dry-run は Artifact Registry のリポジトリ mlbot だけへの読み取りの付与を表示する' out_has "(dry-run) gcloud $ar_binding"
+check 'dry-run は artifactregistry.reader を project に付けない' bash -c '! grep -qF -- "projects add-iam-policy-binding first-impression-490413 --member=serviceAccount:dev-deployer@first-impression-490413.iam.gserviceaccount.com --role=roles/artifactregistry.reader" <<<"$1"' _ "$out"
 check 'dry-run は既定のロールの中身を確かめる' out_has 'roles/run.developer: 2 個の権限。付けない権限は入っていない'
+check 'dry-run は artifactregistry.reader の中身を確かめる' out_has 'roles/artifactregistry.reader: 2 個の権限。付けない権限は入っていない'
 check 'serviceAccountUser の actAs は止めない' out_has 'roles/iam.serviceAccountUser: 3 個の権限。付けない権限は入っていない'
 check 'dry-run は一覧にない付与を外すと表示する' out_has "(dry-run) gcloud projects remove-iam-policy-binding $project --member=$member --role=roles/storage.objectViewer --all"
 check 'dry-run は member が完全に同じでない付与（deleted:…）を外さない' bash -c '! grep -qF -- "--role=roles/editor" <<<"$1"' _ "$out"
@@ -145,6 +149,7 @@ for role in "${roles[@]}"; do
 done
 check '付与の失敗（SA の伝わり待ち）をやり直す' test "$(grep -c 'roles/run.developer --condition=None' "$log")" -eq 2
 check '設定ファイルの付与を条件つきで付ける' called 'objects/nursery/live/nursery.toml",title=dev-deployer-config'
+check 'Artifact Registry のリポジトリ mlbot に読み取りを付ける' called "^$ar_binding\$"
 check '一覧にない付与を外す' called "^projects remove-iam-policy-binding $project --member=$member --role=roles/storage.objectViewer --all --quiet --format=none\$"
 check '鍵を作る' called "^iam service-accounts keys create $home/.config/dev-deployer/gcp-deployer-key.json.partial --iam-account=$sa --project $project\$"
 check '鍵は 0600' test "$(stat -c %a "$home/.config/dev-deployer/gcp-deployer-key.json")" = 600
@@ -152,8 +157,8 @@ check '鍵のディレクトリは 0700' test "$(stat -c %a "$home/.config/dev-d
 sed -n 's/^  (dry-run) //p' <<<"$dry_out" | sed "s#$fixture/case1/home#HOME#" >"$fixture/dry.txt"
 sed -n 's/^  +   //p' <<<"$out" | sed "s#$fixture/case$case_no/home#HOME#; s#gcp-deployer-key.json.partial#gcp-deployer-key.json#" \
   | awk '!seen[$0]++' >"$fixture/apply.txt"
-# SA・カスタムロール 3・project の付与 6・外す付与 1・actAs 3・バケット 2・鍵 1
-check 'dry-run の表示に変更系のコマンドがある（17 件）' test "$(wc -l <"$fixture/dry.txt")" -eq 17
+# SA・カスタムロール 3・project の付与 6・外す付与 1・actAs 3・バケット 2・Artifact Registry 1・鍵 1
+check 'dry-run の表示に変更系のコマンドがある（18 件）' test "$(wc -l <"$fixture/dry.txt")" -eq 18
 check 'dry-run の表示と --apply の呼び出しが同じ' diff "$fixture/dry.txt" "$fixture/apply.txt"
 
 # 3. --apply（すべてある状態、既定のビルド SA が mlbot-builder）: 作り直さない。ロールの権限だけ定義にそろえる
@@ -194,6 +199,10 @@ for perm in secretmanager.versions.access iam.serviceAccountKeys.create iam.serv
 done
 run_setup "bad=iam.serviceAccountUser:iam.serviceAccounts.getAccessToken" --
 check 'serviceAccountUser に actAs 以外の iam があれば止まる' test "$status" -ne 0
+run_setup "bad=artifactregistry.reader:artifactregistry.repositories.setIamPolicy" -- --apply
+check 'artifactregistry.reader に付けない権限があれば --apply は止まる' test "$status" -ne 0
+check 'artifactregistry.reader に付けない権限があれば変更系を呼ばない' not_called "$mutating"
+check 'artifactregistry.reader に付けない権限があれば理由を表示する' out_has 'roles/artifactregistry.reader: 付けない権限が入っている: artifactregistry.repositories.setIamPolicy'
 run_setup roles-unreadable -- --apply
 check '既定のロールの中身を読めなければ --apply は止まる' test "$status" -ne 0
 check '既定のロールの中身を読めなければ変更系を呼ばない' not_called "$mutating"
@@ -217,6 +226,11 @@ for role in roles/owner roles/editor roles/run.admin roles/storage.objectAdmin r
   check "一覧に $role があれば止まる" test "$status" -ne 0
   check "一覧に $role があれば gcloud を呼ばない" test ! -s "$log"
 done
+copy="$(mutate_script role-ar-owner 's#^ar_role="roles/artifactregistry.reader"$#ar_role="roles/owner"#')"
+grep -qx 'ar_role="roles/owner"' "$copy" || ng '写しの ar_role を roles/owner にできなかった'
+run_setup "script=$copy" --
+check 'Artifact Registry のロールが付けないロールなら止まる' test "$status" -ne 0
+check 'Artifact Registry のロールが付けないロールなら gcloud を呼ばない' test ! -s "$log"
 for perm in secretmanager.versions.access iam.serviceAccountKeys.create iam.serviceAccounts.actAs storage.buckets.setIamPolicy \
   storage.objects.setIamPolicy resourcemanager.projects.setIamPolicy; do
   copy="$(mutate_script "perm-$perm" "s#^project_custom_permissions=(storage.buckets.list)\$#project_custom_permissions=(storage.buckets.list $perm)#")"

@@ -81,6 +81,12 @@ config_objects=(nursery/live/nursery.toml)
 config_custom_role="devDeployerConfigObject"
 config_custom_permissions=(storage.objects.create storage.objects.delete)
 
+# ジョブの image を置く Artifact Registry のリポジトリ（リポジトリ単位の付与。project には付けない）。
+# gcloud run jobs deploy で image を更新すると、Cloud Run は呼び出し元に image の読み取りを求める（実機で確認、2026-11-30）。
+ar_repository="mlbot"
+ar_location="asia-northeast1"
+ar_role="roles/artifactregistry.reader"
+
 build_sa_email="mlbot-builder@${project}.iam.gserviceaccount.com"
 
 # 付けないロール（docs/deploy.md の「dev-deployer に持たせないもの」）。
@@ -108,7 +114,7 @@ forbidden_permission() {
 # 定義そのものを先に確かめる（一覧に付けない権限・ロールが入っていたら、何もせずに止める）。
 self_check() {
   local role f perm bad=0
-  for role in "${project_roles[@]}" "$act_as_role"; do
+  for role in "${project_roles[@]}" "$act_as_role" "$ar_role"; do
     if [[ "$role" != roles/* && "$role" != "projects/${project}/roles/${project_custom_role}" ]]; then
       printf 'setup-dev-deployer-gcp: 既定のロールでも devDeployer でもないロールが一覧にある: %s\n' "$role" >&2
       bad=1
@@ -188,7 +194,7 @@ printf '  project: %s\n' "$project"
 # --- 1. 既定のロールの中身を確かめる（ロールは Google が増やすことがあるので毎回見る） ---
 section "既定のロールの中身（付けない権限が入っていないか）"
 roles_checked=1
-for role in "${project_roles[@]}" "$act_as_role"; do
+for role in "${project_roles[@]}" "$act_as_role" "$ar_role"; do
   [[ "$role" == roles/* ]] || continue
   allow=""
   [[ "$role" == "$act_as_role" ]] && allow=actas
@@ -318,7 +324,12 @@ for obj in "${config_objects[@]}"; do
     --format=none
 done
 
-# --- 7. 既定のビルド SA（--service-account なしの gcloud builds submit が使う SA。表示だけ） ---
+# --- 7. Artifact Registry のリポジトリ単位の付与（ジョブの image の更新で Cloud Run が image の読み取りを求める） ---
+section "Artifact Registry のリポジトリ ${ar_repository}（${ar_location}、${ar_role}）"
+change_retry artifacts repositories add-iam-policy-binding "$ar_repository" --location "$ar_location" --project "$project" \
+  --member="$member" --role="$ar_role" --format=none
+
+# --- 8. 既定のビルド SA（--service-account なしの gcloud builds submit が使う SA。表示だけ） ---
 section "既定のビルド SA（--service-account を付けないビルドが使う SA）"
 if default_build_sa="$(read_gcloud builds get-default-service-account --project "$project" --format='value(serviceAccountEmail)')" \
   && [[ -n "$default_build_sa" ]]; then
@@ -343,7 +354,7 @@ else
   info "読めなかった（確かめられない）。admin で gcloud builds get-default-service-account --project ${project}"
 fi
 
-# --- 8. 鍵 ---
+# --- 9. 鍵 ---
 section "service account の鍵: ${key_file}（0600、ディレクトリは 0700）"
 if [[ -s "$key_file" ]]; then
   info "既にある（作り直すときは docs/infra-credentials.md の「鍵の作り直し」と同じ形）"
