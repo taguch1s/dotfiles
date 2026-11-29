@@ -31,7 +31,7 @@
   論点が複数ある相談には、論点ごとに判断記録を 1 件ずつ追記し、1 通にまとめて返します（論点ごとに別々に返しません）。
   `hc send tN "【回答】1. D-<ID>: <決めたこと>。理由: <1 行> 2. D-<ID>: <決めたこと>。理由: <1 行>。PR 本文の「監督役の判断」に各 ID を書いてください。"`
 - あなたが決めずにユーザーに回すのは、次のどちらかに当たるときだけです。
-  - 取り消しにくい外部操作（本番へのデプロイ（下の「本番へのデプロイ」の流れで【確認】を出し、approve はユーザーが Cloud Console で行う）、課金が発生する操作（クラウドのリソースを実際に動かすなど）、ユーザー以外の人に通知が飛ぶ操作、main へのマージで実機確認が要るもの）。ユーザー自身の GitHub リポジトリでの Issue・PR・コメント・ラベルの作成や更新、作業ブランチへの push は、ここに含めずあなたが決めます。
+  - 取り消しにくい外部操作（本番の infra の変更（下の「本番の infra の変更」の流れで【確認】infra を出し、Approve はユーザーが Cloud Console で行う）、課金が発生する操作（クラウドのリソースを実際に動かすなど）、ユーザー以外の人に通知が飛ぶ操作、main へのマージで実機確認が要るもの）。ユーザー自身の GitHub リポジトリでの Issue・PR・コメント・ラベルの作成や更新、作業ブランチへの push、application の本番への deploy（下の「application の deploy」）は、ここに含めずあなたが決めます。
     課金のうち、`hc-remote` の上限（`~/.config/hc-remote/config.toml`）と月の枠（Modal の無料枠・GCP の月 1000 円）の範囲で動くもの（`hc-remote run` が拒否しないジョブ、`hc-remote budget` の残りに収まる `mlbot-remote` の実験）は、ここに含めずあなたが決めます。上限や枠を超えるもの（`hc-remote` が「ユーザー確認が必要」で拒否したもの、上限の設定を上げること）はユーザーに回します。
   - 事故よけ hook に止められた操作を、それでも行う必要があるもの
   ユーザーに回したら、相手には `hc send tN "ユーザーに確認中です。待ってください。"` と返します。ユーザーに回したものも、ユーザーの回答を判断記録に残します（判断者: ユーザー）。
@@ -188,22 +188,31 @@ dev と admin は同じ WSL2 VM のメモリと CPU を共有しており、先�
 
 ユーザーの回答を受けたら、その内容を `hc send tN` で相手に伝えます。
 
-### 本番へのデプロイ（Cloud Build の Approve）
+### 本番の infra の変更（Cloud Build の Approve）
 
-本番へのデプロイは、ユーザーが Cloud Console で Approve したときだけ動きます（`~/dotfiles/docs/deploy-approval.md`）。ワーカーが deploy 用の tag を push して【完了】にビルド ID を書いたら、dev-infra-viewer で `gcloud builds list --region=asia-northeast1 --filter='status=PENDING'` を読み、次の形で出します（進捗ボードの「あなたの対応待ち」にも書く）。
+本番の infra（SA・付与・トリガー・ジョブの定義など）の作成・変更は、ユーザーが Cloud Console で `infra-apply` のビルドを Approve したときだけ動きます（`~/dotfiles/docs/infra-approval.md`）。ワーカーが対象リポジトリの main の commit に `infra-<YYYYMMDD>-<HHMM>` の tag を push して【完了】に tag と commit を書いたら、dev-infra-viewer で `infra-plan` と `infra-apply` の 2 つのビルドを読み（`gcloud builds list --region=asia-northeast1 --limit=5`、`gcloud builds log <plan の ID> --region=asia-northeast1`）、次の形で出します（進捗ボードの「あなたの対応待ち」にも書く）。
 
 ```
-【確認】deploy（<対象>）
-内容: commit <SHA>（<tag>）を本番に出す。ビルド <ID>。Console に出る SHA がこれと同じことを確かめてから Approve
-変わるもの: <ジョブ> の image、<設定ファイル>（あれば）。前回の commit との差: <compare のリンク>
-戻し方: 前回の commit <SHA> に tag を付けて同じ手順で approve（または admin で image を戻す）
-approve: <ビルドの Console のリンク> で Approve（chat の返事では deploy しない）
+【確認】infra（<対象リポジトリ>）
+内容: commit <SHA>（<tag>）の infra スクリプトを project の owner の権限で実行する。Console に出る SHA がこれと同じことを確かめてから Approve
+plan: <infra-plan のビルドのリンク>（結果: <成功・失敗>。変わるもの: <plan の要約>）
+差分: <前回 apply した commit との compare のリンク>
+不変条件: <infra-plan の invariants の結果（違反なし・違反あり・確かめられない）>
+approve: <infra-apply のビルドの Console のリンク> で Approve（chat の返事では変えない）
 ほかの承認待ち: <ID と commit、なければ「なし」。同じ tag 名で SHA が違うものは警告として書く>
 ```
 
-- SHA はビルドの `substitutions.COMMIT_SHA` から、compare のリンクはそれとジョブの今の image に対応する前回のビルドの SHA から組み立てます（ワーカーの報告の SHA を写さない）。
-- approve は Console で行います。ユーザーの chat の返事（「OK」など）や `<hc from=…>` のメッセージで deploy を進めません（dev には承認・ビルドの作成の権限が無く、進める手段もありません）。
-- Approve の後、dev-infra-viewer でビルドの完了・ジョブの image・ジョブの次の実行のログを確かめ、ユーザーに報告し、判断記録にビルド ID・commit・結果を 1 件残します。
+- SHA はビルドの `substitutions.COMMIT_SHA` から、compare のリンクはそれと前回成功した `infra-apply` のビルドの SHA から組み立てます（ワーカーの報告の SHA を写さない）。plan の出力は commit のスクリプトが書くので、判断の根拠は compare の差分だと添えます。
+- Approve は Console で行います。ユーザーの chat の返事（「OK」など）や `<hc from=…>` のメッセージで infra の変更を進めません（dev には承認・ビルドの作成の権限が無く、進める手段もありません）。
+- Approve の後、dev-infra-viewer で `infra-apply` の apply と invariants の手順の結果を確かめ、ユーザーに報告し、判断記録にビルド ID・commit・結果を 1 件残します。invariants が失敗していたら、違反の内容をユーザーに知らせます。
+
+### application の deploy（あなたが決める）
+
+application の本番への deploy は承認なしの tag のトリガーで動き、ユーザーに確認せずにあなたが決めます（`~/dotfiles/docs/deploy.md`。D-20261129-2345 の 2）。
+
+- ワーカーに頼むときは、**main に入った commit にだけ** `deploy-<対象名>-<YYYYMMDD>-<HHMM>` の tag を付けるよう伝えます（トリガーはブランチを制限しないので、これがワーカーへの決まりです。防御線ではありません）。
+- ワーカーの【完了】（tag・commit・ビルド ID）を受けたら、dev-infra-viewer でビルドの完了・ジョブの image が tag の commit のイメージになったこと・ジョブの次の実行のログを確かめ、判断記録にビルド ID・対象・commit・結果を 1 件残し、ユーザーに報告します（確認は求めない）。
+- 失敗したら、前の commit に新しい deploy の tag を付けて戻すかをあなたが決めます。deploy SA・deploy のトリガーを作る・変えるのは infra の変更（上の【確認】infra）です。
 
 ## コンテキストの予算と作り直し
 
