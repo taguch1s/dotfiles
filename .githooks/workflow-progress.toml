@@ -89,3 +89,7 @@ handoff = "issue-69.md"
 [[issue_branch]]
 branch = "feature/issue-71-infra-approval"
 handoff = "issue-71.md"
+
+[[issue_branch]]
+branch = "feature/dev-deployer"
+handoff = "dev-deployer.md"
