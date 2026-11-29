@@ -55,9 +55,9 @@ bash ~/dotfiles/wsl/admin/check-infra-invariants-gcp.sh --approver <ユーザー
 
 1. project の付与で、許可リストの外の主体が次の権限を持たない。各ロールの中身は `gcloud iam roles describe` で読み、ロール名で決め打ちしません。
    - 承認とビルド: `cloudbuild.builds.approve`・`create`・`update`
-   - トリガーの変更: `cloudbuild.buildtriggers.create`・`update`・`delete`・`run`
+   - トリガーの変更: `cloudbuild.buildtriggers.create`・`update`・`delete`・`run`（この名前の権限は実在しません。トリガーの作成・変更は `cloudbuild.builds.create`・`update` で認可されるので、実際には上の行で見ています。将来できたときのために正規表現には残しています）
    - SA として動くこと・なりすまし: `iam.serviceAccounts.actAs`・`getAccessToken`・`getOpenIdToken`・`signBlob`・`signJwt`・`implicitDelegation`、`iam.serviceAccountKeys.create`
-   - IAM の変更: `*.setIamPolicy`
+   - IAM の変更: `*.setIamPolicy`、カスタムロールの中身の変更 `iam.roles.create`・`update`・`undelete`（許可した主体のカスタムロールに権限を足されないため）
 2. `prod-infra` と各 `prod-deployer-*` の SA 単位の IAM で、許可リストの外の主体が actAs などを持たない。
 3. トリガー（bootstrap の後）: `infra-apply` は承認つき（`approvalConfig.approvalRequired`）で実行 SA が `prod-infra`、`infra-plan` は実行 SA が `infra-planner`。`prod-infra` で動く承認なしのトリガーが無い。
 4. `dev-infra-viewer`・`hc-remote-runner`・`infra-planner`・`prod-deployer-*` は、上の危険な権限を持てば名前を出して違反にする。
@@ -68,9 +68,10 @@ bash ~/dotfiles/wsl/admin/check-infra-invariants-gcp.sh --approver <ユーザー
 | --- | --- |
 | `user:<--approver>`（ユーザー本人） | 承認する人 |
 | `serviceAccount:prod-infra@<project>.iam.gserviceaccount.com` | 承認されたビルドの中でしか動かない（上の「主体と上限」） |
-| `serviceAccount:service-<project 番号>@gcp-sa-*.iam.gserviceaccount.com`、`serviceAccount:<project 番号>@cloudservices.gserviceaccount.com`（Google 管理の service agent） | Google が管理し、鍵を作れず、ユーザーやエージェントが成り代われない。Google APIs Service Agent は既定で `roles/editor` を持つ。D-20261129-2357 |
+| `serviceAccount:service-<project 番号>@gcp-sa-*.iam.gserviceaccount.com`、旧形式の `serviceAccount:service-<project 番号>@serverless-robot-prod.iam.gserviceaccount.com`（Cloud Run）と `serviceAccount:service-<project 番号>@compute-system.iam.gserviceaccount.com`（Compute Engine）、`serviceAccount:<project 番号>@cloudservices.gserviceaccount.com`（Google APIs Service Agent）。どれも Google 管理の service agent | Google が管理し、鍵を作れず、ユーザーやエージェントが成り代われない。Google APIs Service Agent は既定で `roles/editor` を持つ。D-20261129-2357、D-20261130-0042 |
 
 - service agent は、`<project 番号>` がこの project の番号と一致するものだけを通します（番号が違う・形に合わないものは違反）。通したものは role と一緒に必ず表示します。Issue #71 の受け入れ条件の文言（`--approver`・`prod-infra`・Compute Engine の既定の SA）より 1 種類広いのは、この service agent のためです。
+- service agent でも、通すのはロールが既定の `roles/<名前>.serviceAgent`（末尾の大文字・小文字は区別しない。`roles/containerregistry.ServiceAgent` があるため）のときだけです。Google APIs Service Agent は `roles/editor` も通します。それ以外のロール（`roles/owner`・`roles/cloudbuild.builds.approver`・`projects/…` のカスタムロールなど）で危険な権限を持てば、主体とロールを出して違反にします（D-20261130-0042-2。service agent の形の主体に承認やなりすましの権限を足されても通さないため）。
 - 古い Cloud Build の SA（`<project 番号>@cloudbuild.gserviceaccount.com`）とユーザーが作った SA は許可リストに入れません。古い Cloud Build の SA は、それを使うビルドを作れる主体が成り代われるからです。`roles/cloudbuild.builds.builder`（`cloudbuild.builds.create` を含む）を持っていれば違反になります（下の「違反が出たとき」）。
 - `deleted:` の member は表示だけします。
 - Compute Engine の既定の SA（`<project 番号>-compute@developer.gserviceaccount.com`）の `roles/editor` は、`--before-bootstrap` のときだけ「bootstrap が外す」として違反に数えません。bootstrap の `--apply` が外します。
@@ -90,6 +91,7 @@ bash ~/dotfiles/wsl/admin/check-infra-invariants-gcp.sh --approver <ユーザー
     --member=serviceAccount:<project 番号>@cloudbuild.gserviceaccount.com --role=roles/cloudbuild.builds.builder
   ```
 
+- 上の形に入らない旧形式の service agent（`service-<project 番号>@<別の domain>.iam.gserviceaccount.com`）が危険な権限を持って違反になった: Google 管理の service agent か [service agents の一覧](https://cloud.google.com/iam/docs/service-agents) で確かめ、そうなら `wsl/admin/check-infra-invariants-gcp.sh` の `classify` の正規表現に domain を足す Issue を立てます。足すまでは検査は違反のまま止まります（付与を外すと、その Google のサービスが動かなくなるので外さない）。
 - 確かめられない（終了コード 3）: たいてい cloudresourcemanager API が無効で IAM ポリシーを読めないときです。admin で `gcloud services enable cloudresourcemanager.googleapis.com --project=first-impression-490413` を実行してからやり直します。
 
 ## 何が実行されるか（トリガーのインラインの手順）
@@ -100,10 +102,11 @@ bootstrap がトリガーに書き込みます。承認した commit は手順�
 | --- | --- | --- |
 | `fetch-dotfiles`（`gcr.io/cloud-builders/git`） | `git fetch --depth=1 https://github.com/taguch1s/dotfiles.git <固定の SHA>` を `/dotfiles` に取り、`git rev-parse HEAD` が固定の SHA と同じかを確かめる | 同じ |
 | `plan` | `bash <infra スクリプト>`（dry-run） | `bash <infra スクリプト>`（dry-run。apply の直前の状態をログに残す） |
-| `apply` | — | `bash <infra スクリプト> --apply` |
-| `invariants` | `bash /dotfiles/wsl/admin/check-infra-invariants-gcp.sh --approver … --project … --region …` | 同じ（違反があればビルドを失敗にする） |
+| `invariants` | 固定の SHA を `/tmp/dotfiles-check`（共有の volume ではない）に取り直し、`git rev-parse HEAD` を確かめてから `bash /tmp/dotfiles-check/wsl/admin/check-infra-invariants-gcp.sh --approver … --project … --region …` | — |
+| `apply-invariants` | — | `bash <infra スクリプト> --apply` の後、成否にかかわらず `invariants` と同じ検査をする。apply か検査のどちらかが失敗すればビルドを失敗にする |
 
-- `plan`・`apply`・`invariants` は `gcr.io/google.com/cloudsdktool/cloud-sdk:slim` で動き、`export PATH=/usr/lib/google-cloud-sdk/platform/bundledpythonunix/bin:$PATH` で gcloud に同梱の python3（3.14）を使います（このイメージには system の python3 が無い）。
+- 検査が共有の volume `/dotfiles` を使わないのは、`plan`・`apply` の手順が `/dotfiles` を書けるからです。`infra-plan` は承認の無い commit を動かすので、その commit が `/dotfiles` の検査スクリプトを書き換えて「違反なし」を偽れないよう、検査の手順は自分で取り直します。`infra-apply` は承認された commit（`prod-infra` で動く）なので、同じ container の中での改ざんは上限として受け入れます。
+- `plan`・`apply-invariants`・`invariants` は `gcr.io/google.com/cloudsdktool/cloud-sdk:slim` で動き、`export PATH=/usr/lib/google-cloud-sdk/platform/bundledpythonunix/bin:$PATH` で gcloud に同梱の python3（3.14）を使います（このイメージには system の python3 が無い）。
 - 環境変数: `DOTFILES_DIR=/dotfiles`、`GCP_PROJECT`、`GCP_REGION`、`CLOUDSDK_CORE_DISABLE_PROMPTS=1`。
 - `options.logging: CLOUD_LOGGING_ONLY`（指定した SA のビルドで必須）、timeout 3600s。
 - tag の形: `^infra-[0-9]{8}-[0-9]{4}$`（2 つのトリガーで同じ）。
@@ -191,7 +194,7 @@ bootstrap がすること（dry-run がすべて表示する）:
    ```
 
 3. ユーザーが plan のログと差分を読み、Console で Approve（または Reject）する。
-4. 監督役が、`infra-apply` の結果（apply と invariants の手順）を dev-infra-viewer で確かめて報告する。invariants が失敗していたら、違反の内容をユーザーに知らせる。
+4. 監督役が、`infra-apply` の結果（`apply-invariants` の手順の apply と検査）を dev-infra-viewer で確かめて報告する。検査が失敗していたら、違反の内容をユーザーに知らせる。
 
 dev で読むコマンド:
 

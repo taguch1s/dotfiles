@@ -35,6 +35,10 @@ printf '%s\n' iam.serviceAccounts.getAccessToken iam.serviceAccounts.signBlob >"
 printf '%s\n' run.jobs.get run.jobs.list >"$roles/run.viewer"
 printf '%s\n' logging.logEntries.create >"$roles/logging.logWriter"
 printf '%s\n' cloudbuild.builds.get cloudbuild.builds.list >"$roles/cloudbuild.builds.viewer"
+printf '%s\n' cloudbuild.builds.create iam.serviceAccounts.actAs iam.serviceAccounts.getAccessToken iam.serviceAccounts.signBlob >"$roles/run.serviceAgent"
+printf '%s\n' iam.serviceAccounts.actAs iam.serviceAccounts.getAccessToken iam.serviceAccounts.signJwt >"$roles/compute.serviceAgent"
+printf '%s\n' iam.serviceAccounts.actAs storage.buckets.get >"$roles/containerregistry.ServiceAgent"
+printf '%s\n' iam.roles.create iam.roles.get >"$roles/iam.roleAdmin"
 
 # 偽の gcloud: 呼ばれた引数を $FAKE_LOG に記録し、$FAKE_STATE のファイルで答える。
 mkdir -p "$fixture/bin"
@@ -192,6 +196,32 @@ run_check "policy=roles/editor,serviceAccount:999999@cloudservices.gserviceaccou
 check '番号の違う Google APIs Service Agent は違反' test "$status" -eq 1
 run_check "policy=roles/editor,serviceAccount:service-$number@gcp-sa-cloudbuild.example.com" --
 check 'service agent の形でない（ドメイン違い）ものは違反' test "$status" -eq 1
+
+# 4b. 旧形式の Cloud Run・Compute Engine の service agent（D-20261130-0042）と、agent のロール（D-20261130-0042-2）
+run_agent="serviceAccount:service-$number@serverless-robot-prod.iam.gserviceaccount.com"
+compute_agent="serviceAccount:service-$number@compute-system.iam.gserviceaccount.com"
+fake_agent="serviceAccount:service-$number@gcp-sa-cloudbuild.iam.gserviceaccount.com"
+run_check "policy=roles/run.serviceAgent,$run_agent" "policy=roles/compute.serviceAgent,$compute_agent" \
+  "policy=roles/containerregistry.ServiceAgent,serviceAccount:service-$number@gcp-sa-containerregistry.iam.gserviceaccount.com" --
+check 'Cloud Run・Compute Engine の service agent と既定の serviceAgent ロールは 0' test "$status" -eq 0
+check 'Cloud Run の service agent は role つきで表示する' out_has "許可（この project の Google 管理の service agent）: $run_agent: roles/run.serviceAgent"
+check 'Compute Engine の service agent は role つきで表示する' out_has "許可（この project の Google 管理の service agent）: $compute_agent: roles/compute.serviceAgent"
+run_check "policy=roles/run.serviceAgent,serviceAccount:service-999999@serverless-robot-prod.iam.gserviceaccount.com" --
+check '番号の違う Cloud Run の service agent は違反' test "$status" -eq 1
+run_check "policy=roles/compute.serviceAgent,serviceAccount:service-999999@compute-system.iam.gserviceaccount.com" --
+check '番号の違う Compute Engine の service agent は違反' test "$status" -eq 1
+for role in roles/owner roles/cloudbuild.builds.approver roles/editor "projects/$project/roles/fakeServiceAgent"; do
+  run_check "policy=$role,$fake_agent" custom=fakeServiceAgent:cloudbuild.builds.approve --
+  check "偽の agent に ${role} を付けると違反" test "$status" -eq 1
+  check "偽の agent の ${role} は主体とロールを表示する" out_has "違反: project: $fake_agent（service agent に既定の roles/<名前>.serviceAgent 以外のロール）: $role"
+done
+run_check "policy=roles/owner,serviceAccount:$number@cloudservices.gserviceaccount.com" --
+check 'Google APIs Service Agent に owner を付けると違反（editor だけ可）' test "$status" -eq 1
+
+# 4c. カスタムロールを作り直せる権限は危険な権限
+run_check "policy=roles/iam.roleAdmin,serviceAccount:$viewer_sa" --
+check 'iam.roles.create を持てば違反' test "$status" -eq 1
+check 'iam.roles.create を表示する' out_has 'roles/iam.roleAdmin（iam.roles.create）'
 
 # 5. 古い Cloud Build の SA・ユーザーが作った SA は許可リストに入れない（D-20261129-2357 の (3)）
 run_check "policy=roles/cloudbuild.builds.builder,serviceAccount:$number@cloudbuild.gserviceaccount.com" --

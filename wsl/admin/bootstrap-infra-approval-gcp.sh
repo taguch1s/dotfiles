@@ -287,14 +287,25 @@ fetch = {
              f"git -C /dotfiles fetch -q --depth=1 {url} {sha}; git -C /dotfiles checkout -q FETCH_HEAD; "
              f'test "$$(git -C /dotfiles rev-parse HEAD)" = {sha}; echo "dotfiles {sha}"'],
 }
-def step(step_id, command):
-    return {"id": step_id, "name": build_image, "entrypoint": "bash", "env": env, "volumes": volumes,
-            "args": ["-c", prelude + command]}
+def step(step_id, command, shared=True):
+    s = {"id": step_id, "name": build_image, "entrypoint": "bash", "env": env, "args": ["-c", prelude + command]}
+    if shared:
+        s["volumes"] = volumes
+    return s
 plan = step("plan", f"bash {infra_script}")
-invariants = step("invariants", f"bash /dotfiles/wsl/admin/check-infra-invariants-gcp.sh --approver {approver} --project {project} --region {region}")
+# 不変条件の検査は、共有の volume /dotfiles を使わない。plan・apply の手順（infra-plan では承認の無い commit）は
+# /dotfiles を書けるので、検査は固定の SHA を volume ではない場所に取り直し、SHA を確かめてから実行する。
+check_dir = "/tmp/dotfiles-check"
+check = (f"rm -rf {check_dir}; git init -q {check_dir}; "
+         f"git -C {check_dir} fetch -q --depth=1 {url} {sha}; git -C {check_dir} checkout -q FETCH_HEAD; "
+         f'test "$$(git -C {check_dir} rev-parse HEAD)" = {sha}; '
+         f"bash {check_dir}/wsl/admin/check-infra-invariants-gcp.sh --approver {approver} --project {project} --region {region}")
+invariants = step("invariants", check, shared=False)
+# infra-apply は、apply が失敗しても検査を必ず実行し、apply の失敗も返す（1 つの手順にまとめる）。
+apply_and_check = step("apply-invariants", f"rc=0; bash {infra_script} --apply || rc=$$?; {check}; test $$rc = 0")
 builds = {
     "infra-plan": [fetch, plan, invariants],
-    "infra-apply": [fetch, plan, step("apply", f"bash {infra_script} --apply"), invariants],
+    "infra-apply": [fetch, plan, apply_and_check],
 }
 for name, steps in builds.items():
     build = {"steps": steps, "options": {"logging": "CLOUD_LOGGING_ONLY"}, "timeout": "3600s"}

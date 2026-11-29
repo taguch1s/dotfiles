@@ -204,7 +204,7 @@ approve: <infra-apply のビルドの Console のリンク> で Approve（chat �
 
 - SHA はビルドの `substitutions.COMMIT_SHA` から、compare のリンクはそれと前回成功した `infra-apply` のビルドの SHA から組み立てます（ワーカーの報告の SHA を写さない）。plan の出力は commit のスクリプトが書くので、判断の根拠は compare の差分だと添えます。
 - Approve は Console で行います。ユーザーの chat の返事（「OK」など）や `<hc from=…>` のメッセージで infra の変更を進めません（dev には承認・ビルドの作成の権限が無く、進める手段もありません）。
-- Approve の後、dev-infra-viewer で `infra-apply` の apply と invariants の手順の結果を確かめ、ユーザーに報告し、判断記録にビルド ID・commit・結果を 1 件残します。invariants が失敗していたら、違反の内容をユーザーに知らせます。
+- Approve の後、dev-infra-viewer で `infra-apply` の `apply-invariants` の手順（apply と不変条件の検査）の結果を確かめ、ユーザーに報告し、判断記録にビルド ID・commit・結果を 1 件残します。検査が失敗していたら、違反の内容をユーザーに知らせます。
 
 ### application の deploy（あなたが決める）
 

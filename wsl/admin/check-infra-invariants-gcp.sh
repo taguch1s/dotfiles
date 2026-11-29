@@ -58,7 +58,7 @@ infra_sa="prod-infra@${project}.iam.gserviceaccount.com"
 planner_sa="infra-planner@${project}.iam.gserviceaccount.com"
 
 # 危険な権限（project の付与で持てば、許可リストの外の主体は違反）。
-danger_re='^(cloudbuild\.builds\.(approve|create|update)|cloudbuild\.buildtriggers\.(create|update|delete|run)|iam\.serviceAccounts\.(actAs|getAccessToken|getOpenIdToken|signBlob|signJwt|implicitDelegation)|iam\.serviceAccountKeys\.create|[A-Za-z0-9]+(\.[A-Za-z0-9]+)*\.setIamPolicy)$'
+danger_re='^(cloudbuild\.builds\.(approve|create|update)|cloudbuild\.buildtriggers\.(create|update|delete|run)|iam\.serviceAccounts\.(actAs|getAccessToken|getOpenIdToken|signBlob|signJwt|implicitDelegation)|iam\.serviceAccountKeys\.create|iam\.roles\.(create|update|undelete)|[A-Za-z0-9]+(\.[A-Za-z0-9]+)*\.setIamPolicy)$'
 # SA の IAM で見る権限（その SA で動ける・成り代われる・付与を変えられる）。
 sa_danger_re='^(iam\.serviceAccounts\.(actAs|getAccessToken|getOpenIdToken|signBlob|signJwt|implicitDelegation|setIamPolicy)|iam\.serviceAccountKeys\.create)$'
 
@@ -113,7 +113,7 @@ fi
 compute_sa_member=""
 [[ -n "$project_number" ]] && compute_sa_member="serviceAccount:${project_number}-compute@developer.gserviceaccount.com"
 
-# classify <member>: allowed / agent / agent-mismatch / agent-unknown / deleted / other
+# classify <member> <role>: allowed / agent / agent-role / agent-mismatch / agent-unknown / deleted / other
 classify() {
   local member="$1"
   case "$member" in
@@ -121,7 +121,9 @@ classify() {
     deleted:*) printf deleted; return ;;
   esac
   local num=""
-  if [[ "$member" =~ ^serviceAccount:service-([0-9]+)@gcp-sa-[a-z0-9-]+\.iam\.gserviceaccount\.com$ ]]; then
+  # Google 管理の service agent: gcp-sa-* の形、旧形式の Cloud Run・Compute Engine（D-20261130-0042）、
+  # Google APIs Service Agent。ほかの旧形式の domain は足していない（docs/infra-approval.md の「違反が出たとき」）。
+  if [[ "$member" =~ ^serviceAccount:service-([0-9]+)@(gcp-sa-[a-z0-9-]+\.iam|serverless-robot-prod\.iam|compute-system\.iam)\.gserviceaccount\.com$ ]]; then
     num="${BASH_REMATCH[1]}"
   elif [[ "$member" =~ ^serviceAccount:([0-9]+)@cloudservices\.gserviceaccount\.com$ ]]; then
     num="${BASH_REMATCH[1]}"
@@ -129,9 +131,18 @@ classify() {
     printf other; return
   fi
   if [[ -z "$project_number" ]]; then printf agent-unknown
-  elif [[ "$num" == "$project_number" ]]; then printf agent
-  else printf agent-mismatch
+  elif [[ "$num" != "$project_number" ]]; then printf agent-mismatch
+  elif agent_role_ok "$member" "$2"; then printf agent
+  else printf agent-role
   fi
+}
+# agent_role_ok <member> <role>: service agent に付いていてよいロールか（D-20261130-0042-2）。
+# 既定の roles/<名前>.serviceAgent（末尾の大文字・小文字は区別しない。roles/containerregistry.ServiceAgent がある）だけ。
+# Google APIs Service Agent は roles/editor も可。projects/… のカスタムロールは通さない。
+agent_role_ok() {
+  local member="$1" role="$2"
+  [[ "$role" =~ ^roles/[A-Za-z0-9]+\.[Ss][Ee][Rr][Vv][Ii][Cc][Ee][Aa][Gg][Ee][Nn][Tt]$ ]] && return 0
+  [[ "$member" == *@cloudservices.gserviceaccount.com && "$role" == roles/editor ]]
 }
 label() {  # 名前の分かる主体に説明を付ける
   case "$1" in
@@ -148,7 +159,7 @@ check_bindings() {
   local where="$1" regex="$2" file="$3" role member kind perms
   while IFS=$'\t' read -r role member; do
     [[ -n "$role" && -n "$member" ]] || continue
-    kind="$(classify "$member")"
+    kind="$(classify "$member" "$role")"
     if ! perms="$(dangerous_perms "$role" "$regex")"; then
       # 中身を読めないロール。許可リストの主体なら気にしない
       [[ "$kind" == allowed || "$kind" == agent || "$kind" == deleted ]] || cannot "${where}: ${role} の中身（$(label "$member") に付いている）"
@@ -161,6 +172,7 @@ check_bindings() {
       deleted) info "消えた主体（表示だけ）: ${member}: ${role}" ;;
       agent-unknown) cannot "${where}: ${member}（project 番号を読めないので service agent か決められない）: ${role}" ;;
       agent-mismatch) violation "${where}: ${member}（番号がこの project と違う service agent の形）: ${role}（${perms}）" ;;
+      agent-role) violation "${where}: ${member}（service agent に既定の roles/<名前>.serviceAgent 以外のロール）: ${role}（${perms}）" ;;
       *)
         if ((before_bootstrap)) && [[ "$member" == "$compute_sa_member" && "$role" == roles/editor ]]; then
           info "bootstrap が外す: ${member}: ${role}"

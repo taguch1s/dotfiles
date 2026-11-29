@@ -197,13 +197,16 @@ sha = sys.argv[2]
 assert f"fetch -q --depth=1 https://github.com/taguch1s/dotfiles.git {sha}" in script, script
 assert f"test \"$$(git -C /dotfiles rev-parse HEAD)\" = {sha}" in script, script
 assert script.startswith("set -euo pipefail;"), script' "$file" "$sha"
-  check "$name: 最後に不変条件を検査する" python3 -c '
+  check "$name: 最後に不変条件を、固定の SHA を取り直して検査する（共有の volume の中身を使わない）" python3 -c '
 import json, sys
 steps = json.load(open(sys.argv[1]))["steps"]
 last = steps[-1]
-assert last["id"] == "invariants", last
-assert "bash /dotfiles/wsl/admin/check-infra-invariants-gcp.sh --approver owner@example.com --project first-impression-490413 --region asia-northeast1" in last["args"][1], last
-assert "--before-bootstrap" not in last["args"][1]' "$file"
+script = last["args"][1]
+sha = sys.argv[2]
+assert f"git -C /tmp/dotfiles-check fetch -q --depth=1 https://github.com/taguch1s/dotfiles.git {sha}" in script, script
+assert f"test \"$$(git -C /tmp/dotfiles-check rev-parse HEAD)\" = {sha}; bash /tmp/dotfiles-check/wsl/admin/check-infra-invariants-gcp.sh --approver owner@example.com --project first-impression-490413 --region asia-northeast1" in script, script
+assert "bash /dotfiles/wsl/admin/check-infra-invariants-gcp.sh" not in script, script
+assert "--before-bootstrap" not in script, script' "$file" "$sha"
   check "$name: plan は infra スクリプトの dry-run" python3 -c '
 import json, sys
 steps = {s["id"]: s for s in json.load(open(sys.argv[1]))["steps"]}
@@ -212,21 +215,26 @@ for s in list(steps.values())[1:]:
     assert s["name"] == "gcr.io/google.com/cloudsdktool/cloud-sdk:slim", s
     assert "export PATH=/usr/lib/google-cloud-sdk/platform/bundledpythonunix/bin:$$PATH" in s["args"][1], s
     assert "DOTFILES_DIR=/dotfiles" in s["env"] and "GCP_PROJECT=first-impression-490413" in s["env"], s
-    assert {"name": "dotfiles", "path": "/dotfiles"} in s["volumes"], s' "$file"
+    if s["id"] != "invariants":
+        assert {"name": "dotfiles", "path": "/dotfiles"} in s["volumes"], s' "$file"
   check "$name: ログは CLOUD_LOGGING_ONLY" python3 -c '
 import json, sys
 assert json.load(open(sys.argv[1]))["options"]["logging"] == "CLOUD_LOGGING_ONLY"' "$file"
 done
-check 'infra-apply の手順は fetch・plan・apply・invariants' python3 -c '
+check 'infra-apply の手順は fetch・plan・apply-invariants（apply が失敗しても検査し、apply の失敗も返す）' python3 -c '
 import json, sys
 steps = json.load(open(sys.argv[1]))["steps"]
-assert [s["id"] for s in steps] == ["fetch-dotfiles", "plan", "apply", "invariants"], steps
-assert steps[2]["args"][1].endswith("bash deploy/infra/apply.sh --apply"), steps[2]' "$(inline infra-apply)"
-check 'infra-plan の手順に --apply が無い' python3 -c '
+assert [s["id"] for s in steps] == ["fetch-dotfiles", "plan", "apply-invariants"], steps
+script = steps[2]["args"][1]
+assert "rc=0; bash deploy/infra/apply.sh --apply || rc=$$?; rm -rf /tmp/dotfiles-check;" in script, script
+assert script.endswith("; test $$rc = 0"), script
+assert not any(s.get("allowFailure") for s in steps), steps' "$(inline infra-apply)"
+check 'infra-plan の手順に --apply が無く、検査の手順は共有の volume を持たない' python3 -c '
 import json, sys
 steps = json.load(open(sys.argv[1]))["steps"]
 assert [s["id"] for s in steps] == ["fetch-dotfiles", "plan", "invariants"], steps
-assert all("--apply" not in s["args"][1] for s in steps), steps' "$(inline infra-plan)"
+assert all("--apply" not in s["args"][1] for s in steps), steps
+assert "volumes" not in steps[2], steps[2]' "$(inline infra-plan)"
 
 # 5. 2 回目（すべてある・roles/editor は外れている）: 作り直さず、トリガーは定義にそろえる
 run_bootstrap nocompute "sa-$infra_sa" "sa-$planner_sa" trigger-infra-plan trigger-infra-apply -- --apply

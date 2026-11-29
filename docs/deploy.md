@@ -31,7 +31,7 @@ dev（監督役）: dev-infra-viewer でビルドの結果・ジョブの image�
 | 経路 | 塞ぎ方 |
 | --- | --- |
 | dev から任意の手順のビルドを deploy SA で動かす（`gcloud builds submit`・トリガーの直接実行） | `cloudbuild.builds.create` と deploy SA への actAs が要る。dev のどの SA にも持たせない（`check-infra-invariants-gcp.sh` が確かめる） |
-| トリガーの手順・実行 SA を変える | `cloudbuild.buildtriggers.update` が要る。dev のどの SA にも持たせない。変えるのは承認つきの infra の変更だけ |
+| トリガーの手順・実行 SA を変える | `cloudbuild.builds.update`（作成は `cloudbuild.builds.create`）が要る（`cloudbuild.buildtriggers.*` という権限は無く、トリガーもこれで認可される）。dev のどの SA にも持たせない。変えるのは承認つきの infra の変更だけ |
 | deploy SA の資格情報を持ち出す | 鍵を作らない。`docker build` に `--network=cloudbuild` を付けない。付けなければ、Dockerfile の `RUN`（deploy する commit のコード）に build の資格情報（ADC）を渡さない |
 | dev に deploy SA の資格情報を置く | `wsl/dev/verify-dev-boundary.sh` が、どの gcloud の設定・`~/.config` の下の鍵のファイルにも `prod-deployer-*` があれば NG にする |
 
@@ -147,7 +147,7 @@ GitHub 接続（2nd gen）から source を取るのに deploy SA に要る権�
 
 1. 最初の deploy の tag で、承認なしにビルドが動き、ジョブの image が tag の commit のイメージになる。
 2. 試しの対象（Dockerfile の `RUN` で `curl -s -m 5 -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email` を実行し、成功したら build を失敗させるもの）で、`RUN` から metadata server に届かないことを確かめる。届いたら上限の「deploy したコード」に deploy SA の権限を足し、`docker build --network=none` にできるかを相談する。
-3. admin の Policy Troubleshooter で、`dev-infra-viewer`・`hc-remote-runner` に `cloudbuild.builds.approve`・`cloudbuild.builds.create`・`cloudbuild.buildtriggers.update` と、deploy SA・`prod-infra` への `iam.serviceAccounts.actAs` が許可されないことを確かめる（[infra-credentials.md](infra-credentials.md) の「6. できないことを確かめる」と同じ形）。
+3. admin の Policy Troubleshooter で、`dev-infra-viewer`・`hc-remote-runner` に `cloudbuild.builds.approve`・`cloudbuild.builds.create`・`cloudbuild.builds.update` と、deploy SA・`prod-infra` への `iam.serviceAccounts.actAs` が許可されないことを確かめる（[infra-credentials.md](infra-credentials.md) の「6. できないことを確かめる」と同じ形）。
 
 ## 戻し方
 
