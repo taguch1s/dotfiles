@@ -150,6 +150,14 @@ forbidden_permissions=(
   compute.instances.getSerialPortOutput
   compute.instances.getScreenshot
   compute.instances.getGuestAttributes
+  # 本番の deploy の承認（docs/deploy-approval.md）。承認・ビルドの作成・トリガーの変更と直接実行を dev の SA に持たせない
+  cloudbuild.builds.approve
+  cloudbuild.builds.create
+  cloudbuild.builds.update
+  cloudbuild.buildtriggers.create
+  cloudbuild.buildtriggers.update
+  cloudbuild.buildtriggers.delete
+  cloudbuild.buildtriggers.run
 )
 forbidden_roles=(roles/viewer roles/editor roles/owner roles/iam.securityReviewer roles/artifactregistry.reader roles/compute.viewer)
 
