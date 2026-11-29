@@ -105,7 +105,7 @@ bootstrap がトリガーに書き込みます。承認した commit は手順�
 | `invariants` | 固定の SHA を `/tmp/dotfiles-check`（共有の volume ではない）に取り直し、`git rev-parse HEAD` を確かめてから `bash /tmp/dotfiles-check/wsl/admin/check-infra-invariants-gcp.sh --approver … --project … --region …` | — |
 | `apply-invariants` | — | `bash <infra スクリプト> --apply` の後、成否にかかわらず `invariants` と同じ検査をする。apply か検査のどちらかが失敗すればビルドを失敗にする |
 
-- 検査が共有の volume `/dotfiles` を使わないのは、`plan`・`apply` の手順が `/dotfiles` を書けるからです。`infra-plan` は承認の無い commit を動かすので、その commit が `/dotfiles` の検査スクリプトを書き換えて「違反なし」を偽れないよう、検査の手順は自分で取り直します。`infra-apply` は承認された commit（`prod-infra` で動く）なので、同じ container の中での改ざんは上限として受け入れます。
+- 検査が共有の volume `/dotfiles` を使わないのは、`plan`・`apply` の手順が `/dotfiles` を書けるからです。`infra-plan` は承認の無い commit を動かすので、その commit が `/dotfiles` の検査スクリプトを書き換えて「違反なし」を偽れないよう、検査の手順は自分で取り直します。同じ理由で、Cloud Build が全手順に mount する HOME（`/builder/home`）と `/workspace` も使いません（`cd /` し、HOME・`CLOUDSDK_CONFIG` を空の一時ディレクトリにし、git の global・system の設定と hook を読まず、取り直した作業ツリーが HEAD と同じかを `git diff --quiet HEAD` で確かめる。gcloud の資格情報は metadata から取る）。`infra-apply` は承認された commit（`prod-infra` で動く）なので、同じ container の中での改ざんは上限として受け入れます。
 - `plan`・`apply-invariants`・`invariants` は `gcr.io/google.com/cloudsdktool/cloud-sdk:slim` で動き、`export PATH=/usr/lib/google-cloud-sdk/platform/bundledpythonunix/bin:$PATH` で gcloud に同梱の python3（3.14）を使います（このイメージには system の python3 が無い）。
 - 環境変数: `DOTFILES_DIR=/dotfiles`、`GCP_PROJECT`、`GCP_REGION`、`CLOUDSDK_CORE_DISABLE_PROMPTS=1`。
 - `options.logging: CLOUD_LOGGING_ONLY`（指定した SA のビルドで必須）、timeout 3600s。

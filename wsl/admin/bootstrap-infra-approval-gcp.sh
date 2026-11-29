@@ -295,9 +295,14 @@ def step(step_id, command, shared=True):
 plan = step("plan", f"bash {infra_script}")
 # 不変条件の検査は、共有の volume /dotfiles を使わない。plan・apply の手順（infra-plan では承認の無い commit）は
 # /dotfiles を書けるので、検査は固定の SHA を volume ではない場所に取り直し、SHA を確かめてから実行する。
+# Cloud Build が全手順に mount する HOME（/builder/home）と /workspace も plan が書けるので、検査は使わない
+# （git の設定・hook、gcloud の設定、python の user site で検査を偽れないように）。gcloud の資格情報は metadata から取る。
 check_dir = "/tmp/dotfiles-check"
-check = (f"rm -rf {check_dir}; git init -q {check_dir}; "
-         f"git -C {check_dir} fetch -q --depth=1 {url} {sha}; git -C {check_dir} checkout -q FETCH_HEAD; "
+check = ("cd /; export HOME=$$(mktemp -d) CLOUDSDK_CONFIG=$$(mktemp -d) GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1; "
+         "unset DOTFILES_DIR; "
+         f"rm -rf {check_dir}; git init -q {check_dir}; "
+         f"git -C {check_dir} fetch -q --depth=1 {url} {sha}; git -C {check_dir} -c core.hooksPath=/dev/null checkout -q FETCH_HEAD; "
+         f"git -C {check_dir} diff --quiet HEAD; "
          f'test "$$(git -C {check_dir} rev-parse HEAD)" = {sha}; '
          f"bash {check_dir}/wsl/admin/check-infra-invariants-gcp.sh --approver {approver} --project {project} --region {region}")
 invariants = step("invariants", check, shared=False)

@@ -206,6 +206,9 @@ sha = sys.argv[2]
 assert f"git -C /tmp/dotfiles-check fetch -q --depth=1 https://github.com/taguch1s/dotfiles.git {sha}" in script, script
 assert f"test \"$$(git -C /tmp/dotfiles-check rev-parse HEAD)\" = {sha}; bash /tmp/dotfiles-check/wsl/admin/check-infra-invariants-gcp.sh --approver owner@example.com --project first-impression-490413 --region asia-northeast1" in script, script
 assert "bash /dotfiles/wsl/admin/check-infra-invariants-gcp.sh" not in script, script
+# 共有の HOME・/workspace・git の hook を使わない
+assert "cd /; export HOME=$$(mktemp -d) CLOUDSDK_CONFIG=$$(mktemp -d) GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1; unset DOTFILES_DIR; rm -rf /tmp/dotfiles-check;" in script, script
+assert "git -C /tmp/dotfiles-check -c core.hooksPath=/dev/null checkout -q FETCH_HEAD; git -C /tmp/dotfiles-check diff --quiet HEAD;" in script, script
 assert "--before-bootstrap" not in script, script' "$file" "$sha"
   check "$name: plan は infra スクリプトの dry-run" python3 -c '
 import json, sys
@@ -226,7 +229,7 @@ import json, sys
 steps = json.load(open(sys.argv[1]))["steps"]
 assert [s["id"] for s in steps] == ["fetch-dotfiles", "plan", "apply-invariants"], steps
 script = steps[2]["args"][1]
-assert "rc=0; bash deploy/infra/apply.sh --apply || rc=$$?; rm -rf /tmp/dotfiles-check;" in script, script
+assert "rc=0; bash deploy/infra/apply.sh --apply || rc=$$?; cd /; export HOME=" in script, script
 assert script.endswith("; test $$rc = 0"), script
 assert not any(s.get("allowFailure") for s in steps), steps' "$(inline infra-apply)"
 check 'infra-plan の手順に --apply が無く、検査の手順は共有の volume を持たない' python3 -c '
