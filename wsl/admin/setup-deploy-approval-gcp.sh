@@ -66,11 +66,16 @@ job_role="deployJobImage"
 job_role_permissions=(run.jobs.get run.jobs.update run.operations.get)
 config_role="deployConfigObject"
 config_role_permissions=(storage.objects.create storage.objects.delete)
+# image の push（Artifact Registry）。roles/artifactregistry.writer は削除の権限（artifactregistry.attachments.delete）や
+# push に要らない形式の書き込みを含むので付けず、push に要る権限だけのカスタムロールにする（docs/deploy-approval.md）。
+# downloadArtifacts は docker push が既にある layer を確かめるのに使う。
+image_role="deployImagePush"
+image_role_permissions=(artifactregistry.repositories.get artifactregistry.repositories.downloadArtifacts
+  artifactregistry.repositories.uploadArtifacts artifactregistry.tags.create artifactregistry.tags.update)
 # 既定のロール（中身は毎回 gcloud iam roles describe で確かめる）
 actas_role="roles/iam.serviceAccountUser"
-image_role="roles/artifactregistry.writer"
 log_role="roles/logging.logWriter"
-predefined_roles=("$actas_role" "$image_role" "$log_role")
+predefined_roles=("$actas_role" "$log_role")
 
 # 付けない権限・ロール（docs/deploy-approval.md の「deploy SA の権限」）。
 # 鍵・トークンの発行、IAM の変更、Secret、課金、削除、ジョブの作成・実行、Scheduler、Cloud Build、オブジェクトの読み取り。
@@ -127,6 +132,12 @@ self_check() {
   for perm in "${job_role_permissions[@]}"; do
     if forbidden_permission "$perm"; then
       printf 'setup-deploy-approval-gcp: 付けない権限がカスタムロール %s にある: %s\n' "$job_role" "$perm" >&2
+      bad=1
+    fi
+  done
+  for perm in "${image_role_permissions[@]}"; do
+    if forbidden_permission "$perm"; then
+      printf 'setup-deploy-approval-gcp: 付けない権限がカスタムロール %s にある: %s\n' "$image_role" "$perm" >&2
       bad=1
     fi
   done
@@ -477,6 +488,8 @@ ensure_custom_role() {  # ensure_custom_role <ID> <title> <description> <permiss
 }
 ensure_custom_role "$job_role" "deploy job image" "Update only the image of a Cloud Run job (dotfiles wsl/admin/setup-deploy-approval-gcp.sh)" \
   "${job_role_permissions[@]}"
+ensure_custom_role "$image_role" "deploy image push" "Push images to an Artifact Registry repository; no delete (dotfiles wsl/admin/setup-deploy-approval-gcp.sh)" \
+  "${image_role_permissions[@]}"
 if ((has_config)); then
   ensure_custom_role "$config_role" "deploy config object" "Replace one config object; granted with an IAM condition on the object name (dotfiles wsl/admin/setup-deploy-approval-gcp.sh)" \
     "${config_role_permissions[@]}"
@@ -505,7 +518,7 @@ while read_target; do
   # Artifact Registry の IAM 条件はパッケージ（イメージ）名で絞れない（一次情報に Artifact Registry の resource 属性がない）ので、
   # リポジトリ単位で付ける。同じリポジトリのほかのイメージにも push できる（ジョブの image は変えられない）。
   change_retry artifacts repositories add-iam-policy-binding "$image_repo" --location "$region" --project "$project" \
-    --member="$member" --role="$image_role" --format=none
+    --member="$member" --role="projects/${project}/roles/${image_role}" --format=none
   if [[ -n "$bucket" ]]; then
     change_retry storage buckets add-iam-policy-binding "gs://${bucket}" --project "$project" \
       --member="$member" --role="projects/${project}/roles/${config_role}" \

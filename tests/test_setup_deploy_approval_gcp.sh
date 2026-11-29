@@ -24,7 +24,8 @@ case "$1 $2 $3" in
       has roles-unreadable && exit 1
       case "$4" in
         roles/iam.serviceAccountUser) printf 'iam.serviceAccounts.actAs\niam.serviceAccounts.get\niam.serviceAccounts.list\nresourcemanager.projects.get\n' ;;
-        roles/artifactregistry.writer) printf 'artifactregistry.repositories.uploadArtifacts\nartifactregistry.tags.create\nartifactregistry.tags.update\n' ;;
+        # 実際の writer（2026-11-29）と同じく削除の権限を含む。スクリプトは writer を付けないので、読んでも止まらないこと
+        roles/artifactregistry.writer) printf 'artifactregistry.attachments.delete\nartifactregistry.repositories.uploadArtifacts\nartifactregistry.tags.create\nartifactregistry.tags.update\n' ;;
         *) printf 'logging.logEntries.create\n' ;;
       esac
       has "bad-${4#roles/}" && cat "$FAKE_STATE/bad-${4#roles/}"
@@ -135,6 +136,10 @@ for sa in "$sa_a" "$sa_b"; do
   check "dry-run は deploy SA $sa を作ると表示する" out_has "(dry-run) gcloud iam service-accounts create ${sa%%@*} --project $project"
 done
 check 'dry-run はカスタムロール deployJobImage を表示する' out_has "(dry-run) gcloud iam roles create deployJobImage --project $project"
+check 'dry-run はカスタムロール deployImagePush を push に要る権限だけで表示する' grep -qE "^  \(dry-run\) gcloud iam roles create deployImagePush --project $project .* --permissions=artifactregistry.repositories.get,artifactregistry.repositories.downloadArtifacts,artifactregistry.repositories.uploadArtifacts,artifactregistry.tags.create,artifactregistry.tags.update --stage=GA\$" <<<"$out"
+check 'dry-run は最後まで表示する' out_has '内容を確かめたら admin で同じ引数に --apply を足して実行する'
+check 'dry-run は roles/artifactregistry.writer を使わない' bash -c '! grep -qF artifactregistry.writer <<<"$1"' _ "$out"
+check 'dry-run は既定のロールとして writer を読まない' not_called '^iam roles describe roles/artifactregistry\.'
 check 'dry-run はジョブへの付与を表示する' out_has "(dry-run) gcloud run jobs add-iam-policy-binding app-a-job-1 --region $region --project $project --member=serviceAccount:$sa_a --role=projects/$project/roles/deployJobImage"
 check 'dry-run はインラインの手順を表示する' out_has '"gcr.io/cloud-builders/docker"'
 check 'dry-run はトリガーを表示する' out_has "(dry-run) gcloud builds triggers create github --name=app-a --region=$region --project=$project"
@@ -147,7 +152,7 @@ check '付与の失敗（SA の伝わり待ち）をやり直す' test "$(grep -
 normalize() { sed -E 's#=[^ ]*/inline-([a-z0-9-]+)\.json#=TMP/inline-\1.json#g'; }
 sed -n 's/^  (dry-run) //p' <<<"$dry_out" | normalize >"$fixture/dry.txt"
 sed -n 's/^  +   //p' <<<"$out" | normalize | awk '!seen[$0]++' >"$fixture/apply.txt"
-check 'dry-run の表示に変更系のコマンドがある（ロール 2・SA 2・付与 10・トリガー 2）' test "$(wc -l <"$fixture/dry.txt")" -eq 16
+check 'dry-run の表示に変更系のコマンドがある（ロール 3・SA 2・付与 10・トリガー 2）' test "$(wc -l <"$fixture/dry.txt")" -eq 17
 check 'dry-run の表示と --apply の呼び出しが同じ' diff "$fixture/dry.txt" "$fixture/apply.txt"
 # 偽の gcloud の記録は引数を空白でつないだもの。表示の引用符を外して比べる（引用符を含む引数は無い）
 grep -E "$mutating" "$log" | normalize | awk '!seen[$0]++' >"$fixture/called.txt"
@@ -167,8 +172,13 @@ check 'app-a の SA はジョブ app-b-job に付かない' not_called "^run job
 check 'app-a の actAs は app-a の実行 SA だけ' test "$(grep -c "^iam service-accounts add-iam-policy-binding .*--member=serviceAccount:$sa_a " "$log")" -eq 1
 check 'app-a の actAs の相手は runtime_sa' called "^iam service-accounts add-iam-policy-binding app-a-runner@$project.iam.gserviceaccount.com .*--member=serviceAccount:$sa_a --role=roles/iam.serviceAccountUser"
 check 'app-b の actAs の相手は app-b の runtime_sa' called "^iam service-accounts add-iam-policy-binding app-b-runner@$project.iam.gserviceaccount.com .*--member=serviceAccount:$sa_b "
-check 'app-a の push は app-a のイメージのリポジトリだけ' called "^artifacts repositories add-iam-policy-binding example-images --location $region .*--member=serviceAccount:$sa_a --role=roles/artifactregistry.writer"
-check 'app-b の push は app-b のイメージのリポジトリだけ' called "^artifacts repositories add-iam-policy-binding example-images-b --location $region .*--member=serviceAccount:$sa_b "
+check 'app-a の push は app-a のイメージのリポジトリだけ' called "^artifacts repositories add-iam-policy-binding example-images --location $region .*--member=serviceAccount:$sa_a --role=projects/$project/roles/deployImagePush "
+check 'app-b の push は app-b のイメージのリポジトリだけ' called "^artifacts repositories add-iam-policy-binding example-images-b --location $region .*--member=serviceAccount:$sa_b --role=projects/$project/roles/deployImagePush "
+for sa in "$sa_a" "$sa_b"; do
+  check "${sa%%@*} のリポジトリの付与は 1 回だけ" test "$(grep -c "^artifacts repositories add-iam-policy-binding .*--member=serviceAccount:$sa " "$log")" -eq 1
+done
+check 'カスタムロール deployImagePush は 1 回だけ作る' test "$(grep -c '^iam roles create deployImagePush ' "$log")" -eq 1
+check 'roles/artifactregistry.writer を付けない' not_called '--role=roles/artifactregistry\.'
 check 'app-a の設定ファイルは object 1 つの条件つき' called "^storage buckets add-iam-policy-binding gs://example-config-bucket .*--member=serviceAccount:$sa_a --role=projects/$project/roles/deployConfigObject --condition=expression=resource.name == \"projects/_/buckets/example-config-bucket/objects/app-a/config.toml\",title=deploy-config-app-a"
 check 'config のない app-b にはバケットの付与がない' not_called "^storage buckets add-iam-policy-binding .*$sa_b"
 check 'ログの書き込みは project に付ける' called "^projects add-iam-policy-binding $project --member=serviceAccount:$sa_b --role=roles/logging.logWriter "
@@ -203,14 +213,15 @@ check 'app-a: 設定ファイルを置き直す' grep -qF '"gs://example-config-
 check 'app-b: 設定ファイルの手順が無い' bash -c '! grep -q put-config "$1"' _ "$(inline app-b)"
 
 # 5. 2 回目（すべてある）: 作り直さず、トリガーは定義にそろえる
-run_setup "sa-$sa_a" "sa-$sa_b" role-deployJobImage role-deployConfigObject trigger-app-a trigger-app-b -- --apply
+run_setup "sa-$sa_a" "sa-$sa_b" role-deployJobImage role-deployImagePush role-deployConfigObject trigger-app-a trigger-app-b -- --apply
 check '2 回目の --apply は成功する' test "$status" -eq 0
 check '既にある SA・ロール・トリガーは作らない' not_called '^(iam service-accounts create|iam roles create|builds triggers create)'
 check 'トリガーを定義にそろえる' called "^builds triggers update github app-a --region=$region .*--require-approval --service-account=projects/$project/serviceAccounts/$sa_a "
 check 'カスタムロールの権限を定義にそろえる' called "^iam roles update deployJobImage --project $project .*--permissions=run.jobs.get,run.jobs.update,run.operations.get "
+check 'push のカスタムロールの権限を定義にそろえる' called "^iam roles update deployImagePush --project $project .*--permissions=artifactregistry.repositories.get,artifactregistry.repositories.downloadArtifacts,artifactregistry.repositories.uploadArtifacts,artifactregistry.tags.create,artifactregistry.tags.update "
 
 # 5b. filter が名前の似たトリガー（app-a-old）だけを返しても、ある扱いにしない
-run_setup "sa-$sa_a" "sa-$sa_b" role-deployJobImage role-deployConfigObject trigger-partial -- --apply
+run_setup "sa-$sa_a" "sa-$sa_b" role-deployJobImage role-deployImagePush role-deployConfigObject trigger-partial -- --apply
 check '似た名前だけなら --apply は成功する' test "$status" -eq 0
 check '似た名前だけならトリガーを作る' called "^builds triggers create github --name=app-a "
 check '似た名前のトリガーを update しない' not_called '^builds triggers update'
@@ -257,8 +268,8 @@ check 'バケットが uniform でなければ変更系を呼ばない' not_call
 
 # 9. 既定のロールに付けない権限が入っている（Google がロールを広げた）: 付与せずに止める
 for bad in iam.serviceAccountUser:iam.serviceAccounts.getAccessToken iam.serviceAccountUser:iam.serviceAccountKeys.create \
-  artifactregistry.writer:artifactregistry.repositories.delete logging.logWriter:secretmanager.versions.access \
-  artifactregistry.writer:storage.objects.get iam.serviceAccountUser:resourcemanager.projects.setIamPolicy; do
+  logging.logWriter:artifactregistry.attachments.delete logging.logWriter:secretmanager.versions.access \
+  logging.logWriter:storage.objects.get iam.serviceAccountUser:resourcemanager.projects.setIamPolicy; do
   run_setup "bad=$bad" -- --apply
   check "既定のロール ${bad%%:*} に ${bad#*:} があれば止まる" test "$status" -ne 0
   check "既定のロール ${bad%%:*} に ${bad#*:} があれば変更系を呼ばない" not_called "$mutating"
@@ -280,6 +291,14 @@ for perm in iam.serviceAccountKeys.create iam.serviceAccounts.getAccessToken iam
   check "deployJobImage に $perm があれば止まる" test "$status" -ne 0
   check "deployJobImage に $perm があれば gcloud を呼ばない" test ! -s "$log"
 done
+for perm in artifactregistry.attachments.delete artifactregistry.repositories.delete artifactregistry.tags.delete \
+  artifactregistry.repositories.setIamPolicy storage.objects.delete storage.objects.get; do
+  copy="$(mutate_script "iperm-$perm" "s#^  artifactregistry.repositories.uploadArtifacts artifactregistry.tags.create artifactregistry.tags.update)\$#  artifactregistry.repositories.uploadArtifacts artifactregistry.tags.create artifactregistry.tags.update $perm)#")"
+  grep -q "artifactregistry.tags.update $perm)" "$copy" || ng "写しに $perm を入れられなかった"
+  run_setup "script=$copy" --
+  check "deployImagePush に $perm があれば止まる" test "$status" -ne 0
+  check "deployImagePush に $perm があれば gcloud を呼ばない" test ! -s "$log"
+done
 for perm in storage.objects.get storage.objects.list run.jobs.run secretmanager.versions.access; do
   copy="$(mutate_script "cperm-$perm" "s#^config_role_permissions=(storage.objects.create storage.objects.delete)\$#config_role_permissions=(storage.objects.create storage.objects.delete $perm)#")"
   grep -q "storage.objects.delete $perm)" "$copy" || ng "写しに $perm を入れられなかった"
@@ -289,7 +308,7 @@ for perm in storage.objects.get storage.objects.list run.jobs.run secretmanager.
 done
 for role in roles/owner roles/editor roles/viewer roles/run.admin roles/run.developer roles/cloudbuild.builds.editor \
   roles/secretmanager.secretAccessor projects/other/roles/wide; do
-  copy="$(mutate_script "role-${role//\//-}" "s#^predefined_roles=(\"\$actas_role\" \"\$image_role\" \"\$log_role\")\$#predefined_roles=(\"\$actas_role\" \"\$image_role\" \"\$log_role\" $role)#")"
+  copy="$(mutate_script "role-${role//\//-}" "s#^predefined_roles=(\"\$actas_role\" \"\$log_role\")\$#predefined_roles=(\"\$actas_role\" \"\$log_role\" $role)#")"
   grep -qF "\"\$log_role\" $role)" "$copy" || ng "写しに $role を入れられなかった"
   run_setup "script=$copy" --
   check "付けるロールに $role があれば止まる" test "$status" -ne 0

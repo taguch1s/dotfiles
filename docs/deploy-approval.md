@@ -125,9 +125,11 @@ wsl/admin/setup-deploy-approval-gcp.sh --target-file <定義ファイル> --appr
 | --- | --- | --- |
 | カスタムロール `deployJobImage`（`run.jobs.get`・`run.jobs.update`・`run.operations.get`） | 定義の `jobs` の各ジョブ（ジョブ単位の IAM） | image の更新 |
 | `roles/iam.serviceAccountUser`（actAs） | 定義の `runtime_sa` の SA だけ（SA 単位の IAM） | ジョブを更新するには実行 SA への actAs が要る |
-| `roles/artifactregistry.writer` | 定義の `image` のリポジトリ | イメージの push。パッケージ名の IAM 条件は使えないので、リポジトリ単位（上の「上限」） |
+| カスタムロール `deployImagePush`（`artifactregistry.repositories.get`・`artifactregistry.repositories.downloadArtifacts`・`artifactregistry.repositories.uploadArtifacts`・`artifactregistry.tags.create`・`artifactregistry.tags.update`） | 定義の `image` のリポジトリ | イメージの push。パッケージ名の IAM 条件は使えないので、リポジトリ単位（上の「上限」）。`downloadArtifacts` は push の途中の layer の確認のために入れていて、同じリポジトリの image を pull できる |
 | カスタムロール `deployConfigObject`（`storage.objects.create`・`storage.objects.delete`）+ IAM 条件 `resource.name == "projects/_/buckets/<バケット>/objects/<object>"` | `config_dest` のバケット | object 1 つの置き直し（上書きには delete が要る） |
 | `roles/logging.logWriter` | project | ビルドのログ |
+
+`roles/artifactregistry.writer` は付けません。push に要らない権限（`artifactregistry.attachments.delete` などの削除、apt・yum・KFP の形式の書き込み、`packages.update`・`files.update`・`repositories.exportArtifacts` など）を含み、`*.delete` は下の「持たせないもの」に当たるからです。`deployImagePush` の権限は、Artifact Registry の IAM のドキュメント（[access-control](https://cloud.google.com/artifact-registry/docs/access-control)、[roles-permissions/artifactregistry](https://cloud.google.com/iam/docs/roles-permissions/artifactregistry)）と `gcloud iam roles describe roles/artifactregistry.writer`・`roles/artifactregistry.reader` の中身（2026-11-29）で選びました: push に `uploadArtifacts`・`tags.create`、tag の上書きに `tags.update`、リポジトリの確認と既にある layer の確認に `repositories.get`・`downloadArtifacts`。ドキュメントは docker の push を権限ごとに書いていないので、実機の初回の deploy で push が権限で失敗したら、足す権限を監督役に相談します（`*.delete`・リポジトリの作成や設定の変更・IAM の変更は足さない）。
 
 GitHub 接続（2nd gen）から source を取るのに deploy SA に要る権限は、一次情報に書かれていません（接続のトークンの Secret を読むのは Cloud Build の service agent）。スクリプトは付けません。実機で source の取得が権限で失敗したら、監督役に相談します（`roles/cloudbuild.readTokenAccessor` を repository 資源に付けるかの判断）。
 
@@ -210,7 +212,7 @@ gcloud projects remove-iam-policy-binding first-impression-490413 \
   gcloud iam service-accounts disable prod-deployer-<対象名>@first-impression-490413.iam.gserviceaccount.com --project=first-impression-490413
   ```
 
-- 全部消す（admin）: トリガー（`gcloud builds triggers delete <対象名> --region=asia-northeast1`）、deploy SA（`gcloud iam service-accounts delete prod-deployer-<対象名>@…`）、カスタムロール（`gcloud iam roles delete deployJobImage --project=first-impression-490413`、`deployConfigObject` も。この 2 つは全対象で共有するので、消すのは全対象を外すときだけ。1 対象だけ外すときはトリガーと deploy SA だけを消す）。
+- 全部消す（admin）: トリガー（`gcloud builds triggers delete <対象名> --region=asia-northeast1`）、deploy SA（`gcloud iam service-accounts delete prod-deployer-<対象名>@…`）、カスタムロール（`gcloud iam roles delete deployJobImage --project=first-impression-490413`、`deployImagePush`・`deployConfigObject` も。この 3 つは全対象で共有するので、消すのは全対象を外すときだけ。1 対象だけ外すときはトリガーと deploy SA だけを消す）。
 - 定義から一部だけ外したときの古い付与を外す（admin）: 対象を残したまま、ジョブを外す・`runtime_sa`・`image`・`config_dest` を変えたときは、deploy SA を消せないので、外したものの付与だけを外します。`<member>` は `serviceAccount:prod-deployer-<対象名>@first-impression-490413.iam.gserviceaccount.com` です。
 
   ```bash
@@ -223,7 +225,7 @@ gcloud projects remove-iam-policy-binding first-impression-490413 \
   # 前の image のリポジトリ。リポジトリが変わったときだけ（同じリポジトリの中でイメージ名だけ変えたときは外さない。付与はリポジトリ単位なので、外すと今の image も push できなくなる）。
   # ほかの対象が同じリポジトリを使っていても、付与は対象ごとの SA なので外してよい
   gcloud artifacts repositories remove-iam-policy-binding <前のリポジトリ> --location=asia-northeast1 --project=first-impression-490413 \
-    --member=<member> --role=roles/artifactregistry.writer
+    --member=<member> --role=projects/first-impression-490413/roles/deployImagePush
   # 前の config_dest（条件つきの付与なので、付けたときと同じ条件を渡す）
   gcloud storage buckets remove-iam-policy-binding gs://<前のバケット> --project=first-impression-490413 \
     --member=<member> --role=projects/first-impression-490413/roles/deployConfigObject \
