@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# wsl/dev/verify-dev-boundary.sh のうち、本番の deploy 用の SA（prod-deployer-*）の確認を、作り物の HOME で確かめる。
-# ほかの確認（役割の印・sudo・/mnt など）はこの環境の実物を見るので、ここでは prod-deployer の行だけを見る。
+# wsl/dev/verify-dev-boundary.sh のうち、本番の SA（prod-infra・infra-planner・prod-deployer-*）の確認を、作り物の HOME で確かめる。
+# ほかの確認（役割の印・sudo・/mnt など）はこの環境の実物を見るので、ここでは本番の SA の行だけを見る。
 set -euo pipefail
 
 repository_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -12,8 +12,8 @@ failures=0
 ng() { printf 'NG   %s\n' "$*" >&2; failures=1; }
 ok() { printf 'OK   %s\n' "$*"; }
 
-ok_line='OK    本番の deploy 用の SA（prod-deployer-*）の資格情報が ~/.config の下にない'
-ng_line='NG    本番の deploy 用の SA（prod-deployer-*）の資格情報が dev にある'
+ok_line='OK    本番の SA（prod-infra・infra-planner・prod-deployer-*）の資格情報が ~/.config の下にない'
+ng_line='NG    本番の SA（prod-infra・infra-planner・prod-deployer-*）の資格情報が dev にある'
 case_no=0
 # expect <OK|NG> <説明> <準備のコマンド...>: 新しい HOME で準備してから verify を実行し、prod-deployer の行を見る
 expect() {
@@ -29,7 +29,7 @@ expect() {
   elif [[ "$want" == NG ]] && grep -qF -- "$ng_line" <<<"$out" && ! grep -qxF -- "$ok_line" <<<"$out"; then
     ok "$description"
   else
-    ng "$description: $(grep -F 'prod-deployer' <<<"$out" || echo '行がない')"
+    ng "$description: $(grep -F '本番の SA' <<<"$out" || echo '行がない')"
   fi
 }
 
@@ -62,6 +62,18 @@ expect NG '~/.config の下の鍵の client_email が prod-deployer なら NG' k
 expect NG '別の gcloud の設定（credentials.db）に prod-deployer があれば NG' credentials_db hc-remote/gcloud "$sa"
 expect NG '既定の gcloud の credentials.db に prod-deployer があれば NG' credentials_db gcloud "$sa"
 expect NG 'legacy_credentials に prod-deployer があれば NG' legacy "$sa"
+
+infra_sa=prod-infra@first-impression-490413.iam.gserviceaccount.com
+planner_sa=infra-planner@first-impression-490413.iam.gserviceaccount.com
+expect NG 'gcloud の設定の account が prod-infra なら NG' gcloud_config "$infra_sa"
+expect NG '~/.config の下の鍵の client_email が prod-infra なら NG' key_file somewhere/deep "$infra_sa"
+expect NG 'credentials.db に prod-infra があれば NG' credentials_db hc-remote/gcloud "$infra_sa"
+expect NG 'legacy_credentials に prod-infra があれば NG' legacy "$infra_sa"
+expect NG 'gcloud の設定の account が infra-planner なら NG' gcloud_config "$planner_sa"
+expect NG '~/.config の下の鍵の client_email が infra-planner なら NG' key_file somewhere/deep "$planner_sa"
+expect NG 'credentials.db に infra-planner があれば NG' credentials_db gcloud "$planner_sa"
+expect NG 'legacy_credentials に infra-planner があれば NG' legacy "$planner_sa"
+expect OK '名前の一部が似ているだけ（my-prod-infra）なら OK' gcloud_config my-prod-infra@p.iam.gserviceaccount.com
 
 bash -n "$verify" || ng 'verify-dev-boundary.sh の構文'
 exit "$failures"

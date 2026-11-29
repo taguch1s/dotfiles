@@ -157,13 +157,14 @@ PY
 done
 [[ -d "$HOME/.config/gcloud" || -d "$HOME/.config/hc-remote/gcloud" ]] || ok 'gcloud の資格情報がない（~/.config/gcloud・~/.config/hc-remote/gcloud）'
 
-# 本番の deploy 用の SA（prod-deployer-*）は Cloud Build のトリガーの実行 SA で、鍵を作らず dev に置かない
-# （docs/deploy-approval.md）。~/.config の下のどの gcloud の設定・鍵のファイル（client_email）にもないことを確かめる。
+# 本番の SA（infra の変更の prod-infra、infra の plan の infra-planner、deploy の prod-deployer-*）は
+# Cloud Build のトリガーの実行 SA で、鍵を作らず dev に置かない（docs/infra-approval.md・docs/deploy.md）。
+# ~/.config の下のどの gcloud の設定・鍵のファイル（client_email）にもないことを確かめる。
 deployer_found="$(python3 - "$HOME/.config" <<'PY' 2>&1
 import json, os, re, sqlite3, sys
 
 root = sys.argv[1]
-pattern = re.compile(r"prod-deployer-[a-z0-9-]*@[a-z0-9.-]+")
+pattern = re.compile(r"(?<![a-z0-9-])(?:prod-deployer-[a-z0-9-]*|prod-infra|infra-planner)@[a-z0-9.-]+")
 found = set()
 for directory, subdirs, files in os.walk(root):
     for name in files:
@@ -181,7 +182,7 @@ for directory, subdirs, files in os.walk(root):
                 with open(path) as handle:
                     data = json.load(handle)
                 email = data.get("client_email", "") if isinstance(data, dict) else ""
-                if isinstance(email, str) and email.startswith("prod-deployer-"):
+                if isinstance(email, str) and pattern.match(email):
                     found.add(f"{path}: {email}")
             elif os.path.basename(directory) == "configurations" or name == "properties":
                 with open(path, errors="replace") as handle:
@@ -196,9 +197,9 @@ print("\n".join(sorted(found)))
 PY
 )"
 if [[ -n "$deployer_found" ]]; then
-  ng "本番の deploy 用の SA（prod-deployer-*）の資格情報が dev にある: $(tr '\n' ' ' <<<"$deployer_found")"
+  ng "本番の SA（prod-infra・infra-planner・prod-deployer-*）の資格情報が dev にある: $(tr '\n' ' ' <<<"$deployer_found")"
 else
-  ok '本番の deploy 用の SA（prod-deployer-*）の資格情報が ~/.config の下にない'
+  ok '本番の SA（prod-infra・infra-planner・prod-deployer-*）の資格情報が ~/.config の下にない'
 fi
 
 # SA の鍵は組織のポリシーで有効期限を強制できないので、古い鍵を警告する（NG にはしない。終了コードは変えない）。

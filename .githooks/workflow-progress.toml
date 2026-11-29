@@ -85,3 +85,7 @@ handoff = "issue-67.md"
 [[issue_branch]]
 branch = "fix/issue-69-deploy-approval-ar-role"
 handoff = "issue-69.md"
+
+[[issue_branch]]
+branch = "feature/issue-71-infra-approval"
+handoff = "issue-71.md"
