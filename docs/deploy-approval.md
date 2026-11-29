@@ -220,7 +220,8 @@ gcloud projects remove-iam-policy-binding first-impression-490413 \
   # 前の runtime_sa
   gcloud iam service-accounts remove-iam-policy-binding <前の runtime_sa> --project=first-impression-490413 \
     --member=<member> --role=roles/iam.serviceAccountUser
-  # 前の image のリポジトリ（ほかの対象が同じリポジトリを使っていても、付与は対象ごとの SA なので外してよい）
+  # 前の image のリポジトリ。リポジトリが変わったときだけ（同じリポジトリの中でイメージ名だけ変えたときは外さない。付与はリポジトリ単位なので、外すと今の image も push できなくなる）。
+  # ほかの対象が同じリポジトリを使っていても、付与は対象ごとの SA なので外してよい
   gcloud artifacts repositories remove-iam-policy-binding <前のリポジトリ> --location=asia-northeast1 --project=first-impression-490413 \
     --member=<member> --role=roles/artifactregistry.writer
   # 前の config_dest（条件つきの付与なので、付けたときと同じ条件を渡す）
