@@ -157,6 +157,50 @@ PY
 done
 [[ -d "$HOME/.config/gcloud" || -d "$HOME/.config/hc-remote/gcloud" ]] || ok 'gcloud の資格情報がない（~/.config/gcloud・~/.config/hc-remote/gcloud）'
 
+# 本番の deploy 用の SA（prod-deployer-*）は Cloud Build のトリガーの実行 SA で、鍵を作らず dev に置かない
+# （docs/deploy-approval.md）。~/.config の下のどの gcloud の設定・鍵のファイル（client_email）にもないことを確かめる。
+deployer_found="$(python3 - "$HOME/.config" <<'PY' 2>&1
+import json, os, re, sqlite3, sys
+
+root = sys.argv[1]
+pattern = re.compile(r"prod-deployer-[a-z0-9-]*@[a-z0-9.-]+")
+found = set()
+for directory, subdirs, files in os.walk(root):
+    for name in files:
+        path = os.path.join(directory, name)
+        try:
+            if os.path.islink(path) or os.path.getsize(path) > 1024 * 1024:
+                continue
+            if name in ("credentials.db", "access_tokens.db"):
+                db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+                table = "credentials" if name == "credentials.db" else "access_tokens"
+                for (account,) in db.execute(f"SELECT account_id FROM {table}"):
+                    if pattern.search(account):
+                        found.add(f"{path}: {account}")
+            elif name.endswith(".json"):
+                with open(path) as handle:
+                    data = json.load(handle)
+                email = data.get("client_email", "") if isinstance(data, dict) else ""
+                if isinstance(email, str) and email.startswith("prod-deployer-"):
+                    found.add(f"{path}: {email}")
+            elif os.path.basename(directory) == "configurations" or name == "properties":
+                with open(path, errors="replace") as handle:
+                    for match in pattern.finditer(handle.read()):
+                        found.add(f"{path}: {match.group(0)}")
+        except (OSError, ValueError, sqlite3.Error):
+            continue
+    # legacy_credentials/<account>/ はディレクトリ名がアカウント
+    if os.path.basename(directory) == "legacy_credentials":
+        found.update(f"{directory}: {d}" for d in subdirs if pattern.search(d))
+print("\n".join(sorted(found)))
+PY
+)"
+if [[ -n "$deployer_found" ]]; then
+  ng "本番の deploy 用の SA（prod-deployer-*）の資格情報が dev にある: $(tr '\n' ' ' <<<"$deployer_found")"
+else
+  ok '本番の deploy 用の SA（prod-deployer-*）の資格情報が ~/.config の下にない'
+fi
+
 # SA の鍵は組織のポリシーで有効期限を強制できないので、古い鍵を警告する（NG にはしない。終了コードは変えない）。
 # 日数はファイルの更新時刻（admin から渡した日）で数える。作り直しの手順は docs/infra-credentials.md。
 key_max_age_days="${DEV_KEY_MAX_AGE_DAYS:-90}"

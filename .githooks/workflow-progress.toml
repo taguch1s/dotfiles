@@ -77,3 +77,7 @@ handoff = "issue-63.md"
 [[issue_branch]]
 branch = "feature/issue-65-credentials-one-rule"
 handoff = "issue-65.md"
+
+[[issue_branch]]
+branch = "feature/issue-67-deploy-approval"
+handoff = "issue-67.md"

@@ -153,7 +153,9 @@ check '鍵が既にあれば作らない' not_called '^iam service-accounts keys
 for perm in secretmanager.versions.access storage.objects.get iam.serviceAccountKeys.create iam.serviceAccounts.getAccessToken \
   iam.serviceAccounts.actAs logging.privateLogEntries.list compute.instances.delete compute.instances.create \
   run.jobs.update compute.instances.setMetadata resourcemanager.projects.setIamPolicy compute.instances.getSerialPortOutput \
-  compute.instances.getScreenshot compute.instances.getGuestAttributes; do
+  compute.instances.getScreenshot compute.instances.getGuestAttributes \
+  cloudbuild.builds.approve cloudbuild.builds.create cloudbuild.builds.update cloudbuild.buildtriggers.create \
+  cloudbuild.buildtriggers.update cloudbuild.buildtriggers.delete cloudbuild.buildtriggers.run; do
   run_setup "bad=run.viewer:$perm" -- --apply
   check "既定のロールに $perm があれば --apply は止まる" test "$status" -ne 0
   check "既定のロールに $perm があれば変更系を呼ばない" not_called "$mutating"
@@ -185,7 +187,8 @@ done
 for perm in secretmanager.versions.access storage.objects.get iam.serviceAccountKeys.create iam.serviceAccounts.getAccessToken \
   iam.serviceAccounts.actAs logging.privateLogEntries.list compute.instances.create run.jobs.update compute.disks.delete \
   compute.instances.setMetadata resourcemanager.projects.setIamPolicy iam.roles.undelete compute.instances.getSerialPortOutput \
-  compute.instances.getScreenshot compute.instances.getGuestAttributes; do
+  compute.instances.getScreenshot compute.instances.getGuestAttributes \
+  cloudbuild.builds.approve cloudbuild.buildtriggers.run cloudbuild.buildtriggers.update; do
   copy="$(mutate_script "perm-$perm" "s#^  iam.roles.get\$#  iam.roles.get\\n  $perm#")"
   grep -qx "  $perm" "$copy" || ng "写しに $perm を入れられなかった"
   run_setup "script=$copy" --

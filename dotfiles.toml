@@ -276,6 +276,13 @@ mode = "manual"
 reason = "admin で SA と鍵を作り、dev へ渡して既定の gcloud に登録する。手順は docs/infra-credentials.md"
 
 [[config]]
+name = "本番の deploy の承認つきトリガー（Cloud Build）"
+source = "wsl/admin/setup-deploy-approval-gcp.sh"
+target = "Cloud Build のトリガーと prod-deployer-<対象名> の SA（GCP の側。ローカルのファイルは作らない）"
+mode = "manual"
+reason = "admin で定義ファイルを渡して作る。dev では --apply しない。手順は docs/deploy-approval.md"
+
+[[config]]
 name = "WSL (Windows)"
 source = "windows/.wslconfig"
 target = "%UserProfile%\\.wslconfig"

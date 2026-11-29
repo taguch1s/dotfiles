@@ -1,0 +1,22 @@
+# setup-deploy-approval-gcp.sh のテスト用の定義ファイル（名前はすべて作り物）。
+# 形の説明は docs/deploy-approval.md の「定義ファイルの形」。本物の定義ファイルは非公開リポジトリに置く。
+
+[[target]]
+name = "app-a"
+repository = "projects/first-impression-490413/locations/asia-northeast1/connections/github-conn/repositories/example-app"
+tag_pattern = "^deploy-app-a-[0-9]{8}-[0-9]{4}$"
+dockerfile = "docker/app-a.Dockerfile"
+image = "asia-northeast1-docker.pkg.dev/first-impression-490413/example-images/app-a"
+jobs = ["app-a-job-1", "app-a-job-2"]
+runtime_sa = "app-a-runner@first-impression-490413.iam.gserviceaccount.com"
+config_src = "config/app-a.toml"
+config_dest = "gs://example-config-bucket/app-a/config.toml"
+
+[[target]]
+name = "app-b"
+repository = "projects/first-impression-490413/locations/asia-northeast1/connections/github-conn/repositories/example-app"
+tag_pattern = "^deploy-app-b-[0-9]{8}-[0-9]{4}$"
+dockerfile = "docker/app-b.Dockerfile"
+image = "asia-northeast1-docker.pkg.dev/first-impression-490413/example-images-b/app-b"
+jobs = ["app-b-job"]
+runtime_sa = "app-b-runner@first-impression-490413.iam.gserviceaccount.com"
