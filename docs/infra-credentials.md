@@ -18,7 +18,7 @@ GCP の主体です。ほかのサービスは下の「dev にある資格情報
 | --- | --- | --- |
 | `dev-infra-viewer` | dev の既定の gcloud（`~/.config/gcloud`）。鍵は `~/.config/dev-infra/gcp-viewer-key.json` | 構成・状態・ログの読み取り。秘密の値とデータの本体は含めず、変更は一切できない |
 | `hc-remote-runner` | `~/.config/hc-remote/gcloud`（鍵は `~/.config/hc-remote/gcp-key.json`） | `hc-remote-*` の VM・disk の操作。IAM 条件 + quota + budget で上限を固定する（[hc-remote-gcp.md](hc-remote-gcp.md)） |
-| `dev-deployer` | `~/.config/dev-deployer/gcloud`（`CLOUDSDK_CONFIG` で deploy のときだけ使う。鍵は `~/.config/dev-deployer/gcp-deployer-key.json`） | mlbot-dev の `cloudrun.sh` の deploy と運転の操作（Cloud Run のジョブ、Scheduler、ビルド、設定ファイル 1 つ）。IAM の変更・SA の鍵・Secret の値・API の有効化は無い（[deploy.md](deploy.md) の「`dev-deployer` の権限」と「上限」） |
+| `dev-deployer` | `~/.config/dev-deployer/gcloud`（`CLOUDSDK_CONFIG` で deploy のときだけ使う。鍵は `~/.config/dev-deployer/gcp-deployer-key.json`） | mlbot-dev の `cloudrun.sh` の deploy と運転の操作（Cloud Run のジョブ、Scheduler、ビルド、設定ファイル 1 つ、Artifact Registry のリポジトリ `mlbot` の読み取り）。IAM の変更・SA の鍵・Secret の値・API の有効化は無い（[deploy.md](deploy.md) の「`dev-deployer` の権限」と「上限」） |
 | ユーザー本人 | admin（`Ubuntu-24.04`）だけ | IAM、SA の鍵、firewall、quota、課金、秘密の値、SA の作成と API の有効化（[infra-approval.md](infra-approval.md)） |
 
 ### 本番の deploy と infra の変更（Issue #71、D-20261130-0139）
