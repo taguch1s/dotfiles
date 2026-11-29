@@ -18,29 +18,12 @@ GCP の主体です。ほかのサービスは下の「dev にある資格情報
 | --- | --- | --- |
 | `dev-infra-viewer` | dev の既定の gcloud（`~/.config/gcloud`）。鍵は `~/.config/dev-infra/gcp-viewer-key.json` | 構成・状態・ログの読み取り。秘密の値とデータの本体は含めず、変更は一切できない |
 | `hc-remote-runner` | `~/.config/hc-remote/gcloud`（鍵は `~/.config/hc-remote/gcp-key.json`） | `hc-remote-*` の VM・disk の操作。IAM 条件 + quota + budget で上限を固定する（[hc-remote-gcp.md](hc-remote-gcp.md)） |
-| ユーザー本人 | admin（`Ubuntu-24.04`）だけ。承認は Cloud Console（スマホのブラウザでも可） | IAM、SA の鍵、firewall、quota、課金、秘密の値、本番の infra の変更の承認（Cloud Build の `infra-apply` の Approve）、最初の 1 回の bootstrap と、仕組みが壊れたときの admin の運用 |
+| `dev-deployer` | `~/.config/dev-deployer/gcloud`（`CLOUDSDK_CONFIG` で deploy のときだけ使う。鍵は `~/.config/dev-deployer/gcp-deployer-key.json`） | mlbot-dev の `cloudrun.sh` の deploy と運転の操作（Cloud Run のジョブ、Scheduler、ビルド、設定ファイル 1 つ）。IAM の変更・SA の鍵・Secret の値・API の有効化は無い（[deploy.md](deploy.md) の「`dev-deployer` の権限」と「上限」） |
+| ユーザー本人 | admin（`Ubuntu-24.04`）だけ | IAM、SA の鍵、firewall、quota、課金、秘密の値、SA の作成と API の有効化（[infra-approval.md](infra-approval.md)） |
 
-dev に置かない主体（どれも Cloud Build のトリガーの実行 SA で、鍵は作らない。dev にないことは `wsl/dev/verify-dev-boundary.sh` が確かめる）:
+### 本番の deploy と infra の変更（Issue #71、D-20261130-0139）
 
-| 主体 | どこで動くか | できること |
-| --- | --- | --- |
-| `prod-infra`（infra SA） | `infra-apply` のトリガー（承認つき）の実行 SA | `roles/owner`（project の全権）。ユーザーが Approve したビルドの中だけで、承認した commit の infra スクリプトを実行する（[infra-approval.md](infra-approval.md)） |
-| `infra-planner`（plan SA） | `infra-plan` のトリガー（承認なし）の実行 SA | `dev-infra-viewer` と同じ読み取り + ログの書き込み。infra スクリプトの dry-run と不変条件の検査 |
-| `prod-deployer-<対象名>`（deploy SA） | 対象ごとの deploy のトリガー（承認なし）の実行 SA | その対象のイメージの push、決めたジョブの image の更新、設定ファイル 1 つの置き直し（[deploy.md](deploy.md)） |
-
-### 本番の infra の変更と deploy（Issue #71）
-
-本番の infra（SA・付与・トリガー・ジョブの定義など）の作成・変更は、ユーザーが Cloud Build の Console で `infra-apply` を Approve したときだけ動きます。application の deploy は承認なしの tag のトリガーで動き、監督役が決めます（D-20261129-2345）。dev は tag を push してビルドを起こせるだけで、承認・ビルドの作成・トリガーの変更の権限は dev のどの SA にもありません。流れ・最初の 1 回・止め方は [infra-approval.md](infra-approval.md) と [deploy.md](deploy.md) にあります。
-
-上限:
-
-| 場面 | 起こせること |
-| --- | --- |
-| 承認なしで dev から（infra） | `infra-plan` のビルド（`infra-planner` の読み取りの範囲。dev の `dev-infra-viewer` と同じ）と、承認待ちの `infra-apply` を作ること |
-| 承認なしで dev から（deploy） | deploy SA の権限まで。deploy したコードは、ジョブの次の実行で本番の実行 SA の権限すべて（Secret の値を読むことを含む）を使える。dev の `gh` のトークンは main に書け、tag は main 以外の commit にも付けられるので、エージェントが選んだ任意の commit を本番で動かせる（ユーザーが受け入れた） |
-| 承認された `infra-apply` | project の全権。Approve は「この commit の infra スクリプトを owner で実行してよい」という判断で、ユーザーは plan と compare の差分で決める |
-
-承認できる主体をユーザー本人と `prod-infra`（と Google 管理の service agent）に限り、dev の SA・`infra-planner`・deploy SA に承認・ビルドの作成・トリガーの変更・actAs・`setIamPolicy` が無いことは、`wsl/admin/check-infra-invariants-gcp.sh` が infra の変更の前後に確かめます（[infra-approval.md](infra-approval.md) の「不変条件」）。
+本番への deploy は、ユーザーが chat で OK と言ったものを、ワーカーが dev から `dev-deployer` で行います（[deploy.md](deploy.md)）。SA・IAM・API の変更はユーザーが admin で行います（[infra-approval.md](infra-approval.md)）。dev のどの SA も、自分や他の SA の権限を広げられません（`setIamPolicy`・SA の鍵の作成・ロールの変更が無い）。ただし、既定のビルド SA を `mlbot-builder` にするまでは、`--service-account` なしのビルドで既定のビルド SA（今は Compute Engine の既定の SA）の権限に届きうる例外があります（[deploy.md](deploy.md) の「上限」）。承認つきの仕組み（`prod-infra`・`infra-planner`・`prod-deployer-*`）は採らず、GCP に作っていません。`verify-dev-boundary.sh` がそれらの資格情報を dev で NG にする検査は残しています。
 
 ### git の認証は dev に通しているのに、なぜ GCP の本人の資格情報は置かないのか
 
@@ -75,7 +58,7 @@ admin: ユーザーが dry-run の表示を確かめて --apply（終わった�
 dev: 適用後の状態を読み取り専用 SA で確かめる
 ```
 
-admin が要るのは `--apply` の 1 回だけです。`wsl/admin/setup-hc-remote-gcp.sh`・`wsl/admin/setup-dev-infra-viewer-gcp.sh`・`wsl/admin/setup-deploy-gcp.sh`・`wsl/admin/bootstrap-infra-approval-gcp.sh` は、dev（`/etc/dotfiles-role` が `dev`）では dry-run だけが動き、`--apply` は gcloud を呼ぶ前に止まります。
+admin が要るのは `--apply` の 1 回だけです。`wsl/admin/setup-hc-remote-gcp.sh`・`wsl/admin/setup-dev-infra-viewer-gcp.sh`・`wsl/admin/setup-dev-deployer-gcp.sh`（と、使っていない `setup-deploy-gcp.sh`・`bootstrap-infra-approval-gcp.sh`）は、dev（`/etc/dotfiles-role` が `dev`）では dry-run だけが動き、`--apply` は gcloud を呼ぶ前に止まります。
 
 admin で `--apply` するスクリプトは dev のエージェントが書いたものです。ユーザーは admin で同じスクリプトの dry-run を実行し、表示された変更系のコマンド（`(dry-run) gcloud …` の行）を読んでから `--apply` します。`--apply` は、dry-run が表示したものと同じ引数で gcloud を呼びます（`setup-dev-infra-viewer-gcp.sh` は `tests/test_setup_dev_infra_viewer_gcp.sh` で、表示と呼び出しが同じことを確かめている。`setup-hc-remote-gcp.sh` のテストは、dry-run が変更系を呼ばないことと dev で `--apply` が止まることだけを確かめている）。
 
@@ -90,12 +73,8 @@ admin で `--apply` するスクリプトは dev のエージェントが書い�
 | `hc-remote-runner` に読み取りを足して兼用する | 用途の違う権限が 1 つの鍵に混ざり、鍵の無効化も監査も分けられなくなる |
 | `roles/viewer` を付ける | 全サービスの読み取りが入り、サービスが増えるたびに勝手に広がるので、上限を固定できない |
 | 開発用の project に閉じた SA に、広い書き込みを持たせる | 開発用の project は作らない。必要になったら別の Issue で決める（2026-11-29 のユーザーの決定、D-20261129-0124） |
-| 本番の infra の変更: chat の approve だけ（infra の権限の鍵を dev に置き、hook・監督役の手順で止める） | approve をすり抜けたときの上限が project の全権になる。hook は歯止めで、防御線ではない |
-| 本番の infra の変更: admin の手作業のまま（#67） | ユーザーの手作業を無くす決定（D-20261129-2345）に反する |
-| 本番の infra の変更: Privileged Access Manager・時間を切った IAM 条件 | PAM は組織のない project で使えるかが一次情報で分からない。どちらも承認後の時間内は dev の SA が強い権限を持ち、IAM 条件は毎回 admin が要る |
-| 本番の infra の変更: GitHub Environments の承認 | GitHub Free の非公開リポジトリでは使えない。承認者のトークン（dev の `gh`）で REST から承認できてしまう |
-| 本番の deploy を承認つきにする（#67） | deploy は任せてよい（D-20261129-2345 の 2）。deploy の採らない案は [deploy.md](deploy.md) の「採らない案」 |
-| 本番の deploy: deploy SA の鍵を dev に置く・dev の SA にビルドの作成と actAs を足す | 鍵を作らない決まりを崩す。dev の SA が任意の手順のビルドを deploy SA で動かせる |
+| 本番の infra の変更: infra の権限（IAM の変更を含む）の鍵を dev に置き、chat の OK・hook・監督役の手順で止める | 決まりをすり抜けたときの上限が project の全権になる。hook は歯止めで、防御線ではない。SA・IAM・API の変更はまれなので admin のまま |
+| 承認つきの仕組み（Cloud Build の `infra-apply` の Approve、tag のトリガーの deploy。PR #72） | ユーザーの決定 D-20261130-0139（承認の機能は要らない。chat の OK で merge して deploy してよい）。[infra-approval.md](infra-approval.md) の「採らない案」 |
 
 ## dev にある資格情報の棚卸し（2026-11-29）
 
@@ -103,6 +82,7 @@ admin で `--apply` するスクリプトは dev のエージェントが書い�
 | --- | --- | --- | --- | --- |
 | GCP `dev-infra-viewer` | `~/.config/dev-infra/gcp-viewer-key.json`、既定の `~/.config/gcloud` | 権限を絞った SA | 下の「読み取り専用 SA のロール」の読み取りだけ。秘密の値・Cloud Storage のデータ・データアクセスの監査ログは読めない | 下の「鍵の作り直し・無効化」 |
 | GCP `hc-remote-runner` | `~/.config/hc-remote/gcp-key.json`、`~/.config/hc-remote/gcloud` | 権限を絞った SA | `hc-remote-*` の VM・disk だけ、quota・budget（[hc-remote-gcp.md](hc-remote-gcp.md) の「被害の上限」） | [hc-remote-gcp.md](hc-remote-gcp.md) の「鍵の作り直し・無効化」 |
+| GCP `dev-deployer` | `~/.config/dev-deployer/gcp-deployer-key.json`、`~/.config/dev-deployer/gcloud` | 権限を絞った SA（ユーザーが受け入れた上限。D-20261130-0139） | [deploy.md](deploy.md) の「上限」 | [deploy.md](deploy.md) の「止め方・鍵」 |
 | GCP のユーザー本人 | 置かない（admin だけ） | 置かない | — | `verify-dev-boundary.sh` が見つけたら NG |
 | GitHub（`gh` のトークン） | `~/.config/gh` | 受け入れたリスク（#26。スコープは限定していない） | トークンのスコープ（ユーザーのリポジトリへの書き込みを含む） | GitHub の Settings の「Applications」→「Authorized OAuth Apps」で GitHub CLI を取り消し、dev で `gh auth logout` |
 | Modal のトークン | `~/.modal.toml` | 受け入れたリスク（ワークスペース全体で、資源を絞れない） | Modal のワークスペースの使用額（無料枠と hc-remote の記録上の予算。[hc-remote.md](hc-remote.md)）。Modal の Secret を関数に渡して読める | Modal の Settings の「API Tokens」で取り消す |

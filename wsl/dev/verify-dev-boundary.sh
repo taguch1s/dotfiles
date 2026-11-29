@@ -95,15 +95,17 @@ fi
 
 # GCP: dev にはユーザー本人の gcloud の資格情報を置かない。gcloud の設定ごとに、あってよい service account を
 # 1 つに決める（docs/infra-credentials.md）。既定の ~/.config/gcloud は読み取り専用の dev-infra-viewer だけ、
-# hc-remote の専用の設定（CLOUDSDK_CONFIG=~/.config/hc-remote/gcloud）は hc-remote-runner だけ。
+# hc-remote の専用の設定（CLOUDSDK_CONFIG=~/.config/hc-remote/gcloud）は hc-remote-runner だけ、
+# deploy の専用の設定（CLOUDSDK_CONFIG=~/.config/dev-deployer/gcloud）は dev-deployer だけ（docs/deploy.md）。
 gcp_project="${DEV_GCP_PROJECT:-first-impression-490413}"
 gcloud_allowed() {  # gcloud_allowed <gcloud の設定ディレクトリ>: あってよい SA のメールアドレス
   case "$1" in
     "$HOME/.config/gcloud") printf 'dev-infra-viewer@%s.iam.gserviceaccount.com' "$gcp_project" ;;
     "$HOME/.config/hc-remote/gcloud") printf 'hc-remote-runner@%s.iam.gserviceaccount.com' "$gcp_project" ;;
+    "$HOME/.config/dev-deployer/gcloud") printf 'dev-deployer@%s.iam.gserviceaccount.com' "$gcp_project" ;;
   esac
 }
-for gcloud_dir in "$HOME/.config/gcloud" "$HOME/.config/hc-remote/gcloud"; do
+for gcloud_dir in "$HOME/.config/gcloud" "$HOME/.config/hc-remote/gcloud" "$HOME/.config/dev-deployer/gcloud"; do
   [[ -d "$gcloud_dir" ]] || continue
   allowed_sa="$(gcloud_allowed "$gcloud_dir")"
   user_accounts="$(python3 - "$gcloud_dir" "$allowed_sa" <<'PY' 2>&1
@@ -155,7 +157,8 @@ PY
     ok "gcloud の資格情報は決めた SA（${allowed_sa}）だけか、ない: ${gcloud_dir}"
   fi
 done
-[[ -d "$HOME/.config/gcloud" || -d "$HOME/.config/hc-remote/gcloud" ]] || ok 'gcloud の資格情報がない（~/.config/gcloud・~/.config/hc-remote/gcloud）'
+[[ -d "$HOME/.config/gcloud" || -d "$HOME/.config/hc-remote/gcloud" || -d "$HOME/.config/dev-deployer/gcloud" ]] \
+  || ok 'gcloud の資格情報がない（~/.config/gcloud・~/.config/hc-remote/gcloud・~/.config/dev-deployer/gcloud）'
 
 # 本番の SA（infra の変更の prod-infra、infra の plan の infra-planner、deploy の prod-deployer-*）は
 # Cloud Build のトリガーの実行 SA で、鍵を作らず dev に置かない（docs/infra-approval.md・docs/deploy.md）。
@@ -209,7 +212,8 @@ if [[ ! "$key_max_age_days" =~ ^[0-9]+$ ]]; then
   printf 'WARN  DEV_KEY_MAX_AGE_DAYS が整数ではないので 90 日で確かめる: %s\n' "$key_max_age_days"
   key_max_age_days=90
 fi
-for key_path in "$HOME/.config/dev-infra/gcp-viewer-key.json" "$HOME/.config/hc-remote/gcp-key.json"; do
+for key_path in "$HOME/.config/dev-infra/gcp-viewer-key.json" "$HOME/.config/hc-remote/gcp-key.json" \
+  "$HOME/.config/dev-deployer/gcp-deployer-key.json"; do
   [[ -f "$key_path" ]] || continue
   key_age_days=$((($(date +%s) - $(stat -c %Y "$key_path")) / 86400))
   if ((key_age_days > key_max_age_days)); then

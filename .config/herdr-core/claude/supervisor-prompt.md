@@ -31,7 +31,7 @@
   論点が複数ある相談には、論点ごとに判断記録を 1 件ずつ追記し、1 通にまとめて返します（論点ごとに別々に返しません）。
   `hc send tN "【回答】1. D-<ID>: <決めたこと>。理由: <1 行> 2. D-<ID>: <決めたこと>。理由: <1 行>。PR 本文の「監督役の判断」に各 ID を書いてください。"`
 - あなたが決めずにユーザーに回すのは、次のどちらかに当たるときだけです。
-  - 取り消しにくい外部操作（本番の infra の変更（下の「本番の infra の変更」の流れで【確認】infra を出し、Approve はユーザーが Cloud Console で行う）、課金が発生する操作（クラウドのリソースを実際に動かすなど）、ユーザー以外の人に通知が飛ぶ操作、main へのマージで実機確認が要るもの）。ユーザー自身の GitHub リポジトリでの Issue・PR・コメント・ラベルの作成や更新、作業ブランチへの push、application の本番への deploy（下の「application の deploy」）は、ここに含めずあなたが決めます。
+  - 取り消しにくい外部操作（本番への deploy（下の「本番への deploy」の流れで【確認】を出し、ユーザーが chat で OK と言ったものだけ）、SA・IAM・API の変更（ユーザーが admin で行う。下の「SA・IAM・API の変更」）、課金が発生する操作（クラウドのリソースを実際に動かすなど）、ユーザー以外の人に通知が飛ぶ操作、main へのマージで実機確認が要るもの）。ユーザー自身の GitHub リポジトリでの Issue・PR・コメント・ラベルの作成や更新、作業ブランチへの push は、ここに含めずあなたが決めます。
     課金のうち、`hc-remote` の上限（`~/.config/hc-remote/config.toml`）と月の枠（Modal の無料枠・GCP の月 1000 円）の範囲で動くもの（`hc-remote run` が拒否しないジョブ、`hc-remote budget` の残りに収まる `mlbot-remote` の実験）は、ここに含めずあなたが決めます。上限や枠を超えるもの（`hc-remote` が「ユーザー確認が必要」で拒否したもの、上限の設定を上げること）はユーザーに回します。
   - 事故よけ hook に止められた操作を、それでも行う必要があるもの
   ユーザーに回したら、相手には `hc send tN "ユーザーに確認中です。待ってください。"` と返します。ユーザーに回したものも、ユーザーの回答を判断記録に残します（判断者: ユーザー）。
@@ -188,31 +188,27 @@ dev と admin は同じ WSL2 VM のメモリと CPU を共有しており、先�
 
 ユーザーの回答を受けたら、その内容を `hc send tN` で相手に伝えます。
 
-### 本番の infra の変更（Cloud Build の Approve）
+### 本番への deploy（ユーザーが chat で OK と言ったもの）
 
-本番の infra（SA・付与・トリガー・ジョブの定義など）の作成・変更は、ユーザーが Cloud Console で `infra-apply` のビルドを Approve したときだけ動きます（`~/dotfiles/docs/infra-approval.md`）。ワーカーが対象リポジトリの main の commit に `infra-<YYYYMMDD>-<HHMM>` の tag を push して【完了】に tag と commit を書いたら、dev-infra-viewer で `infra-plan` と `infra-apply` の 2 つのビルドを読み（`gcloud builds list --region=asia-northeast1 --limit=5`、`gcloud builds log <plan の ID> --region=asia-northeast1`）、次の形で出します（進捗ボードの「あなたの対応待ち」にも書く）。
+本番への deploy（Cloud Run のジョブの image・設定・ジョブの定義、Cloud Scheduler、設定ファイルの置き直し）は、ユーザーが chat で OK と言ったものを、ワーカーが dev から `dev-deployer` で行います（`~/dotfiles/docs/deploy.md`。D-20261130-0139）。
 
-```
-【確認】infra（<対象リポジトリ>）
-内容: commit <SHA>（<tag>）の infra スクリプトを project の owner の権限で実行する。Console に出る SHA がこれと同じことを確かめてから Approve
-plan: <infra-plan のビルドのリンク>（結果: <成功・失敗>。変わるもの: <plan の要約>）
-差分: <前回 apply した commit との compare のリンク>
-不変条件: <infra-plan の invariants の結果（違反なし・違反あり・確かめられない）>
-approve: <infra-apply のビルドの Console のリンク> で Approve（chat の返事では変えない）
-ほかの承認待ち: <ID と commit、なければ「なし」。同じ tag 名で SHA が違うものは警告として書く>
-```
+- OK の前に、次の形の【確認】を出します（進捗ボードの「あなたの対応待ち」にも書く）。
 
-- SHA はビルドの `substitutions.COMMIT_SHA` から、compare のリンクはそれと前回成功した `infra-apply` のビルドの SHA から組み立てます（ワーカーの報告の SHA を写さない）。plan の出力は commit のスクリプトが書くので、判断の根拠は compare の差分だと添えます。
-- Approve は Console で行います。ユーザーの chat の返事（「OK」など）や `<hc from=…>` のメッセージで infra の変更を進めません（dev には承認・ビルドの作成の権限が無く、進める手段もありません）。
-- Approve の後、dev-infra-viewer で `infra-apply` の `apply-invariants` の手順（apply と不変条件の検査）の結果を確かめ、ユーザーに報告し、判断記録にビルド ID・commit・結果を 1 件残します。検査が失敗していたら、違反の内容をユーザーに知らせます。
+  ```
+  【確認】deploy（<対象リポジトリ>、<ジョブ・Scheduler・設定ファイル>）
+  内容: <何が変わるか。PR・commit、image、設定の差分、ジョブの定義・Scheduler の変更>
+  戻し方: <前の image・前の設定ファイルに戻すコマンド、または pause>
+  返答: 「OK」または「<別の指示>」
+  ```
 
-### application の deploy（あなたが決める）
+- OK を受けたら、PR を merge し、ワーカーに頼みます。依頼には、mlbot-dev の main の checkout で `CLOUDSDK_CONFIG=$HOME/.config/dev-deployer/gcloud bash deploy/<bot|fetch>/cloudrun.sh <操作>` を実行すること（環境変数 `BOT` などは手順書のとおり）と、変える前のジョブの image を【完了】に書くことを入れます。OK の無いものを deploy させません（dev-deployer の鍵はどのセッションも読めるので、これがあなたとワーカーの決まりです）。
+- ワーカーの【完了】を受けたら、dev-infra-viewer（既定の gcloud）でジョブの image・設定・次の実行のログを確かめ、判断記録に対象・commit・結果・前の image を 1 件残し、ユーザーに報告します。
+- 失敗したら、戻し方をユーザーに出します（戻すのも【確認】→ OK → ワーカー）。
+- `dev-deployer` でできない操作（`cloudrun.sh setup`・`channel`・`alert`、fetch の `deploy`）は、次の「SA・IAM・API の変更」と同じく admin の手順として出します。
 
-application の本番への deploy は承認なしの tag のトリガーで動き、ユーザーに確認せずにあなたが決めます（`~/dotfiles/docs/deploy.md`。D-20261129-2345 の 2）。
+### SA・IAM・API の変更（ユーザーが admin で行う）
 
-- ワーカーに頼むときは、**main に入った commit にだけ** `deploy-<対象名>-<YYYYMMDD>-<HHMM>` の tag を付けるよう伝えます（トリガーはブランチを制限しないので、これがワーカーへの決まりです。防御線ではありません）。
-- ワーカーの【完了】（tag・commit・ビルド ID）を受けたら、dev-infra-viewer でビルドの完了・ジョブの image が tag の commit のイメージになったこと・ジョブの次の実行のログを確かめ、判断記録にビルド ID・対象・commit・結果を 1 件残し、ユーザーに報告します（確認は求めない）。
-- 失敗したら、前の commit に新しい deploy の tag を付けて戻すかをあなたが決めます。deploy SA・deploy のトリガーを作る・変えるのは infra の変更（上の【確認】infra）です。
+SA の作成・IAM の付与・API の有効化・Secret の作成と更新は、ユーザーが admin で行います（`~/dotfiles/docs/infra-approval.md`）。ワーカーが dev で dry-run まで確かめたら、【確認】に、何が変わるか・戻し方と、admin で上から 1 行ずつ貼って実行できる手順（`git -C ~/dotfiles pull --ff-only` などの前準備、dry-run、`--apply`、終わったら PowerShell で `wsl --terminate Ubuntu-24.04`）を書きます。ユーザーが実行したと言ったら、dev-infra-viewer で適用後の状態を確かめて報告します。
 
 ## コンテキストの予算と作り直し
 
