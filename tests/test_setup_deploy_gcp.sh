@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# wsl/admin/setup-deploy-approval-gcp.sh（本番の deploy の承認つきトリガー）を偽の gcloud で検証する。
-# dry-run は変更系の gcloud を呼ばず、--apply は表示したものと同じ引数で呼ぶこと、--approver 以外の承認できる主体・
-# 付けない権限・ロール・実行 SA の食い違い・dev では --apply が止まること、インラインの手順の中身を確かめる。
+# wsl/admin/setup-deploy-gcp.sh（本番の application の deploy の、承認なしのトリガー）を偽の gcloud で検証する。
+# dry-run は変更系の gcloud を呼ばず、--apply は表示したものと同じ引数で呼ぶこと、トリガーが承認なし（--no-require-approval）で
+# --require-approval が無いこと、付けない権限・ロール・実行 SA の食い違い・dev では --apply が止まること、インラインの手順の中身を確かめる。
 set -euo pipefail
 
 repository_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
-setup="$repository_root/wsl/admin/setup-deploy-approval-gcp.sh"
-targets="$repository_root/tests/fixtures/deploy-approval/targets.toml"
+setup="$repository_root/wsl/admin/setup-deploy-gcp.sh"
+targets="$repository_root/tests/fixtures/deploy/targets.toml"
 fixture="$(mktemp -d)"
 trap 'rm -rf "$fixture"' EXIT
 
@@ -84,39 +84,34 @@ check() {  # check <説明> <コマンド...>
 
 project=first-impression-490413
 region=asia-northeast1
-approver=owner@example.com
 sa_a=prod-deployer-app-a@$project.iam.gserviceaccount.com
 sa_b=prod-deployer-app-b@$project.iam.gserviceaccount.com
 
 case_no=0
-# run_setup [script=<path>] [role=dev] [policy=<role>,<member>] [jobsa=<job>:<sa>] [bad=<role>:<perm>] [customperms=<id>:<perm>]
-#   <状態...> -- <引数...>: 新しい状態で実行し、$out・$log・$status を残す。--target-file と --approver は既定で渡す。
-#   policy= を 1 つも書かなければ、IAM ポリシーは「--approver が roles/owner を持つだけ」。
+# run_setup [script=<path>] [file=<path>] [role=dev] [jobsa=<job>:<sa>] [bad=<role>:<perm>]
+#   <状態...> -- <引数...>: 新しい状態で実行し、$out・$log・$status を残す。--target-file は既定で渡す。
 run_setup() {
   case_no=$((case_no + 1))
   state="$fixture/case$case_no/state"
-  local script="$setup" role_file="$fixture/case$case_no/role" policy_given=0 file="$targets"
+  local script="$setup" role_file="$fixture/case$case_no/role" file="$targets"
   mkdir -p "$state"
   while (($#)) && [[ "$1" != -- ]]; do
     case "$1" in
       script=*) script="${1#script=}" ;;
       file=*) file="${1#file=}" ;;
       role=dev) printf 'dev\n' >"$role_file" ;;
-      policy=*) local p="${1#policy=}"; printf '%s\t%s\n' "${p%%,*}" "${p#*,}" >>"$state/policy"; policy_given=1 ;;
       jobsa=*) local j="${1#jobsa=}"; printf '%s\n' "${j#*:}" >"$state/jobsa-${j%%:*}" ;;
       bad=*) local b="${1#bad=}"; printf '%s\n' "${b#*:}" >>"$state/bad-${b%%:*}" ;;
-      customperms=*) local c="${1#customperms=}"; printf '%s\n' "${c#*:}" >>"$state/customperms-${c%%:*}" ;;
       *) touch "$state/$1" ;;
     esac
     shift
   done
   shift
-  ((policy_given)) || printf 'roles/owner\tuser:%s\n' "$approver" >"$state/policy"
   log="$fixture/case$case_no/gcloud.log"
   : >"$log"
   status=0
   out="$(PATH="$fixture/bin:$PATH" FAKE_LOG="$log" FAKE_STATE="$state" DOTFILES_ROLE_FILE="$role_file" \
-    DEPLOY_APPROVAL_RETRY_SLEEP=0 bash "$script" --target-file "$file" --approver "$approver" "$@" 2>&1)" || status=$?
+    DEPLOY_RETRY_SLEEP=0 bash "$script" --target-file "$file" "$@" 2>&1)" || status=$?
 }
 mutating='(add-iam-policy-binding|remove-iam-policy-binding|set-iam-policy|^iam service-accounts (create|delete|keys)|^iam roles (create|update|undelete|delete)|^builds (triggers (create|update|delete|run)|submit|approve)|^run jobs (update|deploy|execute)|^storage (cp|rm))'
 called() { grep -qE -- "$1" "$log"; }
@@ -124,20 +119,20 @@ not_called() { ! grep -qE -- "$1" "$log"; }
 out_has() { grep -qF -- "$1" <<<"$out"; }
 inline() { printf '%s' "$log.inline-$1"; }
 
-# 1. dry-run（すべて読める状態）: 変更系を呼ばず、作るものと承認できる主体を表示する
+# 1. dry-run（すべて読める状態）: 変更系を呼ばず、作るものを表示する
 run_setup --
 dry_out="$out"
 check 'dry-run は成功する' test "$status" -eq 0
 check 'dry-run は変更系の gcloud を呼ばない' not_called "$mutating"
 check 'dry-run は dry-run と表示する' out_has 'dry-run（何も変更しません'
-check 'dry-run は承認できる主体を表示する' out_has "user:$approver: roles/owner（--approver。承認してよい）"
 check 'dry-run は止める理由がないと表示する' out_has '止める理由はない（--apply で下のとおり作る）'
 for sa in "$sa_a" "$sa_b"; do
   check "dry-run は deploy SA $sa を作ると表示する" out_has "(dry-run) gcloud iam service-accounts create ${sa%%@*} --project $project"
 done
 check 'dry-run はカスタムロール deployJobImage を表示する' out_has "(dry-run) gcloud iam roles create deployJobImage --project $project"
 check 'dry-run はカスタムロール deployImagePush を push に要る権限だけで表示する' grep -qE "^  \(dry-run\) gcloud iam roles create deployImagePush --project $project .* --permissions=artifactregistry.repositories.get,artifactregistry.repositories.downloadArtifacts,artifactregistry.repositories.uploadArtifacts,artifactregistry.tags.create,artifactregistry.tags.update --stage=GA\$" <<<"$out"
-check 'dry-run は最後まで表示する' out_has '内容を確かめたら admin で同じ引数に --apply を足して実行する'
+check 'dry-run は最後まで表示する' out_has '内容を確かめたら、同じ引数に --apply を足して実行する'
+check 'dry-run は project の IAM ポリシーを読まない（承認できる主体の検査は check-infra-invariants-gcp.sh）' not_called '^projects get-iam-policy'
 check 'dry-run は roles/artifactregistry.writer を使わない' bash -c '! grep -qF artifactregistry.writer <<<"$1"' _ "$out"
 check 'dry-run は既定のロールとして writer を読まない' not_called '^iam roles describe roles/artifactregistry\.'
 check 'dry-run はジョブへの付与を表示する' out_has "(dry-run) gcloud run jobs add-iam-policy-binding app-a-job-1 --region $region --project $project --member=serviceAccount:$sa_a --role=projects/$project/roles/deployJobImage"
@@ -160,8 +155,10 @@ sed "s/^gcloud //; s/'//g" "$fixture/apply.txt" | grep -E "$mutating" >"$fixture
 check '--apply で呼んだ変更系は表示したものだけ' diff "$fixture/shown.txt" "$fixture/called.txt"
 
 # 3. 対象が 2 つ: SA が対象ごと、トリガーの --service-account がその対象の SA、付与がその対象の資源だけ
-check 'app-a のトリガーは app-a の SA で、承認つき' called "^builds triggers create github --name=app-a .*--tag-pattern=\\^deploy-app-a-.*--require-approval --service-account=projects/$project/serviceAccounts/$sa_a "
-check 'app-b のトリガーは app-b の SA で、承認つき' called "^builds triggers create github --name=app-b .*--require-approval --service-account=projects/$project/serviceAccounts/$sa_b "
+check 'app-a のトリガーは app-a の SA で、承認なし' called "^builds triggers create github --name=app-a .*--tag-pattern=\\^deploy-app-a-.*--no-require-approval --service-account=projects/$project/serviceAccounts/$sa_a "
+check 'app-b のトリガーは app-b の SA で、承認なし' called "^builds triggers create github --name=app-b .*--no-require-approval --service-account=projects/$project/serviceAccounts/$sa_b "
+# --no-require-approval を誤って拾わないよう、空白の直後の --require-approval だけを探す
+check 'deploy のトリガーに --require-approval が無い' not_called ' --require-approval( |$)'
 check 'トリガーは定義の repository を使う' called "^builds triggers create github --name=app-a .*--repository=projects/$project/locations/$region/connections/github-conn/repositories/example-app "
 for job in app-a-job-1 app-a-job-2; do
   check "app-a の SA はジョブ $job に付く" called "^run jobs add-iam-policy-binding $job .*--member=serviceAccount:$sa_a --role=projects/$project/roles/deployJobImage"
@@ -216,7 +213,7 @@ check 'app-b: 設定ファイルの手順が無い' bash -c '! grep -q put-confi
 run_setup "sa-$sa_a" "sa-$sa_b" role-deployJobImage role-deployImagePush role-deployConfigObject trigger-app-a trigger-app-b -- --apply
 check '2 回目の --apply は成功する' test "$status" -eq 0
 check '既にある SA・ロール・トリガーは作らない' not_called '^(iam service-accounts create|iam roles create|builds triggers create)'
-check 'トリガーを定義にそろえる' called "^builds triggers update github app-a --region=$region .*--require-approval --service-account=projects/$project/serviceAccounts/$sa_a "
+check 'トリガーを定義にそろえる（update でも承認を外す）' called "^builds triggers update github app-a --region=$region .*--no-require-approval --service-account=projects/$project/serviceAccounts/$sa_a "
 check 'カスタムロールの権限を定義にそろえる' called "^iam roles update deployJobImage --project $project .*--permissions=run.jobs.get,run.jobs.update,run.operations.get "
 check 'push のカスタムロールの権限を定義にそろえる' called "^iam roles update deployImagePush --project $project .*--permissions=artifactregistry.repositories.get,artifactregistry.repositories.downloadArtifacts,artifactregistry.repositories.uploadArtifacts,artifactregistry.tags.create,artifactregistry.tags.update "
 
@@ -226,28 +223,8 @@ check '似た名前だけなら --apply は成功する' test "$status" -eq 0
 check '似た名前だけならトリガーを作る' called "^builds triggers create github --name=app-a "
 check '似た名前のトリガーを update しない' not_called '^builds triggers update'
 
-# 6. --approver 以外の承認できる主体: --apply は変更系を 1 つも呼ばずに 0 以外
-compute_sa=123456789-compute@developer.gserviceaccount.com
-for extra in "roles/editor,serviceAccount:$compute_sa" "roles/owner,user:someone@example.com" \
-  "roles/cloudbuild.builds.approver,serviceAccount:other@$project.iam.gserviceaccount.com" \
-  "roles/cloudbuild.builds.editor,group:ops@example.com"; do
-  run_setup "policy=roles/owner,user:$approver" "policy=$extra" -- --apply
-  check "${extra} がいると --apply は止まる" test "$status" -ne 0
-  check "${extra} がいると変更系を呼ばない" not_called "$mutating"
-  check "${extra} がいると理由を表示する" out_has "${extra#*,}: ${extra%%,*}  <- --approver 以外"
-done
-run_setup "policy=roles/owner,user:$approver" "policy=roles/editor,serviceAccount:$compute_sa" --
-check '--approver 以外がいても dry-run は終わる' test "$status" -eq 0
-check 'dry-run は --apply が止まると表示する' out_has '--approver 以外の主体がいるので、--apply は何も変えずに止まる'
-run_setup "policy=roles/owner,user:$approver" "policy=projects/$project/roles/myApprover,user:x@example.com" \
-  "customperms=myApprover:cloudbuild.builds.approve" -- --apply
-check '承認の権限を持つカスタムロールの主体がいると --apply は止まる' test "$status" -ne 0
-check '承認の権限を持つカスタムロールでも変更系を呼ばない' not_called "$mutating"
-run_setup "policy=roles/owner,user:$approver" "policy=roles/run.viewer,serviceAccount:dev-infra-viewer@$project.iam.gserviceaccount.com" -- --apply
-check '承認できないロールの主体は止める理由にならない' test "$status" -eq 0
-
 # 7. 確かめられないもの: dry-run は終わり、--apply は変更系を呼ばずに止まる
-for missing in policy-unreadable jobs-unreadable repo-unreadable bucket-unreadable roles-unreadable; do
+for missing in jobs-unreadable repo-unreadable bucket-unreadable roles-unreadable; do
   run_setup "$missing" --
   check "${missing}: dry-run は終わる" test "$status" -eq 0
   check "${missing}: dry-run は確かめられないと表示する" out_has '確かめられない: '
@@ -349,13 +326,13 @@ check 'dev の --apply は止まる' test "$status" -ne 0
 check 'dev の --apply は gcloud を呼ばない' test ! -s "$log"
 check 'dev の --apply は admin で実行するよう表示する' out_has 'dev ディストリでは --apply しません'
 status=0
-PATH="$fixture/bin:$PATH" FAKE_LOG="$fixture/noargs.log" FAKE_STATE="$fixture" bash "$setup" --target-file "$targets" >/dev/null 2>&1 || status=$?
-check '--approver が無ければ止まる' test "$status" -ne 0
+PATH="$fixture/bin:$PATH" FAKE_LOG="$fixture/noargs.log" FAKE_STATE="$fixture" bash "$setup" >/dev/null 2>&1 || status=$?
+check '--target-file が無ければ止まる' test "$status" -ne 0
 status=0
 PATH="$fixture/bin:$PATH" FAKE_LOG="$fixture/noargs.log" FAKE_STATE="$fixture" bash "$setup" --target-file "$targets" \
-  --approver "prod-deployer-x@$project.iam.gserviceaccount.com" >/dev/null 2>&1 || status=$?
-check '--approver が service account なら止まる' test "$status" -ne 0
+  --approver owner@example.com >/dev/null 2>&1 || status=$?
+check '--approver は受け付けない（承認できる主体の検査は check-infra-invariants-gcp.sh）' test "$status" -ne 0
 check '引数の不足では gcloud を呼ばない' test ! -s "$fixture/noargs.log"
 
-bash -n "$setup" || ng 'setup-deploy-approval-gcp.sh の構文'
+bash -n "$setup" || ng 'setup-deploy-gcp.sh の構文'
 exit "$failures"

@@ -276,11 +276,18 @@ mode = "manual"
 reason = "admin で SA と鍵を作り、dev へ渡して既定の gcloud に登録する。手順は docs/infra-credentials.md"
 
 [[config]]
-name = "本番の deploy の承認つきトリガー（Cloud Build）"
-source = "wsl/admin/setup-deploy-approval-gcp.sh"
+name = "本番の application の deploy の承認なしトリガー（Cloud Build）"
+source = "wsl/admin/setup-deploy-gcp.sh"
 target = "Cloud Build のトリガーと prod-deployer-<対象名> の SA（GCP の側。ローカルのファイルは作らない）"
 mode = "manual"
-reason = "admin で定義ファイルを渡して作る。dev では --apply しない。手順は docs/deploy-approval.md"
+reason = "対象リポジトリの infra スクリプトが承認つきの infra の変更の中で定義ファイルを渡して呼ぶ（admin から直接でもよい）。dev では --apply しない。手順は docs/deploy.md"
+
+[[config]]
+name = "承認つきの infra の変更の最初の 1 回（Cloud Build の infra-plan・infra-apply と prod-infra・infra-planner の SA）"
+source = "wsl/admin/bootstrap-infra-approval-gcp.sh"
+target = "Cloud Build のトリガーと prod-infra・infra-planner の SA（GCP の側。ローカルのファイルは作らない）"
+mode = "manual"
+reason = "admin で最初の 1 回だけ、ユーザーの資格情報で dry-run を見てから --apply する。以後の infra の変更は承認つきのトリガーで行う。手順は docs/infra-approval.md"
 
 [[config]]
 name = "WSL (Windows)"

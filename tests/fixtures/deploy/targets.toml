@@ -1,5 +1,5 @@
-# setup-deploy-approval-gcp.sh のテスト用の定義ファイル（名前はすべて作り物）。
-# 形の説明は docs/deploy-approval.md の「定義ファイルの形」。本物の定義ファイルは非公開リポジトリに置く。
+# setup-deploy-gcp.sh のテスト用の定義ファイル（名前はすべて作り物）。
+# 形の説明は docs/deploy.md の「定義ファイルの形」。本物の定義ファイルは非公開リポジトリに置く。
 
 [[target]]
 name = "app-a"

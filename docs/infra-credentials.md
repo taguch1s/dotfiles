@@ -18,26 +18,29 @@ GCP の主体です。ほかのサービスは下の「dev にある資格情報
 | --- | --- | --- |
 | `dev-infra-viewer` | dev の既定の gcloud（`~/.config/gcloud`）。鍵は `~/.config/dev-infra/gcp-viewer-key.json` | 構成・状態・ログの読み取り。秘密の値とデータの本体は含めず、変更は一切できない |
 | `hc-remote-runner` | `~/.config/hc-remote/gcloud`（鍵は `~/.config/hc-remote/gcp-key.json`） | `hc-remote-*` の VM・disk の操作。IAM 条件 + quota + budget で上限を固定する（[hc-remote-gcp.md](hc-remote-gcp.md)） |
-| ユーザー本人 | admin（`Ubuntu-24.04`）だけ。承認は Cloud Console（スマホのブラウザでも可） | IAM、SA の鍵、firewall、quota、課金、秘密の値、本番のデプロイの承認（Cloud Build の Approve）と、承認つき deploy に入れない操作 |
+| ユーザー本人 | admin（`Ubuntu-24.04`）だけ。承認は Cloud Console（スマホのブラウザでも可） | IAM、SA の鍵、firewall、quota、課金、秘密の値、本番の infra の変更の承認（Cloud Build の `infra-apply` の Approve）、最初の 1 回の bootstrap と、仕組みが壊れたときの admin の運用 |
 
-dev に置かない主体:
+dev に置かない主体（どれも Cloud Build のトリガーの実行 SA で、鍵は作らない。dev にないことは `wsl/dev/verify-dev-boundary.sh` が確かめる）:
 
 | 主体 | どこで動くか | できること |
 | --- | --- | --- |
-| `prod-deployer-<対象名>`（deploy SA） | 対象ごとの Cloud Build のトリガーの実行 SA。鍵は作らない | 承認されたビルドの中だけで、その対象のイメージの push、決めたジョブの image の更新、設定ファイル 1 つの置き直し（[deploy-approval.md](deploy-approval.md)） |
+| `prod-infra`（infra SA） | `infra-apply` のトリガー（承認つき）の実行 SA | `roles/owner`（project の全権）。ユーザーが Approve したビルドの中だけで、承認した commit の infra スクリプトを実行する（[infra-approval.md](infra-approval.md)） |
+| `infra-planner`（plan SA） | `infra-plan` のトリガー（承認なし）の実行 SA | `dev-infra-viewer` と同じ読み取り + ログの書き込み。infra スクリプトの dry-run と不変条件の検査 |
+| `prod-deployer-<対象名>`（deploy SA） | 対象ごとの deploy のトリガー（承認なし）の実行 SA | その対象のイメージの push、決めたジョブの image の更新、設定ファイル 1 つの置き直し（[deploy.md](deploy.md)） |
 
-### 本番の deploy の承認（Issue #67）
+### 本番の infra の変更と deploy（Issue #71）
 
-本番の deploy は、ユーザーが Cloud Build の Console で Approve したときだけ動きます。dev は deploy 用の tag を push して承認待ちのビルドを作れるだけで、承認・ビルドの作成・トリガーの変更の権限は dev のどの SA にもありません。流れ・手順・止め方は [deploy-approval.md](deploy-approval.md) にあります。
+本番の infra（SA・付与・トリガー・ジョブの定義など）の作成・変更は、ユーザーが Cloud Build の Console で `infra-apply` を Approve したときだけ動きます。application の deploy は承認なしの tag のトリガーで動き、監督役が決めます（D-20261129-2345）。dev は tag を push してビルドを起こせるだけで、承認・ビルドの作成・トリガーの変更の権限は dev のどの SA にもありません。流れ・最初の 1 回・止め方は [infra-approval.md](infra-approval.md) と [deploy.md](deploy.md) にあります。
 
 上限:
 
-- 承認なしで dev から起こせること: 承認待ちのビルドを作ること（ビルドは承認まで動かない。Cloud Build の無料枠を使う）。
-- 承認されたビルドが起こせること: deploy SA の権限まで。定義のジョブの image の差し替え、定義のイメージのリポジトリへの push（同じリポジトリのほかのイメージにも push できる。ジョブの image は変えられない）、定義の object 1 つの上書き・削除、ログの書き込み。
-- 承認されたコードが起こせること（ジョブが次に動いたとき）: 本番の実行 SA の権限すべて（Secret の値を読むことを含む）。今の admin での deploy と同じ。
-- dev の `gh` のトークンは main に書ける。だから「main に入ったコード」と「どの commit に tag を付けるか」はエージェントが決められる（main 以外の commit にも tag を付けられる）。Approve は「この commit のコードを本番の実行 SA で動かしてよい」という判断で、ユーザーは Console のビルドの SHA と、前回 deploy した commit との差を見て決める。
+| 場面 | 起こせること |
+| --- | --- |
+| 承認なしで dev から（infra） | `infra-plan` のビルド（`infra-planner` の読み取りの範囲。dev の `dev-infra-viewer` と同じ）と、承認待ちの `infra-apply` を作ること |
+| 承認なしで dev から（deploy） | deploy SA の権限まで。deploy したコードは、ジョブの次の実行で本番の実行 SA の権限すべて（Secret の値を読むことを含む）を使える。dev の `gh` のトークンは main に書け、tag は main 以外の commit にも付けられるので、エージェントが選んだ任意の commit を本番で動かせる（ユーザーが受け入れた） |
+| 承認された `infra-apply` | project の全権。Approve は「この commit の infra スクリプトを owner で実行してよい」という判断で、ユーザーは plan と compare の差分で決める |
 
-approve をすり抜ける経路（dev の SA で承認する、承認なしのビルドを deploy SA で動かす、トリガーの承認を外す、gh のトークンで承認する、chat の文言を approve とみなす、deploy SA の資格情報を持ち出す、承認できる主体が増える）と塞ぎ方は、[deploy-approval.md](deploy-approval.md) の「approve をすり抜ける経路」にあります。
+承認できる主体をユーザー本人と `prod-infra`（と Google 管理の service agent）に限り、dev の SA・`infra-planner`・deploy SA に承認・ビルドの作成・トリガーの変更・actAs・`setIamPolicy` が無いことは、`wsl/admin/check-infra-invariants-gcp.sh` が infra の変更の前後に確かめます（[infra-approval.md](infra-approval.md) の「不変条件」）。
 
 ### git の認証は dev に通しているのに、なぜ GCP の本人の資格情報は置かないのか
 
@@ -72,7 +75,7 @@ admin: ユーザーが dry-run の表示を確かめて --apply（終わった�
 dev: 適用後の状態を読み取り専用 SA で確かめる
 ```
 
-admin が要るのは `--apply` の 1 回だけです。`wsl/admin/setup-hc-remote-gcp.sh`・`wsl/admin/setup-dev-infra-viewer-gcp.sh`・`wsl/admin/setup-deploy-approval-gcp.sh` は、dev（`/etc/dotfiles-role` が `dev`）では dry-run だけが動き、`--apply` は gcloud を呼ぶ前に止まります。
+admin が要るのは `--apply` の 1 回だけです。`wsl/admin/setup-hc-remote-gcp.sh`・`wsl/admin/setup-dev-infra-viewer-gcp.sh`・`wsl/admin/setup-deploy-gcp.sh`・`wsl/admin/bootstrap-infra-approval-gcp.sh` は、dev（`/etc/dotfiles-role` が `dev`）では dry-run だけが動き、`--apply` は gcloud を呼ぶ前に止まります。
 
 admin で `--apply` するスクリプトは dev のエージェントが書いたものです。ユーザーは admin で同じスクリプトの dry-run を実行し、表示された変更系のコマンド（`(dry-run) gcloud …` の行）を読んでから `--apply` します。`--apply` は、dry-run が表示したものと同じ引数で gcloud を呼びます（`setup-dev-infra-viewer-gcp.sh` は `tests/test_setup_dev_infra_viewer_gcp.sh` で、表示と呼び出しが同じことを確かめている。`setup-hc-remote-gcp.sh` のテストは、dry-run が変更系を呼ばないことと dev で `--apply` が止まることだけを確かめている）。
 
@@ -87,11 +90,12 @@ admin で `--apply` するスクリプトは dev のエージェントが書い�
 | `hc-remote-runner` に読み取りを足して兼用する | 用途の違う権限が 1 つの鍵に混ざり、鍵の無効化も監査も分けられなくなる |
 | `roles/viewer` を付ける | 全サービスの読み取りが入り、サービスが増えるたびに勝手に広がるので、上限を固定できない |
 | 開発用の project に閉じた SA に、広い書き込みを持たせる | 開発用の project は作らない。必要になったら別の Issue で決める（2026-11-29 のユーザーの決定、D-20261129-0124） |
-| 本番の deploy: A. chat の approve だけ（deploy SA の鍵を dev に置き、hook・監督役の手順で止める） | approve をすり抜けたときの上限が、deploy SA の権限（ジョブの更新 + 実行 SA への actAs = 本番の実行 SA として任意のコードを動かせる）になる。hook は歯止めで、防御線ではない |
-| 本番の deploy: B2. Cloud Deploy の承認 | dev にリリースの作成の権限が要る。delivery pipeline・manifest に作り直す必要があり大きい。料金を一次情報で確かめられなかった |
-| 本番の deploy: B3. Privileged Access Manager | 組織のない project で使えるかが一次情報で分からない（組織の service agent を使う）。承認後の時間内は dev の SA が deploy の権限を持つ |
-| 本番の deploy: B4. 時間を切った IAM 条件 | 毎回 admin が要る。期限内は dev の SA が deploy の権限を持つ |
-| 本番の deploy: B5. GitHub Environments の承認 | GitHub Free の非公開リポジトリでは使えない。承認者のトークン（dev の `gh`）で REST から承認できてしまう |
+| 本番の infra の変更: chat の approve だけ（infra の権限の鍵を dev に置き、hook・監督役の手順で止める） | approve をすり抜けたときの上限が project の全権になる。hook は歯止めで、防御線ではない |
+| 本番の infra の変更: admin の手作業のまま（#67） | ユーザーの手作業を無くす決定（D-20261129-2345）に反する |
+| 本番の infra の変更: Privileged Access Manager・時間を切った IAM 条件 | PAM は組織のない project で使えるかが一次情報で分からない。どちらも承認後の時間内は dev の SA が強い権限を持ち、IAM 条件は毎回 admin が要る |
+| 本番の infra の変更: GitHub Environments の承認 | GitHub Free の非公開リポジトリでは使えない。承認者のトークン（dev の `gh`）で REST から承認できてしまう |
+| 本番の deploy を承認つきにする（#67） | deploy は任せてよい（D-20261129-2345 の 2）。deploy の採らない案は [deploy.md](deploy.md) の「採らない案」 |
+| 本番の deploy: deploy SA の鍵を dev に置く・dev の SA にビルドの作成と actAs を足す | 鍵を作らない決まりを崩す。dev の SA が任意の手順のビルドを deploy SA で動かせる |
 
 ## dev にある資格情報の棚卸し（2026-11-29）
 
@@ -141,7 +145,7 @@ admin で `--apply` するスクリプトは dev のエージェントが書い�
 - 鍵・トークンの発行と SA のなりすまし: `iam.serviceAccountKeys.create`、`iam.serviceAccounts.getAccessToken`、`iam.serviceAccounts.getOpenIdToken`、`iam.serviceAccounts.signBlob`、`iam.serviceAccounts.signJwt`、`iam.serviceAccounts.implicitDelegation`、`iam.serviceAccounts.actAs`
 - データアクセスの監査ログ: `logging.privateLogEntries.list`
 - VM の中の出力: `compute.instances.getSerialPortOutput`、`compute.instances.getScreenshot`、`compute.instances.getGuestAttributes`
-- 本番の deploy の承認とビルド（[deploy-approval.md](deploy-approval.md)）: `cloudbuild.builds.approve`、`cloudbuild.builds.create`、`cloudbuild.builds.update`、`cloudbuild.buildtriggers.create`・`update`・`delete`・`run`
+- 本番の infra の変更の承認とビルド（[infra-approval.md](infra-approval.md)）: `cloudbuild.builds.approve`、`cloudbuild.builds.create`、`cloudbuild.builds.update`、`cloudbuild.buildtriggers.create`・`update`・`delete`・`run`
 - 変更系すべて: 最後の語が `create`・`update`・`delete`・`undelete`・`set` で始まる権限（`setIamPolicy`・`setMetadata` などを含む）
 - ロール: `roles/viewer`・`roles/editor`・`roles/owner`、上の外したロール。`viewer_roles` に入れてよいのは既定のロール（`roles/…`、実行時に中身を確かめる）と `devInfraViewer` だけで、それ以外の `projects/…`・`organizations/…` のロールがあれば止まる
 - 一覧にない付与を外すときは、member が `serviceAccount:dev-infra-viewer@…` と完全に同じ付与だけを外す（`deleted:serviceAccount:…` などは触らない）

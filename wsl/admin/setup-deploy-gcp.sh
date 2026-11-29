@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# 本番の deploy を、ユーザーが Cloud Build で Approve したときだけ動かす仕組みを admin で用意する（Issue #67）。
+# 本番の application の deploy（承認なし）の仕組みを用意する（Issue #71。#67 の承認つきの形から承認を外した）。
 # 対象ごとに、鍵のない deploy 用の service account（prod-deployer-<対象名>）・カスタムロール・その対象の資源だけへの付与・
-# 承認つきの Cloud Build トリガー（tag の push で起動し、手順はトリガーのインライン設定）を作る。
-# 既定は dry-run（作るもの・承認できる主体の一覧を表示し、GCP は読み取りしかしない）。--apply のときだけ作る。
-# 何度実行しても同じ状態になる。流れと手順は docs/deploy-approval.md、決まりは docs/infra-credentials.md。
+# Cloud Build トリガー（tag の push で起動し、承認なし。手順はトリガーのインライン設定）を作る。
+# ふつうは対象リポジトリの infra スクリプトが、承認つきの infra の変更（infra-plan・infra-apply のビルド）の中で呼ぶ
+# （docs/infra-approval.md）。admin から直接呼んでもよい。
+# 既定は dry-run（作るものを表示し、GCP は読み取りしかしない）。--apply のときだけ作る。
+# 何度実行しても同じ状態になる。流れと手順は docs/deploy.md、決まりは docs/infra-credentials.md。
 set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: setup-deploy-approval-gcp.sh --target-file PATH --approver ACCOUNT [--apply] [--project ID] [--region REGION]
+Usage: setup-deploy-gcp.sh --target-file PATH [--apply] [--project ID] [--region REGION]
 
---target-file  対象の定義ファイル（TOML。形は docs/deploy-approval.md の「定義ファイルの形」）
---approver     承認してよい主体（ユーザー本人の Google アカウントのメールアドレス）。
-               これ以外に承認できる主体・承認を外せる主体がいれば、--apply は何も変えずに止まる
+--target-file  対象の定義ファイル（TOML。形は docs/deploy.md の「定義ファイルの形」）
 --apply        実際に作る（既定は dry-run で、変更系の gcloud を呼ばない）。dev では拒否する
 --project      GCP の project（既定 first-impression-490413）
 --region       Cloud Build・Cloud Run・Artifact Registry の region（既定 asia-northeast1）
@@ -20,25 +20,23 @@ EOF
 }
 
 die() {
-  printf 'setup-deploy-approval-gcp: %s\n' "$*" >&2
+  printf 'setup-deploy-gcp: %s\n' "$*" >&2
   exit 1
 }
 
 project="first-impression-490413"
 region="asia-northeast1"
 target_file=""
-approver=""
 apply=0
 while (($#)); do
   case "$1" in
     --apply) apply=1; shift ;;
-    --project|--region|--target-file|--approver)
+    --project|--region|--target-file)
       (($# >= 2)) || die "$1 に値を指定してください"
       case "$1" in
         --project) project="$2" ;;
         --region) region="$2" ;;
         --target-file) target_file="$2" ;;
-        --approver) approver="$2" ;;
       esac
       shift 2
       ;;
@@ -47,15 +45,12 @@ while (($#)); do
   esac
 done
 [[ -n "$target_file" ]] || { usage >&2; die "--target-file を指定してください"; }
-[[ -n "$approver" ]] || { usage >&2; die "--approver（ユーザー本人のアカウント）を指定してください"; }
-[[ "$approver" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$ && "$approver" != *.gserviceaccount.com ]] \
-  || die "--approver は人の Google アカウントのメールアドレスにしてください: $approver"
 
-# dev では dry-run（読み取り）だけを動かす。変更（--apply）はユーザー本人の資格情報がある admin でだけ行う
-# （docs/infra-credentials.md の「実装の流れ」）。gcloud を呼ぶ前に止める。
+# dev では dry-run（読み取り）だけを動かす。変更（--apply）は admin か、承認された infra-apply のビルドの中で行う
+# （docs/infra-credentials.md の「実装の流れ」。Cloud Build の中には /etc/dotfiles-role が無い）。gcloud を呼ぶ前に止める。
 role_file="${DOTFILES_ROLE_FILE:-/etc/dotfiles-role}"
 if ((apply)) && [[ "$(cat "$role_file" 2>/dev/null)" == dev ]]; then
-  die "dev ディストリでは --apply しません。dry-run の表示を確かめたら、admin（Ubuntu-24.04）で --apply してください"
+  die "dev ディストリでは --apply しません。承認つきの infra の変更（docs/infra-approval.md）か admin（Ubuntu-24.04）で --apply してください"
 fi
 [[ -f "$target_file" ]] || die "定義ファイルがありません: $target_file"
 command -v gcloud >/dev/null || die "gcloud が見つかりません"
@@ -67,7 +62,7 @@ job_role_permissions=(run.jobs.get run.jobs.update run.operations.get)
 config_role="deployConfigObject"
 config_role_permissions=(storage.objects.create storage.objects.delete)
 # image の push（Artifact Registry）。roles/artifactregistry.writer は削除の権限（artifactregistry.attachments.delete）や
-# push に要らない形式の書き込みを含むので付けず、push に要る権限だけのカスタムロールにする（docs/deploy-approval.md）。
+# push に要らない形式の書き込みを含むので付けず、push に要る権限だけのカスタムロールにする（docs/deploy.md）。
 # downloadArtifacts は docker push が既にある layer を確かめるのに使う。
 image_role="deployImagePush"
 image_role_permissions=(artifactregistry.repositories.get artifactregistry.repositories.downloadArtifacts
@@ -77,7 +72,7 @@ actas_role="roles/iam.serviceAccountUser"
 log_role="roles/logging.logWriter"
 predefined_roles=("$actas_role" "$log_role")
 
-# 付けない権限・ロール（docs/deploy-approval.md の「deploy SA の権限」）。
+# 付けない権限・ロール（docs/deploy.md の「deploy SA の権限」）。
 # 鍵・トークンの発行、IAM の変更、Secret、課金、削除、ジョブの作成・実行、Scheduler、Cloud Build、オブジェクトの読み取り。
 forbidden_permissions=(
   iam.serviceAccountKeys.create
@@ -125,25 +120,25 @@ self_check() {
   local role perm bad=0
   for role in "${predefined_roles[@]}"; do
     if [[ "$role" != roles/* ]] || forbidden_role "$role"; then
-      printf 'setup-deploy-approval-gcp: 付けないロールが一覧にある: %s\n' "$role" >&2
+      printf 'setup-deploy-gcp: 付けないロールが一覧にある: %s\n' "$role" >&2
       bad=1
     fi
   done
   for perm in "${job_role_permissions[@]}"; do
     if forbidden_permission "$perm"; then
-      printf 'setup-deploy-approval-gcp: 付けない権限がカスタムロール %s にある: %s\n' "$job_role" "$perm" >&2
+      printf 'setup-deploy-gcp: 付けない権限がカスタムロール %s にある: %s\n' "$job_role" "$perm" >&2
       bad=1
     fi
   done
   for perm in "${image_role_permissions[@]}"; do
     if forbidden_permission "$perm"; then
-      printf 'setup-deploy-approval-gcp: 付けない権限がカスタムロール %s にある: %s\n' "$image_role" "$perm" >&2
+      printf 'setup-deploy-gcp: 付けない権限がカスタムロール %s にある: %s\n' "$image_role" "$perm" >&2
       bad=1
     fi
   done
   for perm in "${config_role_permissions[@]}"; do
     if forbidden_permission "$perm" 1; then
-      printf 'setup-deploy-approval-gcp: 付けない権限がカスタムロール %s にある: %s\n' "$config_role" "$perm" >&2
+      printf 'setup-deploy-gcp: 付けない権限がカスタムロール %s にある: %s\n' "$config_role" "$perm" >&2
       bad=1
     fi
   done
@@ -186,8 +181,8 @@ change_retry() {
     change "$@" && return 0
     ((apply)) || return 0
     ((attempt < 5)) || break
-    printf '      失敗したので %s 秒後にやり直す（%s/5）\n' "${DEPLOY_APPROVAL_RETRY_SLEEP:-5}" "$attempt" >&2
-    sleep "${DEPLOY_APPROVAL_RETRY_SLEEP:-5}"
+    printf '      失敗したので %s 秒後にやり直す（%s/5）\n' "${DEPLOY_RETRY_SLEEP:-5}" "$attempt" >&2
+    sleep "${DEPLOY_RETRY_SLEEP:-5}"
   done
   return 1
 }
@@ -207,7 +202,7 @@ targets_tsv="$tmp_dir/targets.tsv"
 read_target() {  # 定義の 1 行を fd 3 から読む（ループの中の gcloud が標準入力を読んでも、定義の行を食わない）
   IFS=$'\x1f' read -r -u 3 name repository tag_pattern dockerfile image image_repo jobs runtime_sa config_src config_dest bucket obj _end
 }
-python3 - "$target_file" "$project" "$region" "$tmp_dir" >"$targets_tsv" <<'PY' || die "定義ファイルの形が正しくありません: $target_file（docs/deploy-approval.md の「定義ファイルの形」）"
+python3 - "$target_file" "$project" "$region" "$tmp_dir" >"$targets_tsv" <<'PY' || die "定義ファイルの形が正しくありません: $target_file（docs/deploy.md の「定義ファイルの形」）"
 import json, re, sys, tomllib
 from pathlib import Path
 
@@ -216,7 +211,7 @@ errors = []
 try:
     data = tomllib.loads(Path(path).read_text())
 except (OSError, tomllib.TOMLDecodeError) as error:
-    sys.exit(f"setup-deploy-approval-gcp: 定義ファイルを読めません: {error}")
+    sys.exit(f"setup-deploy-gcp: 定義ファイルを読めません: {error}")
 
 if set(data) - {"target"}:
     errors.append(f"知らないキー: {sorted(set(data) - {'target'})}")
@@ -294,7 +289,7 @@ for index, target in enumerate(targets):
     if errors:
         continue
 
-    # インラインのビルド設定。承認した commit がここを変えられないよう、手順はすべてこのスクリプトが書く。
+    # インラインのビルド設定。deploy する commit がここを変えられないよう、手順はすべてこのスクリプトが書く。
     # docker build に --network を付けない（付けると Dockerfile の RUN に build の ADC が渡る。build-config-file-schema）。
     # gcloud run jobs update は --image だけを変える（args・env・SA・Secret・volume は変えない）。
     tagged = f"{image}:$COMMIT_SHA"
@@ -317,19 +312,17 @@ for index, target in enumerate(targets):
 
 if errors:
     for error in errors:
-        print(f"setup-deploy-approval-gcp: {error}", file=sys.stderr)
+        print(f"setup-deploy-gcp: {error}", file=sys.stderr)
     sys.exit(1)
 for row in rows:
     print("\x1f".join(row))
 PY
 
-mode_label="dry-run（何も変更しません。実行するには admin で --apply）"
+mode_label="dry-run（何も変更しません。実行するには同じ引数に --apply）"
 ((apply)) && mode_label="apply"
-printf 'setup-deploy-approval-gcp: %s\n' "$mode_label"
+printf 'setup-deploy-gcp: %s\n' "$mode_label"
 printf '  project: %s、region: %s、定義ファイル: %s\n' "$project" "$region" "$target_file"
-printf '  承認してよい主体（--approver）: user:%s\n' "$approver"
 
-blocked=()  # --apply を止める理由（dry-run では表示だけ）
 unverified=()  # 確かめられなかったこと（--apply では止める）
 
 # --- 1. 既定のロールの中身を確かめる（ロールは Google が増やすことがあるので毎回見る） ---
@@ -352,53 +345,7 @@ for role in "${predefined_roles[@]}"; do
   info "${role}: $(wc -l <<<"$perms") 個の権限。付けない権限は入っていない"
 done
 
-# --- 2. 承認できる主体・承認を外せる主体 ---
-# cloudbuild.builds.approve を含むロール（承認できる）と、トリガーの承認の要否を変えられるロール（承認を外せる）。
-section "承認できる主体・承認を外せる主体（project ${project}）"
-approver_roles=(roles/owner roles/editor roles/cloudbuild.builds.approver roles/cloudbuild.builds.editor)
-if policy="$(read_gcloud projects get-iam-policy "$project" --flatten='bindings[].members' --format='value(bindings.role,bindings.members)')"; then
-  others=()
-  found_self=0
-  declare -A custom_checked=()
-  while IFS=$'\t' read -r role member; do
-    [[ -n "$role" ]] || continue
-    hit=0
-    for wanted in "${approver_roles[@]}"; do [[ "$role" == "$wanted" ]] && hit=1; done
-    # カスタムロールは中身を読み、承認・トリガーの変更の権限があれば同じに扱う
-    if ((!hit)) && [[ "$role" == projects/*/roles/* ]]; then
-      if [[ -z "${custom_checked[$role]:-}" ]]; then
-        custom_checked[$role]=no
-        if ! custom_perms="$(read_gcloud iam roles describe "${role##*/}" --project "$project" --flatten=includedPermissions --format='value(includedPermissions)')"; then
-          custom_checked[$role]=unknown
-        elif grep -qxE 'cloudbuild\.builds\.(approve|create|update)|cloudbuild\.buildtriggers\.(create|update|delete|run)' <<<"$custom_perms"; then
-          custom_checked[$role]=yes
-        fi
-      fi
-      [[ "${custom_checked[$role]}" == yes ]] && hit=1
-      [[ "${custom_checked[$role]}" == unknown ]] && unverified+=("カスタムロール ${role} の中身")
-    fi
-    ((hit)) || continue
-    if [[ "$member" == "user:${approver}" ]]; then
-      found_self=1
-      info "${member}: ${role}（--approver。承認してよい）"
-    else
-      others+=("${member}（${role}）")
-      info "${member}: ${role}  <- --approver 以外"
-    fi
-  done < <(sort -u <<<"$policy")
-  ((found_self)) || info "user:${approver} は承認できるロールを持っていない（Approve するには roles/cloudbuild.builds.approver か owner が要る）"
-  if ((${#others[@]})); then
-    blocked+=("--approver 以外に承認できる・承認を外せる主体がある: ${others[*]}")
-    info "--approver 以外の主体がいるので、--apply は何も変えずに止まる。外し方は docs/deploy-approval.md の「承認できる主体を本人だけにする」"
-  else
-    info "--approver 以外はいない"
-  fi
-else
-  info "project の IAM ポリシーを読めなかった（確かめられない。dev では cloudresourcemanager API が無効だと失敗する）"
-  unverified+=("project の IAM ポリシー")
-fi
-
-# --- 3. 対象ごとの今の状態 ---
+# --- 2. 対象ごとの今の状態 ---
 declare -A sa_exists=() trigger_exists=()
 has_config=0
 while read_target; do
@@ -453,24 +400,21 @@ while read_target; do
   fi
 done 3<"$targets_tsv"
 
-# --- 4. --apply を止めるか決める（ここより前に変更系は呼ばない） ---
+# --- 3. --apply を止めるか決める（ここより前に変更系は呼ばない） ---
+# 承認できる主体の検査は、承認つきの infra の変更の側（check-infra-invariants-gcp.sh）で行う。
 section "判定"
-if ((${#blocked[@]})); then
-  for reason in "${blocked[@]}"; do info "止める理由: $reason"; done
-fi
 if ((${#unverified[@]})); then
   for item in "${unverified[@]}"; do info "確かめられない: $item"; done
   info "--apply では、確かめられないものがあれば止まる（admin で確かめられる状態にしてから --apply）"
 fi
 if ((apply)); then
-  ((${#blocked[@]})) && die "--approver 以外に承認できる主体があるので、何も変えずに止めます（無視して進める方法はありません）"
   ((${#unverified[@]})) && die "確かめられないものがあるので、何も変えずに止めます"
   info "止める理由はない。作る"
-elif ((${#blocked[@]} == 0 && ${#unverified[@]} == 0)); then
+elif ((${#unverified[@]} == 0)); then
   info "止める理由はない（--apply で下のとおり作る）"
 fi
 
-# --- 5. カスタムロール（project に 1 つずつ。対象で共有する） ---
+# --- 4. カスタムロール（project に 1 つずつ。対象で共有する） ---
 ensure_custom_role() {  # ensure_custom_role <ID> <title> <description> <permissions...>
   local id="$1" title="$2" description="$3" list deleted
   shift 3
@@ -486,16 +430,16 @@ ensure_custom_role() {  # ensure_custom_role <ID> <title> <description> <permiss
       --permissions="$list" --stage=GA
   fi
 }
-ensure_custom_role "$job_role" "deploy job image" "Update only the image of a Cloud Run job (dotfiles wsl/admin/setup-deploy-approval-gcp.sh)" \
+ensure_custom_role "$job_role" "deploy job image" "Update only the image of a Cloud Run job (dotfiles wsl/admin/setup-deploy-gcp.sh)" \
   "${job_role_permissions[@]}"
-ensure_custom_role "$image_role" "deploy image push" "Push images to an Artifact Registry repository; no delete (dotfiles wsl/admin/setup-deploy-approval-gcp.sh)" \
+ensure_custom_role "$image_role" "deploy image push" "Push images to an Artifact Registry repository; no delete (dotfiles wsl/admin/setup-deploy-gcp.sh)" \
   "${image_role_permissions[@]}"
 if ((has_config)); then
-  ensure_custom_role "$config_role" "deploy config object" "Replace one config object; granted with an IAM condition on the object name (dotfiles wsl/admin/setup-deploy-approval-gcp.sh)" \
+  ensure_custom_role "$config_role" "deploy config object" "Replace one config object; granted with an IAM condition on the object name (dotfiles wsl/admin/setup-deploy-gcp.sh)" \
     "${config_role_permissions[@]}"
 fi
 
-# --- 6. 対象ごとの SA・付与・トリガー ---
+# --- 5. 対象ごとの SA・付与・トリガー ---
 while read_target; do
   sa_id="prod-deployer-${name}"
   sa_email="${sa_id}@${project}.iam.gserviceaccount.com"
@@ -504,7 +448,7 @@ while read_target; do
   if [[ "${sa_exists[$name]}" != 1 ]]; then
     change iam service-accounts create "$sa_id" --project "$project" \
       --display-name="prod deployer ${name}" \
-      --description="Runs the approval-gated Cloud Build trigger ${name}; no keys (dotfiles wsl/admin/setup-deploy-approval-gcp.sh)"
+      --description="Runs the Cloud Build deploy trigger ${name}; no keys (dotfiles wsl/admin/setup-deploy-gcp.sh)"
   fi
 
   section "対象 ${name}: 付与（その対象の資源だけ）"
@@ -528,12 +472,13 @@ while read_target; do
     --condition=None --quiet --format=none
 
   inline="$tmp_dir/inline-${name}.json"
-  section "対象 ${name}: トリガー ${name}（承認つき。tag ${tag_pattern} の push で起動）"
+  section "対象 ${name}: トリガー ${name}（承認なし。tag ${tag_pattern} の push で起動）"
   info "インラインのビルド設定（${inline##*/}）:"
   while IFS= read -r line; do info "  $line"; done <"$inline"
+  # update でも --no-require-approval を明示し、前の設定の承認を残さない。
   trigger_args=(--region="$region" --project="$project" --repository="$repository" --tag-pattern="$tag_pattern"
-    --inline-config="$inline" --require-approval --service-account="projects/${project}/serviceAccounts/${sa_email}"
-    --description="Approval-gated deploy of ${name} (dotfiles wsl/admin/setup-deploy-approval-gcp.sh)")
+    --inline-config="$inline" --no-require-approval --service-account="projects/${project}/serviceAccounts/${sa_email}"
+    --description="Deploy of ${name}, no approval (dotfiles wsl/admin/setup-deploy-gcp.sh)")
   if [[ "${trigger_exists[$name]}" == 1 ]]; then
     change builds triggers update github "$name" "${trigger_args[@]}"
   else
@@ -543,8 +488,7 @@ done 3<"$targets_tsv"
 
 section "このあと"
 if ((apply)); then
-  info "試しの tag を push し、ビルドが PENDING で止まることを確かめる: docs/deploy-approval.md の「ユーザーが 1 回だけ行う作業」"
-  info "admin の作業が終わったら PowerShell で wsl --terminate Ubuntu-24.04"
+  info "deploy の tag（main に入った commit）を push し、ビルドが承認なしで動くことを確かめる: docs/deploy.md"
 else
-  info "内容を確かめたら admin で同じ引数に --apply を足して実行する。手順と止め方は docs/deploy-approval.md"
+  info "内容を確かめたら、同じ引数に --apply を足して実行する（ふつうは承認つきの infra の変更の中。docs/infra-approval.md）。手順と止め方は docs/deploy.md"
 fi
