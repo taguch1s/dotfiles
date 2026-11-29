@@ -56,6 +56,7 @@ case "$1 $2 $3" in
   "builds triggers list")
     name="$(arg_value --filter "$@")"; name="${name#name=}"
     has "trigger-$name" && echo "$name"
+    has trigger-partial && echo "${name}-old"
     exit 0 ;;
   "builds triggers create"|"builds triggers update")
     name="$(arg_value --name "$@")"
@@ -207,6 +208,12 @@ check '2 回目の --apply は成功する' test "$status" -eq 0
 check '既にある SA・ロール・トリガーは作らない' not_called '^(iam service-accounts create|iam roles create|builds triggers create)'
 check 'トリガーを定義にそろえる' called "^builds triggers update github app-a --region=$region .*--require-approval --service-account=projects/$project/serviceAccounts/$sa_a "
 check 'カスタムロールの権限を定義にそろえる' called "^iam roles update deployJobImage --project $project .*--permissions=run.jobs.get,run.jobs.update,run.operations.get "
+
+# 5b. filter が名前の似たトリガー（app-a-old）だけを返しても、ある扱いにしない
+run_setup "sa-$sa_a" "sa-$sa_b" role-deployJobImage role-deployConfigObject trigger-partial -- --apply
+check '似た名前だけなら --apply は成功する' test "$status" -eq 0
+check '似た名前だけならトリガーを作る' called "^builds triggers create github --name=app-a "
+check '似た名前のトリガーを update しない' not_called '^builds triggers update'
 
 # 6. --approver 以外の承認できる主体: --apply は変更系を 1 つも呼ばずに 0 以外
 compute_sa=123456789-compute@developer.gserviceaccount.com

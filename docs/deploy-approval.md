@@ -46,7 +46,7 @@ dev（監督役）: dev-infra-viewer でビルドの結果・ジョブの image�
 
 - 単位: 1 つのビルド ID = 1 つの対象（トリガー 1 つ）× 1 つの commit SHA。tag 名は識別に使いません（tag を消して別の commit に付け直すと、同じ tag 名で SHA の違うビルドが並ぶため）。
 - 承認の根拠は Console のビルドの画面に出る SHA です。chat の【確認】は案内にすぎません（dev のエージェントが書くので、ずれて書かれうる）。ユーザーは Console の SHA が【確認】の SHA と同じことを確かめてから Approve します。
-- 対象（ジョブ・イメージの置き場・設定ファイルの object・tag の形）は、トリガーのインラインの手順と deploy SA の権限で固定されます。対象を変えるには admin の `--apply` が要ります。
+- 対象（ジョブ・イメージの置き場・設定ファイルの object・tag の形）は、トリガーのインラインの手順と deploy SA の権限で固定されます。対象を変えるには admin の `--apply` が要ります。`--apply` は付与を足すだけで外さないので、定義から外した対象・ジョブ・SA・image・object への古い付与は残ります。admin で手で外します（下の「止め方」の「全部消す」と同じコマンドを、外したものに使う）。
 - ビルドは tag を push した commit 1 つだけを checkout します。イメージの tag は `$COMMIT_SHA` です。承認した後に tag を付け替えても、そのビルドの commit は変わりません。
 - 承認できるのは、ビルドの作成から 2 か月までです。ほかに承認待ちのビルドがあれば、監督役は【確認】に並べて書きます（要らないものはユーザーが Console で Reject します）。
 - 記録: 承認者・時刻・コメントはビルドに残ります（`gcloud builds describe` の `approval`）。ビルドのログは Cloud Logging（`CLOUD_LOGGING_ONLY`）。監督役は判断記録に、ビルド ID・commit・結果を 1 件残します。
@@ -113,7 +113,7 @@ wsl/admin/setup-deploy-approval-gcp.sh --target-file <定義ファイル> --appr
 wsl/admin/setup-deploy-approval-gcp.sh --target-file <定義ファイル> --approver <ユーザー本人の account> --apply  # admin だけ
 ```
 
-- 既定は dry-run です。作る SA・ロール・付与・トリガー（インラインの手順を含む）と、承認できる主体の一覧を表示し、変更系の gcloud を 1 つも呼びません。`--apply` は、dry-run が表示したものと同じ引数で gcloud を呼びます（`tests/test_setup_deploy_approval_gcp.sh` で確かめている）。何度実行しても同じ状態になります（ある SA・ロール・トリガーは作り直さず、定義にそろえる）。
+- 既定は dry-run です。作る SA・ロール・付与・トリガー（インラインの手順を含む）と、承認できる主体の一覧を表示し、変更系の gcloud を 1 つも呼びません。`--apply` は、dry-run が表示したものと同じ引数で gcloud を呼びます（`tests/test_setup_deploy_approval_gcp.sh` で確かめている）。同じ定義で何度実行しても同じ状態になります（ある SA・ロール・トリガーは作り直さず、定義にそろえる）。定義から消したものの付与・トリガーは外しません（上の「approve の単位と記録」）。
 - dev（`/etc/dotfiles-role` が `dev`）では、`--apply` は gcloud を呼ぶ前に止まります。
 - `--apply` は、次のどれかがあれば何も変えずに止まります: `--approver` 以外に承認できる・承認を外せる主体がいる、確かめられないもの（IAM ポリシー・既定のロールの中身・ジョブの実行 SA・repository 資源・バケットの設定）がある。ジョブの実行 SA が `runtime_sa` と違う、バケットが uniform bucket-level access でない、のときは dry-run でも止まります。
 

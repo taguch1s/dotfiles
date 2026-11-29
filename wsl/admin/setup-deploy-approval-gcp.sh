@@ -433,7 +433,9 @@ while read_target; do
       unverified+=("バケット ${bucket} の設定")
     fi
   fi
-  if [[ -n "$(read_gcloud builds triggers list --region "$region" --project "$project" --filter="name=${name}" --format='value(name)')" ]]; then
+  # filter が部分一致でも取り違えないよう、返った名前を 1 行ずつ完全一致で比べる。
+  existing_triggers="$(read_gcloud builds triggers list --region "$region" --project "$project" --filter="name=${name}" --format='value(name)' || true)"
+  if grep -Fxq -- "$name" <<<"$existing_triggers"; then
     trigger_exists[$name]=1; info "トリガー ${name}: 既にある（定義にそろえる）"
   else
     trigger_exists[$name]=0; info "トリガー ${name}: ない（作る）"
