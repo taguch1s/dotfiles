@@ -66,7 +66,7 @@ gcloud scheduler jobs describe <ジョブ> --location=asia-northeast1 --format='
 
 | 場面 | 起こせること |
 | --- | --- |
-| dev から（`dev-deployer` の鍵で、OK の有無にかかわらず） | project の Cloud Run のジョブ・サービスの作成・変更・削除・実行（実行 SA は actAs のある 3 つか、actAs の要らない SA）、全 Scheduler のジョブ、ビルドの作成、ログの読み取り、上の設定ファイルの上書き・削除 |
+| dev から（`dev-deployer` の鍵で、OK の有無にかかわらず） | project の Cloud Run のジョブ・サービスの作成・変更・削除・実行（実行 SA は actAs のある 3 つか、actAs の要らない SA）、動いているジョブのコンテナへの接続（`roles/run.developer` の `run.jobs.sshRead`・`sshRoot`。Secret を環境変数に持つジョブを含む）、全 Scheduler のジョブ、ビルドの作成、ログの読み取り、上の設定ファイルの上書き・削除 |
 | deploy したコード（ジョブが動いたとき） | 実行 SA（`mlbot-bot`・`mlbot-fetch`・`mlbot-builder`）の権限すべて（Secret の値を読むこと、データのバケットの読み書きを含む）。今の admin での deploy と同じ |
 | `--service-account` なしのビルド | 既定のビルド SA の権限。2026-11-30 の dev の dry-run では既定のビルド SA が Compute Engine の既定の SA（`<project 番号>-compute@developer.gserviceaccount.com`）で、これが `roles/editor` を持っていれば、dev から editor 相当まで届く（actAs が要るかは一次情報で確定できなかった。D-20261130-0142） |
 

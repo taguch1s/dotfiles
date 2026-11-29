@@ -287,14 +287,14 @@ name = "本番の application の deploy の承認なしトリガー（Cloud Bui
 source = "wsl/admin/setup-deploy-gcp.sh"
 target = "Cloud Build のトリガーと prod-deployer-<対象名> の SA（GCP の側。ローカルのファイルは作らない）"
 mode = "manual"
-reason = "対象リポジトリの infra スクリプトが承認つきの infra の変更の中で定義ファイルを渡して呼ぶ（admin から直接でもよい）。dev では --apply しない。手順は docs/deploy.md"
+reason = "使っていない（D-20261130-0139。本番の deploy は dev から dev-deployer で行う。docs/deploy.md）。後で片付ける"
 
 [[config]]
 name = "承認つきの infra の変更の最初の 1 回（Cloud Build の infra-plan・infra-apply と prod-infra・infra-planner の SA。使っていない）"
 source = "wsl/admin/bootstrap-infra-approval-gcp.sh"
 target = "Cloud Build のトリガーと prod-infra・infra-planner の SA（GCP の側。ローカルのファイルは作らない）"
 mode = "manual"
-reason = "admin で最初の 1 回だけ、ユーザーの資格情報で dry-run を見てから --apply する。以後の infra の変更は承認つきのトリガーで行う。手順は docs/infra-approval.md"
+reason = "使っていない（D-20261130-0139。承認の仕組みは採らない。docs/infra-approval.md の「採らない案」）。後で片付ける"
 
 [[config]]
 name = "WSL (Windows)"

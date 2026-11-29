@@ -200,6 +200,9 @@ check '既定のロールの中身を読めなければ変更系を呼ばない'
 run_setup roles-unreadable policy-unreadable --
 check '読めなくても dry-run は止まらない' test "$status" -eq 0
 check '今の付与を読めなければ確かめられないと表示する' out_has '今の付与を読めなかった（確かめられない）'
+run_setup policy-unreadable -- --apply
+check '今の付与を読めなければ --apply は止まる' test "$status" -ne 0
+check '今の付与を読めなければ外す処理を呼ばない' not_called 'projects remove-iam-policy-binding'
 
 # 7. スクリプトの一覧に付けない権限・ロールを入れると、gcloud を呼ぶ前に止まる
 mutate_script() {  # mutate_script <名前> <sed の式>: 一覧を書き換えた写しを作る

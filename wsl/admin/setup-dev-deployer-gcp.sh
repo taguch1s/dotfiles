@@ -287,7 +287,9 @@ if bound="$(read_gcloud projects get-iam-policy "$project" --flatten='bindings[]
   done < <(sort -u <<<"$bound")
   ((stale)) || info "ない"
 else
-  info "今の付与を読めなかった（確かめられない）"
+  # 付与は冪等なので、読めるようにしてやり直せば続きから同じ状態になる。
+  ((apply)) && die "今の付与を読めないので、一覧にない付与を外せません。ここで止めます（読めるようにして --apply をやり直してください）"
+  info "今の付与を読めなかった（確かめられない）。--apply では読めるまで止まる"
 fi
 
 # --- 5. 実行 SA・ビルド用 SA への actAs（SA 単位） ---

@@ -23,7 +23,7 @@ GCP の主体です。ほかのサービスは下の「dev にある資格情報
 
 ### 本番の deploy と infra の変更（Issue #71、D-20261130-0139）
 
-本番への deploy は、ユーザーが chat で OK と言ったものを、ワーカーが dev から `dev-deployer` で行います（[deploy.md](deploy.md)）。SA・IAM・API の変更はユーザーが admin で行います（[infra-approval.md](infra-approval.md)）。dev のどの SA も、自分や他の SA の権限を広げられません（`setIamPolicy`・SA の鍵の作成・ロールの変更が無い）。承認つきの仕組み（`prod-infra`・`infra-planner`・`prod-deployer-*`）は採らず、GCP に作っていません。`verify-dev-boundary.sh` がそれらの資格情報を dev で NG にする検査は残しています。
+本番への deploy は、ユーザーが chat で OK と言ったものを、ワーカーが dev から `dev-deployer` で行います（[deploy.md](deploy.md)）。SA・IAM・API の変更はユーザーが admin で行います（[infra-approval.md](infra-approval.md)）。dev のどの SA も、自分や他の SA の権限を広げられません（`setIamPolicy`・SA の鍵の作成・ロールの変更が無い）。ただし、既定のビルド SA を `mlbot-builder` にするまでは、`--service-account` なしのビルドで既定のビルド SA（今は Compute Engine の既定の SA）の権限に届きうる例外があります（[deploy.md](deploy.md) の「上限」）。承認つきの仕組み（`prod-infra`・`infra-planner`・`prod-deployer-*`）は採らず、GCP に作っていません。`verify-dev-boundary.sh` がそれらの資格情報を dev で NG にする検査は残しています。
 
 ### git の認証は dev に通しているのに、なぜ GCP の本人の資格情報は置かないのか
 
