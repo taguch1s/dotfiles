@@ -210,7 +210,7 @@ gcloud projects remove-iam-policy-binding first-impression-490413 \
   gcloud iam service-accounts disable prod-deployer-<対象名>@first-impression-490413.iam.gserviceaccount.com --project=first-impression-490413
   ```
 
-- 全部消す（admin）: トリガー（`gcloud builds triggers delete <対象名> --region=asia-northeast1`）、deploy SA（`gcloud iam service-accounts delete prod-deployer-<対象名>@…`）、カスタムロール（`gcloud iam roles delete deployJobImage --project=first-impression-490413`、`deployConfigObject` も）。
+- 全部消す（admin）: トリガー（`gcloud builds triggers delete <対象名> --region=asia-northeast1`）、deploy SA（`gcloud iam service-accounts delete prod-deployer-<対象名>@…`）、カスタムロール（`gcloud iam roles delete deployJobImage --project=first-impression-490413`、`deployConfigObject` も。この 2 つは全対象で共有するので、消すのは全対象を外すときだけ。1 対象だけ外すときはトリガーと deploy SA だけを消す）。
 - 定義から一部だけ外したときの古い付与を外す（admin）: 対象を残したまま、ジョブを外す・`runtime_sa`・`image`・`config_dest` を変えたときは、deploy SA を消せないので、外したものの付与だけを外します。`<member>` は `serviceAccount:prod-deployer-<対象名>@first-impression-490413.iam.gserviceaccount.com` です。
 
   ```bash
