@@ -31,7 +31,7 @@ TUI 版 `herdr` と herdr-core は別の実行基盤です。TUI で起動した
 - 監督役は 1 つに決め、`~/.local/share/hc-supervisor/decisions.md` に `D-YYYYMMDD-HHMM` の ID で記録してから返します。記録には相談・決定・理由・退けた案・影響と直し方を書き、Issue から外れる判断や推測で決めた判断には「要確認: あり」を付けます。
 - ワーカーは PR 本文の「監督役の判断」の節に ID と決定を書きます。監督役は完了報告にも判断の一覧を付けます。
 - 直したいときは、監督役に「D-… は ○○ に直して」と頼みます。監督役は記録に訂正を追記し、動いているワーカーに伝えるか、直しのワーカーを起動します。
-- ユーザーに回るのは、取り消しにくい外部操作（本番の infra の変更（監督役が【確認】infra にビルドのリンクを出し、ユーザーが Cloud Console で Approve する。[infra-approval.md](infra-approval.md)。application の deploy は監督役が決める。[deploy.md](deploy.md)）、課金が発生する操作、ユーザー以外の人に通知が飛ぶ操作など）と、事故よけ hook に止められた操作が必要なものだけです。自分のリポジトリでの Issue・PR の作成、頼まれた作業の再開や順番は監督役が決めます。
+- ユーザーに回るのは、取り消しにくい外部操作（本番への deploy（監督役が【確認】に何が変わるか・戻し方を出し、ユーザーが chat で OK と言ったものをワーカーが dev から行う。[deploy.md](deploy.md)）、SA・IAM・API の変更（ユーザーが admin で行う。[infra-approval.md](infra-approval.md)）、課金が発生する操作、ユーザー以外の人に通知が飛ぶ操作など）と、事故よけ hook に止められた操作が必要なものだけです。自分のリポジトリでの Issue・PR の作成、頼まれた作業の再開や順番は監督役が決めます。
 
 ### なぜ sandbox をやめたか
 
@@ -319,7 +319,7 @@ Herdr app の端末での貼り付けは **Ctrl+Shift+V**（または右クリ�
 
 - ワーカーを頼む: Herdr app かスマホで `supervisor` を開き、「~/mlbot-dev の Issue #12 と #13 を /issue-development-workflow で PR 作成まで進めて」のように頼みます。監督役はワーカーを `--outlive-parent` で起動し、結果を実測で確かめて報告します。
 - ワーカーの文脈が閾値を超えると、`【引き継ぎ】<handoff>` が届き、監督役が同じ worktree で新しいワーカーに続きをさせます（上の「ワーカーの引き継ぎ」）。ユーザーの操作は要りません。引き継ぎが 3 回を超えたときだけ、監督役から報告が来ます。
-- ワーカーが判断に迷うと `hc send supervisor` で相談が届き、監督役が仕様・設計を含めて 1 つに決めて返し、`~/.local/share/hc-supervisor/decisions.md` に記録します。後から見るときは監督役に「判断記録を見せて」と頼むか、ファイルを直接開きます。取り消しにくい外部操作と hook に止められた操作が必要なものだけ、監督役のタブに「【確認】…」として質問が出ます。本番の infra の変更の【確認】infra には Cloud Build のビルドのリンクがあり、そこで Approve したときだけ infra の変更が動きます（chat の返事では変えません。[infra-approval.md](infra-approval.md)）。application の deploy は【確認】にならず、監督役が決めて結果を報告します（[deploy.md](deploy.md)）。
+- ワーカーが判断に迷うと `hc send supervisor` で相談が届き、監督役が仕様・設計を含めて 1 つに決めて返し、`~/.local/share/hc-supervisor/decisions.md` に記録します。後から見るときは監督役に「判断記録を見せて」と頼むか、ファイルを直接開きます。取り消しにくい外部操作と hook に止められた操作が必要なものだけ、監督役のタブに「【確認】…」として質問が出ます。本番への deploy の【確認】に chat で OK と返すと、ワーカーが dev から deploy し、監督役が結果を報告します（[deploy.md](deploy.md)）。SA・IAM・API の変更の【確認】には admin で貼って実行する手順があります（[infra-approval.md](infra-approval.md)）。
 - 手動セッション: Herdr app で新しいタブを開いて使えます。権限確認は `~/.claude/settings.json` のとおりで、監督役は関与しません（相談したいときは `hc send supervisor`）。
 - 監督役の作り直し（`hc-supervisor restart`）: プロンプトや設定を変えたときは、監督役に「再起動して」と頼むか、端末で `hc-supervisor restart` を実行します。ワーカーとのやり取りを止めずに入れ替わります。
   1. 動いている監督役が、進行中のワーカー・回答待ちの相談・未回答の質問を `~/.local/share/hc-supervisor/handoff.md` に書く（端末から実行したときは `【再起動の準備】` の依頼が届き、書き終えるまで最大 10 分待つ）。書かれなければ何も止めずに終わる。
