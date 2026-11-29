@@ -258,8 +258,9 @@ section "判定"
 case "$precheck" in
   0) info "事前の検査: 違反なし" ;;
   1) info "事前の検査: 違反あり（--approver・prod-infra・Compute Engine の既定の SA の roles/editor 以外に承認できる主体などがいる）。--apply は何も変えずに止まる。直し方は docs/infra-approval.md の「不変条件」" ;;
-  *) cannot "事前の不変条件の検査（終了コード ${precheck}）" ;;
+  *) unverified+=("事前の不変条件の検査（終了コード ${precheck}）") ;;
 esac
+# 確かめられなかったものをまとめて出す（上で 1 度ずつ出したものも、--apply を止める理由として並べ直す）
 for item in "${unverified[@]}"; do info "確かめられない: $item"; done
 if ((apply)); then
   ((precheck == 1)) && die "事前の不変条件の検査で違反があるので、何も変えずに止めます（無視して進める方法はありません）"
