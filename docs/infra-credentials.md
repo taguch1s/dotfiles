@@ -153,12 +153,19 @@ gcloud storage managed-folders remove-iam-policy-binding gs://mlbot-data-first-i
 gcloud iam roles delete devInfraViewerMeasure --project=first-impression-490413
 ```
 
+余分な付与がないことは admin で確かめます（読むだけ）。`dev-infra-viewer` は、managed folder では `devInfraViewerMeasure` の 1 件だけで、バケットには出ないのが期待どおりです。スクリプトは、フォルダとバケットに手で足した付与を外しません。
+
+```bash
+gcloud storage managed-folders get-iam-policy gs://mlbot-data-first-impression-490413/nursery/live/measure/
+gcloud storage buckets get-iam-policy gs://mlbot-data-first-impression-490413
+```
+
 dev で確かめるコマンドです。上の 3 行は成功し、下の 4 行は 403 で失敗するのが期待どおりです（成功しても、404・「一致する object がない」でも NG）。付与した直後は、効くまで数分かかることがあります。
 
 ```bash
 gcloud storage ls 'gs://mlbot-data-first-impression-490413/nursery/live/measure/**'
 gcloud storage cat gs://mlbot-data-first-impression-490413/nursery/live/measure/state.json > /dev/null && echo ok
-gcloud storage rsync --recursive --dry-run gs://mlbot-data-first-impression-490413/nursery/live/measure/ "$(mktemp -d)"
+gcloud storage rsync --recursive --dry-run gs://mlbot-data-first-impression-490413/nursery/live/measure/journal/ "$(mktemp -d)"
 gcloud storage ls 'gs://mlbot-data-first-impression-490413/nursery/live/f/**'
 gcloud storage ls 'gs://mlbot-data-first-impression-490413/**'
 gcloud storage objects describe gs://mlbot-data-first-impression-490413/nursery/live/f/state.json --format='value(name)'
@@ -166,7 +173,7 @@ gcloud storage objects describe gs://mlbot-data-first-impression-490413/nursery/
 ```
 
 - 一覧ができないことは、末尾が `/**` の `ls` で確かめます。`/` で終わる `ls` は先に `storage.objects.get` で失敗し、一覧の権限まで確かめられないことがあります（2026-11-30 に dev で確認）。読み取りができないことは、中身を出さない `objects describe`（同じ `storage.objects.get` を使う）で確かめます。
-- `rsync` などに渡す path は、`measure/` のように末尾に `/` を付けます。付与は `nursery/live/measure/` で始まる名前にだけ効くので、`/` のない path では失敗することがあります。
+- `rsync` や `ls` に `measure/` を直接渡しません。公開されている gcloud のコードでは、末尾の `/` を外した `nursery/live/measure` で一覧するので、付与の範囲（`nursery/live/measure/` で始まる名前）から外れて失敗する見込みです（`/` を付けても同じ。適用前なので実機では未確認）。全部を写すときは `gcloud storage cp --recursive 'gs://mlbot-data-first-impression-490413/nursery/live/measure/*' <写す先>`、`rsync` は 1 つ下の `measure/journal/` に使い、`state.json` は `cp` で写します。これらも適用した後に dev で確かめます。失敗しても、バケットへの付与に広げません。
 
 ## dev の読み取り専用 SA を用意する（ユーザーが行う）
 

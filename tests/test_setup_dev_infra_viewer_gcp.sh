@@ -139,6 +139,7 @@ for role in "${roles[@]}"; do
   check "ロール $role を条件なしで付ける" called "^projects add-iam-policy-binding $project --member=serviceAccount:$sa --role=$role --condition=None --quiet --format=none\$"
 done
 check '測定の記録のロールは get・list だけ' called "^iam roles create devInfraViewerMeasure --project $project .* --permissions=storage.objects.get,storage.objects.list --stage=GA\$"
+check '測定の記録のバケットの UBLA を確かめる' called "^storage buckets describe gs://mlbot-data-first-impression-490413 --format=value\\(uniform_bucket_level_access\\)\$"
 check 'measure の managed folder を作る' called "^storage managed-folders create $measure --project $project\$"
 check 'measure の managed folder にだけロールを付ける' called "^storage managed-folders add-iam-policy-binding $measure --project $project --member=serviceAccount:$sa --role=$measure_role --format=none\$"
 check '測定の記録のロールの付与は 1 件だけ' test "$(grep -c -- "--role=$measure_role" "$log")" -eq 1
@@ -164,6 +165,8 @@ mkdir -p "$home/.config/dev-infra"
 check '2 回目の --apply は成功する' test "$status" -eq 0
 check '既にあるものは作らない' not_called '^(iam service-accounts create|iam roles create|storage managed-folders create)'
 check '測定の記録のロールの権限を定義にそろえる' called "^iam roles update devInfraViewerMeasure --project $project .*--permissions=storage.objects.get,storage.objects.list "
+check 'project に付いている devInfraViewer の更新に storage の権限を入れない' bash -c 'grep -q "^iam roles update devInfraViewer " "$1" && ! grep "^iam roles update devInfraViewer " "$1" | grep -q "storage\."' _ "$log"
+check 'measure の managed folder があるかを確かめる' called "^storage managed-folders describe $measure "
 check 'managed folder が既にあっても付与はそろえる' called "^storage managed-folders add-iam-policy-binding $measure "
 check 'カスタムロールの権限を定義にそろえる' called "^iam roles update devInfraViewer --project $project .*--permissions=compute.projects.get,"
 check '外す付与がなければ外さない' not_called 'remove-iam-policy-binding'
@@ -256,6 +259,13 @@ for folder in "" nursery/ nursery/live/ nursery/live/f/ nursery/live/measure; do
   run_setup "script=$copy" -- --apply
   check "フォルダが「$folder」なら止まる" test "$status" -ne 0
   check "フォルダが「$folder」なら gcloud を呼ばない" test ! -s "$log"
+done
+for edit in measure_custom_role=devInfraViewer custom_role=devInfraViewerMeasure; do
+  copy="$(mutate_script "name-${edit%%=*}" "s#^${edit%%=*}=.*#${edit%%=*}=\"${edit#*=}\"#")"
+  grep -qx "${edit%%=*}=\"${edit#*=}\"" "$copy" || ng "写しのロール名を変えられなかった（$edit）"
+  run_setup sa role-devInfraViewer role-devInfraViewerMeasure folder "script=$copy" -- --apply
+  check "ロール名を取り違えたら止まる（$edit）" test "$status" -ne 0
+  check "ロール名を取り違えたら gcloud を呼ばない（$edit）" test ! -s "$log"
 done
 copy="$(mutate_script bucket-other 's#^measure_bucket=.*#measure_bucket="other-bucket"#')"
 grep -qx 'measure_bucket="other-bucket"' "$copy" || ng '写しのバケットを変えられなかった'

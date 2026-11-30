@@ -208,6 +208,11 @@ self_check() {
       bad=1
     fi
   done
+  # ロール名を取り違えると、project に付いているロールに storage の権限が入り、全バケットの object を読めてしまう。
+  if [[ "$custom_role" != devInfraViewer || "$measure_custom_role" != devInfraViewerMeasure ]]; then
+    printf 'setup-dev-infra-viewer-gcp: カスタムロールの名前が決めた値ではない: %s・%s\n' "$custom_role" "$measure_custom_role" >&2
+    bad=1
+  fi
   # 範囲はこのフォルダの path だけで決まるので、広げた path・別のバケットでは動かさない。
   if [[ "$measure_url" != gs://mlbot-data-first-impression-490413/nursery/live/measure/ ]]; then
     printf 'setup-dev-infra-viewer-gcp: 測定の記録のフォルダが nursery/live/measure/ ではない: %s\n' "$measure_url" >&2
@@ -318,7 +323,7 @@ if read_gcloud iam service-accounts describe "$sa_email" --project "$project" --
 else
   change iam service-accounts create "$sa_id" --project "$project" \
     --display-name="dev infra viewer" \
-    --description="dev distro: read-only view of infra config, state and logs; no secret values or data (dotfiles wsl/admin/setup-dev-infra-viewer-gcp.sh)"
+    --description="dev distro: read-only view of infra config, state and logs; no secret values, no data except measurement records (dotfiles wsl/admin/setup-dev-infra-viewer-gcp.sh)"
 fi
 
 # --- 3. カスタムロール ---
