@@ -160,8 +160,8 @@ done
 [[ -d "$HOME/.config/gcloud" || -d "$HOME/.config/hc-remote/gcloud" || -d "$HOME/.config/dev-deployer/gcloud" ]] \
   || ok 'gcloud の資格情報がない（~/.config/gcloud・~/.config/hc-remote/gcloud・~/.config/dev-deployer/gcloud）'
 
-# 本番の SA（infra の変更の prod-infra、infra の plan の infra-planner、deploy の prod-deployer-*）は
-# Cloud Build のトリガーの実行 SA で、鍵を作らず dev に置かない（docs/infra-approval.md・docs/deploy.md）。
+# 採らなかった承認つきの仕組みの SA（prod-infra・infra-planner・prod-deployer-*。docs/infra-approval.md の「採らない案」）。
+# GCP には無いが、作られても資格情報を dev に置かない。
 # ~/.config の下のどの gcloud の設定・鍵のファイル（client_email）にもないことを確かめる。
 deployer_found="$(python3 - "$HOME/.config" <<'PY' 2>&1
 import json, os, re, sqlite3, sys

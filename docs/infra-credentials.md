@@ -23,7 +23,7 @@ GCP の主体です。ほかのサービスは下の「dev にある資格情報
 
 ### 本番の deploy と infra の変更（Issue #71、D-20261130-0139）
 
-本番への deploy は、ユーザーが chat で OK と言ったものを、ワーカーが dev から `dev-deployer` で行います（[deploy.md](deploy.md)）。SA・IAM・API の変更はユーザーが admin で行います（[infra-approval.md](infra-approval.md)）。dev のどの SA も、自分や他の SA の権限を広げられません（`setIamPolicy`・SA の鍵の作成・ロールの変更が無い）。ただし、既定のビルド SA を `mlbot-builder` にするまでは、`--service-account` なしのビルドで既定のビルド SA（今は Compute Engine の既定の SA）の権限に届きうる例外があります（[deploy.md](deploy.md) の「上限」）。承認つきの仕組み（`prod-infra`・`infra-planner`・`prod-deployer-*`）は採らず、GCP に作っていません。`verify-dev-boundary.sh` がそれらの資格情報を dev で NG にする検査は残しています。
+本番への deploy は、ユーザーが chat で OK と言ったものを、ワーカーが dev から `dev-deployer` で行います（[deploy.md](deploy.md)）。SA・IAM・API の変更はユーザーが admin で行います（[infra-approval.md](infra-approval.md)）。dev のどの SA も、自分や他の SA の権限を広げられません（`setIamPolicy`・SA の鍵の作成・ロールの変更が無い）。ただし、既定のビルド SA を `mlbot-builder` にするまでは、`--service-account` なしのビルドで既定のビルド SA（今は Compute Engine の既定の SA）の権限に届きうる例外があります（[deploy.md](deploy.md) の「上限」）。承認つきの仕組み（`prod-infra`・`infra-planner`・`prod-deployer-*`）は採らず、これらの SA は GCP にありません（2026-11-30 に確認）。`verify-dev-boundary.sh` がそれらの資格情報を dev で NG にする検査は残しています。
 
 ### git の認証は dev に通しているのに、なぜ GCP の本人の資格情報は置かないのか
 
@@ -58,7 +58,7 @@ admin: ユーザーが dry-run の表示を確かめて --apply（終わった�
 dev: 適用後の状態を読み取り専用 SA で確かめる
 ```
 
-admin が要るのは `--apply` の 1 回だけです。`wsl/admin/setup-hc-remote-gcp.sh`・`wsl/admin/setup-dev-infra-viewer-gcp.sh`・`wsl/admin/setup-dev-deployer-gcp.sh`（と、使っていない `setup-deploy-gcp.sh`・`bootstrap-infra-approval-gcp.sh`）は、dev（`/etc/dotfiles-role` が `dev`）では dry-run だけが動き、`--apply` は gcloud を呼ぶ前に止まります。
+admin が要るのは `--apply` の 1 回だけです。`wsl/admin/setup-hc-remote-gcp.sh`・`wsl/admin/setup-dev-infra-viewer-gcp.sh`・`wsl/admin/setup-dev-deployer-gcp.sh` は、dev（`/etc/dotfiles-role` が `dev`）では dry-run だけが動き、`--apply` は gcloud を呼ぶ前に止まります。
 
 admin で `--apply` するスクリプトは dev のエージェントが書いたものです。ユーザーは admin で同じスクリプトの dry-run を実行し、表示された変更系のコマンド（`(dry-run) gcloud …` の行）を読んでから `--apply` します。`--apply` は、dry-run が表示したものと同じ引数で gcloud を呼びます（`setup-dev-infra-viewer-gcp.sh` は `tests/test_setup_dev_infra_viewer_gcp.sh` で、表示と呼び出しが同じことを確かめている。`setup-hc-remote-gcp.sh` のテストは、dry-run が変更系を呼ばないことと dev で `--apply` が止まることだけを確かめている）。
 
@@ -125,7 +125,7 @@ admin で `--apply` するスクリプトは dev のエージェントが書い�
 - 鍵・トークンの発行と SA のなりすまし: `iam.serviceAccountKeys.create`、`iam.serviceAccounts.getAccessToken`、`iam.serviceAccounts.getOpenIdToken`、`iam.serviceAccounts.signBlob`、`iam.serviceAccounts.signJwt`、`iam.serviceAccounts.implicitDelegation`、`iam.serviceAccounts.actAs`
 - データアクセスの監査ログ: `logging.privateLogEntries.list`
 - VM の中の出力: `compute.instances.getSerialPortOutput`、`compute.instances.getScreenshot`、`compute.instances.getGuestAttributes`
-- 本番の infra の変更の承認とビルド（[infra-approval.md](infra-approval.md)）: `cloudbuild.builds.approve`、`cloudbuild.builds.create`、`cloudbuild.builds.update`、`cloudbuild.buildtriggers.create`・`update`・`delete`・`run`
+- Cloud Build のビルドの承認・作成とトリガーの変更: `cloudbuild.builds.approve`、`cloudbuild.builds.create`、`cloudbuild.builds.update`、`cloudbuild.buildtriggers.create`・`update`・`delete`・`run`
 - 変更系すべて: 最後の語が `create`・`update`・`delete`・`undelete`・`set` で始まる権限（`setIamPolicy`・`setMetadata` などを含む）
 - ロール: `roles/viewer`・`roles/editor`・`roles/owner`、上の外したロール。`viewer_roles` に入れてよいのは既定のロール（`roles/…`、実行時に中身を確かめる）と `devInfraViewer` だけで、それ以外の `projects/…`・`organizations/…` のロールがあれば止まる
 - 一覧にない付与を外すときは、member が `serviceAccount:dev-infra-viewer@…` と完全に同じ付与だけを外す（`deleted:serviceAccount:…` などは触らない）
