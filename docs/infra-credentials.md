@@ -35,7 +35,7 @@ GCP の主体です。ほかのサービスは下の「dev にある資格情報
 
 ### 読み取りを足す
 
-1. 漏れたときに何が起こせるか（何が読めるようになるか）を、下の「読み取り専用 SA のロール」の表に書く。読めるものは、漏れてよいものに絞る。
+1. 漏れたときに何が起こせるか（何が読めるようになるか）を、下の「読み取り専用 SA のロール」の表に書く。読めるものは、漏れてよいものに絞る（Cloud Storage はユーザーの決定で絞らない。下の「Cloud Storage のデータ」）。
 2. `wsl/admin/setup-dev-infra-viewer-gcp.sh` のロールの一覧 `viewer_roles` に 1 行を足す。既定のロールが広すぎるときは、カスタムロールの一覧 `custom_permissions` に読み取りの権限を足す。ロールを足したら、テストの期待値、手順 1 の付与の件数、「読み取り専用 SA を全部消す」のコマンドも合わせる。
 3. 下の「実装の流れ」のとおり、admin で `--apply` して dev で確かめる。
 
@@ -142,7 +142,7 @@ admin で `--apply` するスクリプトは dev のエージェントが書い�
 - 漏れたときに起こせること: 上のすべてを読まれ、外へ持ち出される（大量に読まれると、転送の料金もかかる）。書き換え・削除はできない。
 - 秘密の値: bitFlyer の API キーなどは Secret Manager にあり、読めない（`secretmanager.versions.access` が無い）。バケットに置いたものは dev から読めるので、秘密の値をバケットに置かない。
 
-適用した後に dev で確かめるコマンドです（効くまで数分かかることがある）。上の 3 行は成功し、4 行目は `storage.objects.get`・`storage.objects.list` の 2 つだけを表示し、5 行目（書き込み）は 403 で失敗するのが期待どおりです。
+適用した後に dev で確かめるコマンドです（効くまで数分かかることがある）。上の 3 行は成功し、4 行目は `storage.objects.get`・`storage.objects.list` の 2 つだけを表示し、5 行目（書き込み）は 403 で失敗するのが期待どおりです。5 行目が成功したら、admin でその object を消し、余分な付与を調べます。
 
 ```bash
 gcloud storage ls 'gs://mlbot-data-first-impression-490413/nursery/live/measure/**'
@@ -152,7 +152,7 @@ gcloud iam roles describe devInfraViewer --project=first-impression-490413 --fla
 echo test | gcloud storage cp - gs://mlbot-data-first-impression-490413/dev-viewer-write-check.txt
 ```
 
-戻すときは、admin で次の 1 行を実行し、スクリプトの `custom_permissions` からも 2 つの権限を消します（消さないと、次の `--apply` でまた付く）。
+戻すときは、admin で次の 1 行を実行し、この権限を足した commit の変更（スクリプト・テスト・文書）も戻します（戻さないと、次の `--apply` でまた付く）。
 
 ```bash
 gcloud iam roles update devInfraViewer --project=first-impression-490413 --remove-permissions=storage.objects.get,storage.objects.list

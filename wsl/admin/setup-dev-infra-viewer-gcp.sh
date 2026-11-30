@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# dev ディストリで GCP の構成・状態・ログを読むだけの service account（dev-infra-viewer）を admin で用意する。
+# dev ディストリで GCP の構成・状態・ログと Cloud Storage の object を読むだけの service account（dev-infra-viewer）を admin で用意する。
 # 既定は dry-run（作る SA・付けるロール・外す付与・鍵の場所を表示し、GCP は読み取りしかしない）。
 # --apply のときだけ、service account・カスタムロール・IAM の付与・鍵を作る。何度実行しても同じ状態になる。
 # 資格情報の決まりは docs/infra-credentials.md、手順は同じ文書の「dev の読み取り専用 SA を用意する」。
