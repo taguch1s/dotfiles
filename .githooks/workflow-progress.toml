@@ -94,6 +94,10 @@ handoff = "issue-71.md"
 branch = "feature/dev-deployer"
 handoff = "dev-deployer.md"
 
+[[issue_branch]]
+branch = "fix/issue-71-remove-approval"
+handoff = "issue-71-remove-approval.md"
+
 [[out_of_scope_branch]]
 branch = "fix/dev-deployer-ar-reader"
 reason = "Issue の無い小さな直し"

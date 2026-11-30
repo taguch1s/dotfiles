@@ -24,11 +24,12 @@ dev の既定の gcloud は読み取り専用の `dev-infra-viewer` のままで
 ```bash
 CLOUDSDK_CONFIG=$HOME/.config/dev-deployer/gcloud bash deploy/bot/cloudrun.sh image
 CLOUDSDK_CONFIG=$HOME/.config/dev-deployer/gcloud BOT=mlbot-bot-nursery-live bash deploy/bot/cloudrun.sh schedule
-CLOUDSDK_CONFIG=$HOME/.config/dev-deployer/gcloud gcloud storage cp deploy/nursery/live.toml gs://mlbot-data-first-impression-490413/nursery/live/nursery.toml
+CLOUDSDK_CONFIG=$HOME/.config/dev-deployer/gcloud BOT=mlbot-bot-nursery-live NURSERY=nursery/live/nursery.toml bash deploy/bot/cloudrun.sh config
 ```
 
 - 作業ディレクトリは mlbot-dev の main の checkout です。`BOT`・`BROKER` などの環境変数は mlbot-dev の `docs/live_operations.md` のとおりに付けます。
-- 使える操作: bot の `image`・`init`・`schedule`・`pause`・`resume`・`measure-resume`、fetch の `image`・`run`・`schedule`・`pause`、設定ファイル（下の表の object）の置き直し。
+- 設定ファイルの置き直しは `config` で行います。手元のファイル（環境変数 `CONFIG`。既定は `deploy/nursery/deployed.toml`）を、`NURSERY` の object に Cloud Storage の JSON API の upload で置きます。`gcloud storage cp` は使いません（下の「既知の制限」の「実機で確かめたこと」）。
+- 使える操作: bot の `image`・`init`・`schedule`・`pause`・`resume`・`measure-resume`・`config`（下の表の object の置き直し）、fetch の `image`・`run`・`schedule`・`pause`。
 - 使えない操作（admin で行う）: `setup`・`channel`・`alert`、fetch の `deploy`（下の「既知の制限」）。
 
 確かめるとき（監督役、dev の既定の gcloud = `dev-infra-viewer`）:
@@ -55,7 +56,7 @@ gcloud scheduler jobs describe <ジョブ> --location=asia-northeast1 --format='
 | `roles/iam.serviceAccountUser`（actAs） | SA 単位: `mlbot-bot`・`mlbot-fetch`（ジョブと Scheduler の実行 SA）、`mlbot-builder`（ビルド用 SA） | ジョブ・Scheduler のジョブの実行 SA の指定と、`builds submit --service-account` |
 | カスタムロール `devDeployerSource`（`storage.buckets.get`・`storage.objects.create`・`get`・`list`） | バケット `gs://first-impression-490413_cloudbuild` | `gcloud builds submit` の source の upload |
 | `roles/artifactregistry.reader` | Artifact Registry のリポジトリ単位: `mlbot`（`asia-northeast1`）だけ。project には付けない | `gcloud run jobs deploy` でジョブの image を更新すると、Cloud Run は呼び出し元に image の読み取り（`artifactregistry.repositories.downloadArtifacts`）を求める（実機で確認、2026-11-30。無いと `schedule` が `PERMISSION_DENIED` で失敗した） |
-| カスタムロール `devDeployerConfigObject`（`storage.objects.create`・`delete`）+ IAM 条件 `resource.name == "projects/_/buckets/mlbot-data-first-impression-490413/objects/<object>"` | バケット `gs://mlbot-data-first-impression-490413`、object `nursery/live/nursery.toml` だけ | 設定ファイルの置き直し（上書きには delete が要る）。条件は均一なバケットレベルのアクセス制御のバケットでだけ使えるので、違えば dry-run も止まる（バケット全体の付与には切り替えない。D-20261130-0142-3） |
+| カスタムロール `devDeployerConfigObject`（`storage.objects.create`・`delete`）+ IAM 条件 `resource.name == "projects/_/buckets/mlbot-data-first-impression-490413/objects/<object>"` | バケット `gs://mlbot-data-first-impression-490413`、object `nursery/live/nursery.toml` だけ | 設定ファイルの置き直し（上書きには delete が要る）。`storage.objects.get` は与えない。`gcloud storage cp` は置く前に宛先を読むので使えず、API の upload（`cloudrun.sh config`）で置く（D-20261130-0950）。条件は均一なバケットレベルのアクセス制御のバケットでだけ使えるので、違えば dry-run も止まる（バケット全体の付与には切り替えない。D-20261130-0142-3） |
 
 持たせないもの（スクリプトの `forbidden_permission`・`forbidden_roles`。付けるロールの中身を毎回 `gcloud iam roles describe` で読み、入っていれば止まる）:
 
@@ -78,8 +79,8 @@ gcloud scheduler jobs describe <ジョブ> --location=asia-northeast1 --format='
 
 - fetch の `deploy`（`deploy/fetch/cloudrun.sh` の `gcloud run jobs add-iam-policy-binding … --role roles/run.invoker`）は `run.jobs.setIamPolicy` が要るので、`dev-deployer` では失敗します。今は admin から実行します。後続: mlbot-dev でその行を `setup` へ移す（D-20261130-0142-2）。
 - `mlbot-builder` は admin の `cloudrun.sh setup` が作ります。無いうちは、スクリプトはその actAs を飛ばします（setup の後に `--apply` をやり直す）。それまで dev から `image` はできません。
-- 実機で確かめたこと（2026-11-30）: `image` の `gcloud builds submit` は、上の source のバケットの権限（`devDeployer`・`devDeployerSource`）で足りた。`schedule` の `gcloud run jobs deploy` は image の読み取りが足りずに失敗したので、リポジトリ `mlbot` だけに `roles/artifactregistry.reader` を足した（D-20261130-0234）。
-- 実機でまだ確かめていないこと: `BROKER=bitflyer` のジョブの `--set-secrets` で、deploy する主体に Secret の参照の権限が要らないこと（値を読むのは実行 SA）。`gcloud storage cp` の上書きが `storage.objects.get` を求めないこと。求められたら、足す権限を監督役に相談する（IAM の変更・Secret の値は足さない）。
+- 実機で確かめたこと（2026-11-30）: `image` の `gcloud builds submit` は、上の source のバケットの権限（`devDeployer`・`devDeployerSource`）で足りた。`schedule` の `gcloud run jobs deploy` は image の読み取りが足りずに失敗したので、リポジトリ `mlbot` だけに `roles/artifactregistry.reader` を足した（D-20261130-0234）。足した後の `schedule` は、`BROKER=bitflyer` の `--set-secrets` つきで通った（deploy する主体に Secret の参照の権限は要らなかった。値を読むのは実行 SA）。設定ファイルの `gcloud storage cp` は 403 で失敗した（置く前に宛先を読み、`storage.objects.get` を求める）。権限は足さず、Cloud Storage の JSON API の upload（create・delete だけで足りる）で置いた（D-20261130-0950）。
+- 実機でまだ確かめていないこと: `cloudrun.sh config` の操作そのもの（同じ API の upload は上のとおり通った）。次の deploy のときに確かめる。権限が足りなければ、足す前に監督役に相談する（IAM の変更・Secret の値は足さない）。
 
 ## 最初の 1 回（ユーザー、admin）
 
@@ -117,7 +118,7 @@ gcloud config get account
 ## 戻し方
 
 - 前のイメージに戻す: main の前の commit を checkout した worktree で `image` と `schedule`（または fetch の `schedule`）を実行し直す。急ぐときは `gcloud run jobs update <ジョブ> --region=asia-northeast1 --image=<前の image>`（dev-deployer で）。前の image は `gcloud run jobs describe` の結果を判断記録に残しておく。
-- 設定ファイルを戻す: 前の commit の設定ファイルで `gcloud storage cp` をやり直す。
+- 設定ファイルを戻す: 前の commit の設定ファイルで `cloudrun.sh config` をやり直す（`config` のある main の checkout で、環境変数 `CONFIG` に前の設定ファイルの path を渡す）。
 - Scheduler を止める: `cloudrun.sh pause`。
 
 ## 止め方・鍵
@@ -131,7 +132,7 @@ gcloud config get account
 
 | 案 | 採らない理由 |
 | --- | --- |
-| 承認つきの仕組み（Cloud Build の tag のトリガー `deploy`・`infra-plan`・`infra-apply`、`prod-infra`・`prod-deployer-*`、不変条件の検査、Console の Approve。PR #72） | ユーザーの決定 D-20261130-0139: 承認の機能は要らず、chat の OK で merge して deploy してよい。infra の変更のたびに Console の操作が残り、GitHub の接続と bootstrap も要る。時間をかけすぎて価値が出ていない。GCP には何も作っていない。スクリプト（`setup-deploy-gcp.sh`・`bootstrap-infra-approval-gcp.sh`・`check-infra-invariants-gcp.sh`）とテストは使っていないが、後の片付けまで残す |
+| 承認つきの仕組み（Cloud Build の tag のトリガー `deploy`・`infra-plan`・`infra-apply`、`prod-infra`・`prod-deployer-*`、不変条件の検査、Console の Approve。PR #72） | ユーザーの決定 D-20261130-0139: 承認の機能は要らず、chat の OK で merge して deploy してよい。infra の変更のたびに Console の操作が残り、GitHub の接続と bootstrap も要る。時間をかけすぎて価値が出ていない。スクリプトとテストは消した（D-20261130-1024。Git の履歴に残る）。GCP に残っていないことの確かめは [infra-approval.md](infra-approval.md) の「採らない案」 |
 | `dev-infra-viewer` に deploy の権限を足す | 既定の gcloud が常に書き込みできるようになる。用途ごとに SA を分ける決まり（[infra-credentials.md](infra-credentials.md) の「書き込みを足す」） |
 | `dev-deployer` に owner 相当・IAM の変更を渡し、infra も dev から | dev の中のどのセッションも本番の IAM を変えられるようになり、今の線より大きく下がる（D-20261130-0139 の退けた案） |
 | 設定ファイルにバケット全体の `roles/storage.objectAdmin` | データの読み取りと全削除まで入る。`storage.objectAdmin` は `setIamPolicy` も含む（D-20261130-0142-3） |

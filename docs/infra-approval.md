@@ -18,6 +18,9 @@ dev（監督役）: dev-infra-viewer で適用後の状態を確かめて報告�
 
 ## 採らない案
 
-承認つきの仕組み（Cloud Build の GitHub の接続、tag で起動するトリガー `infra-plan`・`infra-apply`・`deploy`、project の owner の `prod-infra` と `infra-planner`・`prod-deployer-*` の SA、不変条件の検査、Cloud Console の Approve。PR #72、D-20261129-2345）は採りません。ユーザーの決定 D-20261130-0139 で、D-20261129-2345 の「承認ベース」は Console の Approve ではなく chat の OK の意味だと訂正されました。承認の機能を付けなくても chat の OK で merge して deploy してよく、権限の管理は今と同じ程度（dev が自分の権限を自分で広げられない）でよいので、GitHub の接続・bootstrap・infra の変更のたびの Console の操作は要りません。GCP にはこの仕組みの資源を何も作っていません（bootstrap は未実行）。
+承認つきの仕組み（Cloud Build の GitHub の接続、tag で起動するトリガー `infra-plan`・`infra-apply`・`deploy`、project の owner の `prod-infra` と `infra-planner`・`prod-deployer-*` の SA、不変条件の検査、Cloud Console の Approve。PR #72、D-20261129-2345）は採りません。ユーザーの決定 D-20261130-0139 で、D-20261129-2345 の「承認ベース」は Console の Approve ではなく chat の OK の意味だと訂正されました。承認の機能を付けなくても chat の OK で merge して deploy してよく、権限の管理は今と同じ程度（dev が自分の権限を自分で広げられない）でよいので、GitHub の接続・bootstrap・infra の変更のたびの Console の操作は要りません。bootstrap は実行していません。この仕組みのスクリプトとテストは消しました（D-20261130-1024。Git の履歴に残る）。
 
-`wsl/admin/bootstrap-infra-approval-gcp.sh`・`wsl/admin/check-infra-invariants-gcp.sh`・`wsl/admin/setup-deploy-gcp.sh` とそのテストは使っていません（後で片付ける）。
+消す前に、この仕組みの資源が project に残っていないかを dev の `dev-infra-viewer` で読みました（2026-11-30）。
+
+- 無かったもの: SA（`prod-infra`・`infra-planner`・`prod-deployer-*`）、カスタムロール（`deployJobImage`・`deployImagePush`・`deployConfigObject`。削除済みの一覧にも無い）、Cloud Build のトリガー（`asia-northeast1` と `global` に 1 件も無い）。実行 SA の `mlbot-bot`・`mlbot-fetch`・`mlbot-builder` と、`asia-northeast1` の Cloud Run のジョブの IAM にも、この仕組みの SA への付与は無い。
+- 読めなかったもの: Cloud Build の GitHub の接続（`cloudbuild.connections.list` が無い）、project の IAM（Cloud Resource Manager API が無効）、Artifact Registry のリポジトリ `mlbot` の IAM（`getIamPolicy` の権限が無い）。バケットの IAM は読んでいない（`dev-infra-viewer` にバケットの読み取りが無い）。接続は、この仕組みのスクリプトではなくユーザーが Console で作るもので、あるかどうかは admin で `gcloud builds connections list --region=asia-northeast1 --project=first-impression-490413` を実行すると分かる（読むだけ）。

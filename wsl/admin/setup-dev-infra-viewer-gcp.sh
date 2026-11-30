@@ -7,12 +7,11 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: setup-dev-infra-viewer-gcp.sh [--apply] [--project ID] [--key-dir DIR] [--print-roles]
+Usage: setup-dev-infra-viewer-gcp.sh [--apply] [--project ID] [--key-dir DIR]
 
 --apply    実際に作る（既定は dry-run で、変更系の gcloud を呼ばない）。dev では拒否する
 --project  GCP の project（既定 first-impression-490413）
 --key-dir  鍵を置くディレクトリ（既定 ~/.config/dev-infra）。鍵は <dir>/gcp-viewer-key.json（0600）
---print-roles  付けるロールの一覧を 1 行ずつ出して終わる（gcloud を呼ばない。infra-planner に同じロールを付けるのに使う）
 EOF
 }
 
@@ -24,11 +23,9 @@ die() {
 project="first-impression-490413"
 key_dir="${HOME}/.config/dev-infra"
 apply=0
-print_roles=0
 while (($#)); do
   case "$1" in
     --apply) apply=1; shift ;;
-    --print-roles) print_roles=1; shift ;;
     --project|--key-dir)
       (($# >= 2)) || die "$1 に値を指定してください"
       case "$1" in
@@ -153,7 +150,7 @@ forbidden_permissions=(
   compute.instances.getSerialPortOutput
   compute.instances.getScreenshot
   compute.instances.getGuestAttributes
-  # 承認つきの infra の変更・deploy のトリガー（docs/infra-approval.md）。承認・ビルドの作成・トリガーの変更と直接実行を dev の SA に持たせない
+  # Cloud Build の承認・ビルドの作成・トリガーの変更と直接実行を、読み取り専用の SA に持たせない
   cloudbuild.builds.approve
   cloudbuild.builds.create
   cloudbuild.builds.update
@@ -197,10 +194,6 @@ self_check() {
   return "$bad"
 }
 self_check || die "ロール・権限の一覧に付けない権限があります。一覧を直してください"
-if ((print_roles)); then
-  printf '%s\n' "${viewer_roles[@]}"
-  exit 0
-fi
 
 join_by_comma() {
   local IFS=,

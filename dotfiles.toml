@@ -283,20 +283,6 @@ mode = "manual"
 reason = "admin で SA と鍵を作り、dev へ渡して専用の gcloud の設定（CLOUDSDK_CONFIG=~/.config/dev-deployer/gcloud）に登録する。手順は docs/deploy.md"
 
 [[config]]
-name = "本番の application の deploy の承認なしトリガー（Cloud Build。使っていない）"
-source = "wsl/admin/setup-deploy-gcp.sh"
-target = "Cloud Build のトリガーと prod-deployer-<対象名> の SA（GCP の側。ローカルのファイルは作らない）"
-mode = "manual"
-reason = "使っていない（D-20261130-0139。本番の deploy は dev から dev-deployer で行う。docs/deploy.md）。後で片付ける"
-
-[[config]]
-name = "承認つきの infra の変更の最初の 1 回（Cloud Build の infra-plan・infra-apply と prod-infra・infra-planner の SA。使っていない）"
-source = "wsl/admin/bootstrap-infra-approval-gcp.sh"
-target = "Cloud Build のトリガーと prod-infra・infra-planner の SA（GCP の側。ローカルのファイルは作らない）"
-mode = "manual"
-reason = "使っていない（D-20261130-0139。承認の仕組みは採らない。docs/infra-approval.md の「採らない案」）。後で片付ける"
-
-[[config]]
 name = "WSL (Windows)"
 source = "windows/.wslconfig"
 target = "%UserProfile%\\.wslconfig"
