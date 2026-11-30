@@ -22,5 +22,5 @@ dev（監督役）: dev-infra-viewer で適用後の状態を確かめて報告�
 
 消す前に、この仕組みの資源が project に残っていないかを dev の `dev-infra-viewer` で読みました（2026-11-30）。
 
-- 無かったもの: SA（`prod-infra`・`infra-planner`・`prod-deployer-*`）、カスタムロール（`deployJobImage`・`deployImagePush`・`deployConfigObject`。削除済みの一覧にも無い）、Cloud Build のトリガー（`asia-northeast1` と `global` に 1 件も無い）。実行 SA の `mlbot-bot`・`mlbot-fetch`・`mlbot-builder` と、`asia-northeast1` の Cloud Run のジョブの IAM にも、この仕組みの SA への付与は無い。
+- 無かったもの: SA（`prod-infra`・`infra-planner`・`prod-deployer-*`）、カスタムロール（`deployJobImage`・`deployImagePush`・`deployConfigObject`。削除済みの一覧にも無い）、Cloud Build のトリガー（`asia-northeast1` と `global` に 1 件も無い）。`mlbot-bot`・`mlbot-fetch`・`mlbot-builder`・Compute Engine の既定の SA の SA 単位の IAM と、`asia-northeast1` の Cloud Run のジョブ 6 件の IAM にも、この仕組みの SA への付与は無い。
 - 読めなかったもの: Cloud Build の GitHub の接続（`cloudbuild.connections.list` が無い）、project の IAM（Cloud Resource Manager API が無効）、Artifact Registry のリポジトリ `mlbot` の IAM（`getIamPolicy` の権限が無い）。バケットの IAM は読んでいない（`dev-infra-viewer` にバケットの読み取りが無い）。接続は、この仕組みのスクリプトではなくユーザーが Console で作るもので、あるかどうかは admin で `gcloud builds connections list --region=asia-northeast1 --project=first-impression-490413` を実行すると分かる（読むだけ）。

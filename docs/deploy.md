@@ -23,11 +23,11 @@ dev の既定の gcloud は読み取り専用の `dev-infra-viewer` のままで
 
 ```bash
 CLOUDSDK_CONFIG=$HOME/.config/dev-deployer/gcloud bash deploy/bot/cloudrun.sh image
-CLOUDSDK_CONFIG=$HOME/.config/dev-deployer/gcloud BOT=mlbot-bot-nursery-live bash deploy/bot/cloudrun.sh schedule
+CLOUDSDK_CONFIG=$HOME/.config/dev-deployer/gcloud BOT=mlbot-bot-nursery-live BROKER=bitflyer NURSERY=nursery/live/nursery.toml bash deploy/bot/cloudrun.sh schedule
 CLOUDSDK_CONFIG=$HOME/.config/dev-deployer/gcloud BOT=mlbot-bot-nursery-live NURSERY=nursery/live/nursery.toml bash deploy/bot/cloudrun.sh config
 ```
 
-- 作業ディレクトリは mlbot-dev の main の checkout です。`BOT`・`BROKER` などの環境変数は mlbot-dev の `docs/live_operations.md` のとおりに付けます。
+- 作業ディレクトリは mlbot-dev の main の checkout です。`BOT`・`BROKER` などの環境変数は mlbot-dev の `docs/live_operations.md` のとおりに付けます。`schedule` で `BROKER`・`NURSERY` を省くと、ジョブの引数と Secret が変わります。
 - 設定ファイルの置き直しは `config` で行います。手元のファイル（環境変数 `CONFIG`。既定は `deploy/nursery/deployed.toml`）を、`NURSERY` の object に Cloud Storage の JSON API の upload で置きます。`gcloud storage cp` は使いません（下の「既知の制限」の「実機で確かめたこと」）。
 - 使える操作: bot の `image`・`init`・`schedule`・`pause`・`resume`・`measure-resume`・`config`（下の表の object の置き直し）、fetch の `image`・`run`・`schedule`・`pause`。
 - 使えない操作（admin で行う）: `setup`・`channel`・`alert`、fetch の `deploy`（下の「既知の制限」）。
@@ -80,7 +80,7 @@ gcloud scheduler jobs describe <ジョブ> --location=asia-northeast1 --format='
 - fetch の `deploy`（`deploy/fetch/cloudrun.sh` の `gcloud run jobs add-iam-policy-binding … --role roles/run.invoker`）は `run.jobs.setIamPolicy` が要るので、`dev-deployer` では失敗します。今は admin から実行します。後続: mlbot-dev でその行を `setup` へ移す（D-20261130-0142-2）。
 - `mlbot-builder` は admin の `cloudrun.sh setup` が作ります。無いうちは、スクリプトはその actAs を飛ばします（setup の後に `--apply` をやり直す）。それまで dev から `image` はできません。
 - 実機で確かめたこと（2026-11-30）: `image` の `gcloud builds submit` は、上の source のバケットの権限（`devDeployer`・`devDeployerSource`）で足りた。`schedule` の `gcloud run jobs deploy` は image の読み取りが足りずに失敗したので、リポジトリ `mlbot` だけに `roles/artifactregistry.reader` を足した（D-20261130-0234）。足した後の `schedule` は、`BROKER=bitflyer` の `--set-secrets` つきで通った（deploy する主体に Secret の参照の権限は要らなかった。値を読むのは実行 SA）。設定ファイルの `gcloud storage cp` は 403 で失敗した（置く前に宛先を読み、`storage.objects.get` を求める）。権限は足さず、Cloud Storage の JSON API の upload（create・delete だけで足りる）で置いた（D-20261130-0950）。
-- 実機でまだ確かめていないこと: `cloudrun.sh config` の操作そのもの（同じ API の upload は上のとおり通った）。次の deploy のときに確かめる。権限が足りなければ、足す前に監督役に相談する（IAM の変更・Secret の値は足さない）。
+- 実機でまだ確かめていないこと: `cloudrun.sh config` の操作そのもの（mlbot-dev#432 の後片付けの PR で入る。同じ API の upload は上のとおり通った）。次の deploy のときに確かめる。権限が足りなければ、足す前に監督役に相談する（IAM の変更・Secret の値は足さない）。
 
 ## 最初の 1 回（ユーザー、admin）
 
@@ -118,7 +118,7 @@ gcloud config get account
 ## 戻し方
 
 - 前のイメージに戻す: main の前の commit を checkout した worktree で `image` と `schedule`（または fetch の `schedule`）を実行し直す。急ぐときは `gcloud run jobs update <ジョブ> --region=asia-northeast1 --image=<前の image>`（dev-deployer で）。前の image は `gcloud run jobs describe` の結果を判断記録に残しておく。
-- 設定ファイルを戻す: 前の commit の設定ファイルで `cloudrun.sh config` をやり直す（`config` のある main の checkout で、環境変数 `CONFIG` に前の設定ファイルの path を渡す）。
+- 設定ファイルを戻す: 前の commit の設定ファイルで `cloudrun.sh config` をやり直す（`config` のある main の checkout で、環境変数 `CONFIG` に前の設定ファイルの path を渡す）。イメージも戻すときは、先に設定を戻す（前のイメージが今の設定を読めないことがある）。
 - Scheduler を止める: `cloudrun.sh pause`。
 
 ## 止め方・鍵
