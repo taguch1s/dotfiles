@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# dev ディストリで GCP の構成・状態・ログを読むだけの service account（dev-infra-viewer）を admin で用意する。
+# dev ディストリで GCP の構成・状態・ログと Cloud Storage の object を読むだけの service account（dev-infra-viewer）を admin で用意する。
 # 既定は dry-run（作る SA・付けるロール・外す付与・鍵の場所を表示し、GCP は読み取りしかしない）。
-# --apply のときだけ、service account・カスタムロール・IAM の付与・測定の記録の managed folder・鍵を作る。何度実行しても同じ状態になる。
+# --apply のときだけ、service account・カスタムロール・IAM の付与・鍵を作る。何度実行しても同じ状態になる。
 # 資格情報の決まりは docs/infra-credentials.md、手順は同じ文書の「dev の読み取り専用 SA を用意する」。
 set -euo pipefail
 
@@ -130,24 +130,15 @@ custom_permissions=(
   artifactregistry.versions.list
   artifactregistry.tags.get
   artifactregistry.tags.list
-)
-
-# データの本体を読める唯一の例外: bot の測定の記録（秘密でない。読むだけ。D-20261130-2207・D-20261130-2212）。
-# list はバケット単位の権限で、IAM 条件（resource.name）では prefix に絞れない。そこで measure/ を managed folder にし、
-# 下のロールをこのフォルダにだけ付ける（project・バケットには付けない。docs/infra-credentials.md の「Cloud Storage のデータ」）。
-measure_bucket="mlbot-data-first-impression-490413"
-measure_folder="nursery/live/measure/"
-measure_url="gs://${measure_bucket}/${measure_folder}"
-measure_custom_role="devInfraViewerMeasure"
-measure_permissions=(storage.objects.get storage.objects.list)
-
-# project に付けるロールに入れない権限と、付けないロール（docs/infra-credentials.md の「付けない権限」）。
-# storage.objects.get・list は、上の managed folder にだけ付ける。
-# 秘密の値・データの本体・トークンの発行・SA のなりすまし・データアクセスの監査ログ。
-forbidden_permissions=(
-  secretmanager.versions.access
+  # project の全バケットの object の一覧と中身（読むだけ。docs/infra-credentials.md の「Cloud Storage のデータ」）
   storage.objects.get
   storage.objects.list
+)
+
+# 付けない権限・ロール（docs/infra-credentials.md の「付けない権限」）。
+# 秘密の値・イメージの中身・トークンの発行・SA のなりすまし・データアクセスの監査ログ。
+forbidden_permissions=(
+  secretmanager.versions.access
   iam.serviceAccountKeys.create
   iam.serviceAccounts.getAccessToken
   iam.serviceAccounts.getOpenIdToken
@@ -202,22 +193,6 @@ self_check() {
       bad=1
     fi
   done
-  for perm in "${measure_permissions[@]}"; do
-    if [[ "$perm" != storage.objects.get && "$perm" != storage.objects.list ]]; then
-      printf 'setup-dev-infra-viewer-gcp: 測定の記録のロールに読み取り（storage.objects.get・list）以外の権限がある: %s\n' "$perm" >&2
-      bad=1
-    fi
-  done
-  # ロール名を取り違えると、project に付いているロールに storage の権限が入り、全バケットの object を読めてしまう。
-  if [[ "$custom_role" != devInfraViewer || "$measure_custom_role" != devInfraViewerMeasure ]]; then
-    printf 'setup-dev-infra-viewer-gcp: カスタムロールの名前が決めた値ではない: %s・%s\n' "$custom_role" "$measure_custom_role" >&2
-    bad=1
-  fi
-  # 範囲はこのフォルダの path だけで決まるので、広げた path・別のバケットでは動かさない。
-  if [[ "$measure_url" != gs://mlbot-data-first-impression-490413/nursery/live/measure/ ]]; then
-    printf 'setup-dev-infra-viewer-gcp: 測定の記録のフォルダが nursery/live/measure/ ではない: %s\n' "$measure_url" >&2
-    bad=1
-  fi
   return "$bad"
 }
 self_check || die "ロール・権限の一覧に付けない権限があります。一覧を直してください"
@@ -303,19 +278,6 @@ if ((!roles_checked)); then
   info "確かめられないロールがある。--apply では確かめられるまで止まる"
 fi
 
-# managed folder は均一なバケットレベルのアクセス制御のバケットでだけ作れる。
-# 違えば何も変えずに止める（バケットの設定は変えず、バケット全体の付与にも切り替えない）。
-section "測定の記録のバケット gs://${measure_bucket}（均一なバケットレベルのアクセス制御か）"
-if ubla="$(read_gcloud storage buckets describe "gs://${measure_bucket}" --format='value(uniform_bucket_level_access)')" && [[ -n "$ubla" ]]; then
-  if [[ "${ubla,,}" != true ]]; then
-    die "gs://${measure_bucket} は均一なバケットレベルのアクセス制御ではないので、managed folder を使えません（バケットの設定は変えません）"
-  fi
-  info "有効"
-else
-  ((apply)) && die "gs://${measure_bucket} の設定を読めないので、何も変えずに止めます"
-  info "読めなかった（確かめられない。dev-infra-viewer はバケットの設定を読めない）。--apply では読めるまで止まる"
-fi
-
 # --- 2. service account ---
 section "service account: $sa_email"
 if read_gcloud iam service-accounts describe "$sa_email" --project "$project" --format='value(email)' >/dev/null; then
@@ -323,34 +285,26 @@ if read_gcloud iam service-accounts describe "$sa_email" --project "$project" --
 else
   change iam service-accounts create "$sa_id" --project "$project" \
     --display-name="dev infra viewer" \
-    --description="dev distro: read-only view of infra config, state and logs; no secret values, no data except measurement records (dotfiles wsl/admin/setup-dev-infra-viewer-gcp.sh)"
+    --description="dev distro: read-only view of infra config, state, logs and Cloud Storage objects; no secret values (dotfiles wsl/admin/setup-dev-infra-viewer-gcp.sh)"
 fi
 
 # --- 3. カスタムロール ---
-# ensure_custom_role <id> <title> <description> <permission...>: 無ければ作り、あれば権限を定義にそろえる（足し過ぎた権限も外す）。
-ensure_custom_role() {
-  local id="$1" title="$2" description="$3" list deleted perm
-  shift 3
-  list="$(join_by_comma "$@")"
-  section "カスタムロール projects/${project}/roles/${id}（${title}）"
-  for perm in "$@"; do info "$perm"; done
-  if deleted="$(read_gcloud iam roles describe "$id" --project "$project" --format='value(deleted)')"; then
-    if [[ "$deleted" == True ]]; then
-      change iam roles undelete "$id" --project "$project"
-    fi
-    change iam roles update "$id" --project "$project" --title="$title" --description="$description" \
-      --permissions="$list" --stage=GA --quiet
-  else
-    change iam roles create "$id" --project "$project" --title="$title" --description="$description" \
-      --permissions="$list" --stage=GA
+custom_title="dev infra viewer"
+custom_description="Read-only Compute, IAM, project and Artifact Registry metadata and Cloud Storage objects for the dev distro (no serial port, screenshots or image downloads)"
+custom_list="$(join_by_comma "${custom_permissions[@]}")"
+section "カスタムロール projects/${project}/roles/${custom_role}（${custom_title}）"
+for perm in "${custom_permissions[@]}"; do info "$perm"; done
+if deleted="$(read_gcloud iam roles describe "$custom_role" --project "$project" --format='value(deleted)')"; then
+  if [[ "$deleted" == True ]]; then
+    change iam roles undelete "$custom_role" --project "$project"
   fi
-}
-ensure_custom_role "$custom_role" "dev infra viewer" \
-  "Read-only Compute, IAM, project and Artifact Registry metadata for the dev distro (no serial port, screenshots or downloads)" \
-  "${custom_permissions[@]}"
-ensure_custom_role "$measure_custom_role" "dev infra viewer measure" \
-  "Read and list measurement records; granted only on one managed folder (dotfiles wsl/admin/setup-dev-infra-viewer-gcp.sh)" \
-  "${measure_permissions[@]}"
+  # 権限の一覧をこのスクリプトの定義にそろえる（足し過ぎた権限も外す）。
+  change iam roles update "$custom_role" --project "$project" --title="$custom_title" --description="$custom_description" \
+    --permissions="$custom_list" --stage=GA --quiet
+else
+  change iam roles create "$custom_role" --project "$project" --title="$custom_title" --description="$custom_description" \
+    --permissions="$custom_list" --stage=GA
+fi
 
 # --- 4. IAM の付与（条件なし。読み取りだけなので名前で絞らない） ---
 section "IAM の付与（project ${project}、member ${member}）"
@@ -379,19 +333,7 @@ else
   info "今の付与を読めなかった（確かめられない）"
 fi
 
-# --- 5. 測定の記録（managed folder。付与はこのフォルダの下の object にだけ効く） ---
-section "測定の記録 ${measure_url}（managed folder に ${measure_custom_role} を付ける）"
-info "作っても中の object は変わらない。消すときは docs/infra-credentials.md（rm -r と Console の Delete folder は中の object も消す）"
-if read_gcloud storage managed-folders describe "$measure_url" --project "$project" --format='value(name)' >/dev/null; then
-  info "managed folder は既にある"
-else
-  info "managed folder は無い（または読めない。dev-infra-viewer は読めないので、dev ではいつもこの表示になる）"
-  change storage managed-folders create "$measure_url" --project "$project"
-fi
-change_retry storage managed-folders add-iam-policy-binding "$measure_url" --project "$project" \
-  --member="$member" --role="projects/${project}/roles/${measure_custom_role}" --format=none
-
-# --- 6. 鍵 ---
+# --- 5. 鍵 ---
 section "service account の鍵: ${key_file}（0600、ディレクトリは 0700）"
 if [[ -s "$key_file" ]]; then
   info "既にある（作り直すときは docs/infra-credentials.md の「鍵の作り直し」）"

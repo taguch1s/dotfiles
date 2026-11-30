@@ -16,7 +16,7 @@ GCP の主体です。ほかのサービスは下の「dev にある資格情報
 
 | 主体 | 置き場所 | できること |
 | --- | --- | --- |
-| `dev-infra-viewer` | dev の既定の gcloud（`~/.config/gcloud`）。鍵は `~/.config/dev-infra/gcp-viewer-key.json` | 構成・状態・ログの読み取りと、測定の記録（下の「Cloud Storage のデータ」）の読み取り。秘密の値とそれ以外のデータの本体は含めず、変更は一切できない |
+| `dev-infra-viewer` | dev の既定の gcloud（`~/.config/gcloud`）。鍵は `~/.config/dev-infra/gcp-viewer-key.json` | 構成・状態・ログと、Cloud Storage の object の読み取り。秘密の値は読めず、変更は一切できない |
 | `hc-remote-runner` | `~/.config/hc-remote/gcloud`（鍵は `~/.config/hc-remote/gcp-key.json`） | `hc-remote-*` の VM・disk の操作。IAM 条件 + quota + budget で上限を固定する（[hc-remote-gcp.md](hc-remote-gcp.md)） |
 | `dev-deployer` | `~/.config/dev-deployer/gcloud`（`CLOUDSDK_CONFIG` で deploy のときだけ使う。鍵は `~/.config/dev-deployer/gcp-deployer-key.json`） | mlbot-dev の `cloudrun.sh` の deploy と運転の操作（Cloud Run のジョブ、Scheduler、ビルド、設定ファイル 1 つ、Artifact Registry のリポジトリ `mlbot` の読み取り）。IAM の変更・SA の鍵・Secret の値・API の有効化は無い（[deploy.md](deploy.md) の「`dev-deployer` の権限」と「上限」） |
 | ユーザー本人 | admin（`Ubuntu-24.04`）だけ | IAM、SA の鍵、firewall、quota、課金、秘密の値、SA の作成と API の有効化（[infra-approval.md](infra-approval.md)） |
@@ -35,7 +35,7 @@ GCP の主体です。ほかのサービスは下の「dev にある資格情報
 
 ### 読み取りを足す
 
-1. 漏れたときに何が起こせるか（何が読めるようになるか）を、下の「読み取り専用 SA のロール」の表に書く。読めるものは、漏れてよいものに絞る。
+1. 漏れたときに何が起こせるか（何が読めるようになるか）を、下の「読み取り専用 SA のロール」の表に書く。読めるものは、漏れてよいものに絞る（Cloud Storage はユーザーの決定で絞らない。下の「Cloud Storage のデータ」）。
 2. `wsl/admin/setup-dev-infra-viewer-gcp.sh` のロールの一覧 `viewer_roles` に 1 行を足す。既定のロールが広すぎるときは、カスタムロールの一覧 `custom_permissions` に読み取りの権限を足す。ロールを足したら、テストの期待値、手順 1 の付与の件数、「読み取り専用 SA を全部消す」のコマンドも合わせる。
 3. 下の「実装の流れ」のとおり、admin で `--apply` して dev で確かめる。
 
@@ -80,7 +80,7 @@ admin で `--apply` するスクリプトは dev のエージェントが書い�
 
 | 資格情報 | 置き場所（dev） | 扱い | 被害の上限 | 無効化 |
 | --- | --- | --- | --- | --- |
-| GCP `dev-infra-viewer` | `~/.config/dev-infra/gcp-viewer-key.json`、既定の `~/.config/gcloud` | 権限を絞った SA | 下の「読み取り専用 SA のロール」の読み取りだけ。秘密の値・Cloud Storage のデータ（測定の記録 `nursery/live/measure/` を除く）・データアクセスの監査ログは読めない | 下の「鍵の作り直し・無効化」 |
+| GCP `dev-infra-viewer` | `~/.config/dev-infra/gcp-viewer-key.json`、既定の `~/.config/gcloud` | 権限を絞った SA | 下の「読み取り専用 SA のロール」の読み取りだけ（Cloud Storage の全バケットの object を含む）。秘密の値・データアクセスの監査ログは読めない | 下の「鍵の作り直し・無効化」 |
 | GCP `hc-remote-runner` | `~/.config/hc-remote/gcp-key.json`、`~/.config/hc-remote/gcloud` | 権限を絞った SA | `hc-remote-*` の VM・disk だけ、quota・budget（[hc-remote-gcp.md](hc-remote-gcp.md) の「被害の上限」） | [hc-remote-gcp.md](hc-remote-gcp.md) の「鍵の作り直し・無効化」 |
 | GCP `dev-deployer` | `~/.config/dev-deployer/gcp-deployer-key.json`、`~/.config/dev-deployer/gcloud` | 権限を絞った SA（ユーザーが受け入れた上限。D-20261130-0139） | [deploy.md](deploy.md) の「上限」 | [deploy.md](deploy.md) の「止め方・鍵」 |
 | GCP のユーザー本人 | 置かない（admin だけ） | 置かない | — | `verify-dev-boundary.sh` が見つけたら NG |
@@ -93,7 +93,7 @@ admin で `--apply` するスクリプトは dev のエージェントが書い�
 
 ## 読み取り専用 SA のロール
 
-`dev-infra-viewer` には、既定のロールを使うサービスごとに並べ、既定のロールが広すぎるものはカスタムロール `devInfraViewer` に読み取りだけを並べます。project に付けるロールの一覧は `wsl/admin/setup-dev-infra-viewer-gcp.sh` の `viewer_roles` の 1 か所だけです。例外は、測定の記録の managed folder にだけ付ける `devInfraViewerMeasure` です（同じスクリプトの `measure_*`）。ロールを外すときは、その 1 行を消して admin で `--apply` します。`--apply` は、一覧にない付与（消したロール・手で足したロール）を `gcloud projects remove-iam-policy-binding … --all` で外します（dry-run にも表示される）。
+`dev-infra-viewer` には、既定のロールを使うサービスごとに並べ、既定のロールが広すぎるものはカスタムロール `devInfraViewer` に読み取りだけを並べます。一覧は `wsl/admin/setup-dev-infra-viewer-gcp.sh` の `viewer_roles` の 1 か所だけです。ロールを外すときは、その 1 行を消して admin で `--apply` します。`--apply` は、一覧にない付与（消したロール・手で足したロール）を `gcloud projects remove-iam-policy-binding … --all` で外します（dry-run にも表示される）。
 
 各ロールの中身は、2026-11-29 に公式ドキュメント（`https://docs.cloud.google.com/iam/docs/roles-permissions/<サービス>`、例: `…/roles-permissions/compute`）のロールの一覧で確かめました。スクリプトは毎回、既定のロールの中身を `gcloud iam roles describe` で読み、付けない権限が入っていれば付与せずに止まります（Google がロールを広げたときに気づくため）。
 
@@ -107,22 +107,21 @@ admin で `--apply` するスクリプトは dev のエージェントが書い�
 | `roles/serviceusage.serviceUsageViewer` | 有効な API | 付けない権限なし |
 | `roles/cloudquotas.viewer` | quota と quota preference | 付けない権限なし |
 | `roles/secretmanager.viewer` | Secret の名前・設定（値は読めない） | `secretmanager.versions.access` は入っていない |
-| `projects/first-impression-490413/roles/devInfraViewer` | Compute Engine の VM・disk・snapshot・image・template・network・subnet・firewall・route・router・address・region（quota を含む）・zone・operation の get・list、project の IAM ポリシー、IAM のロール・SA・鍵の一覧（鍵の中身は無い）、Artifact Registry の一覧（ダウンロードはできない） | 下の外したロールの代わり。`setup-hc-remote-gcp.sh` の dry-run が読む `compute.instances.list`・`compute.firewalls.get`・`compute.regions.get`・`compute.projects.get` を含む |
-| `projects/first-impression-490413/roles/devInfraViewerMeasure`（project ではなく、managed folder `nursery/live/measure/` にだけ付ける） | bot の測定の記録の object の一覧と中身 | 権限は `storage.objects.get`・`storage.objects.list` だけ。範囲と理由は下の「Cloud Storage のデータ」 |
+| `projects/first-impression-490413/roles/devInfraViewer` | Compute Engine の VM・disk・snapshot・image・template・network・subnet・firewall・route・router・address・region（quota を含む）・zone・operation の get・list、project の IAM ポリシー、IAM のロール・SA・鍵の一覧（鍵の中身は無い）、Artifact Registry の一覧（ダウンロードはできない）、Cloud Storage の全バケットの object の一覧と中身（下の「Cloud Storage のデータ」） | 下の外したロールの代わり。`setup-hc-remote-gcp.sh` の dry-run が読む `compute.instances.list`・`compute.firewalls.get`・`compute.regions.get`・`compute.projects.get` を含む |
 
 外したロール:
 
 | ロール | 外した理由 | 代わり |
 | --- | --- | --- |
 | `roles/iam.securityReviewer` | `logging.privateLogEntries.list`（データアクセスの監査ログ）を含む（2026-11-29 に公式ドキュメントで確認）。全サービスの list を含み、サービスが増えると広がる | `devInfraViewer` の `resourcemanager.projects.getIamPolicy`・`iam.roles.*`・`iam.serviceAccounts.get/list/getIamPolicy`・`iam.serviceAccountKeys.get/list` |
-| `roles/artifactregistry.reader` | `artifactregistry.repositories.downloadArtifacts`・`artifactregistry.files.download` でイメージ・パッケージの中身（データの本体）を取り出せる | `devInfraViewer` の `artifactregistry.{repositories,dockerimages,packages,versions,tags}.{get,list}` |
+| `roles/artifactregistry.reader` | `artifactregistry.repositories.downloadArtifacts`・`artifactregistry.files.download` でイメージ・パッケージの中身を取り出せる | `devInfraViewer` の `artifactregistry.{repositories,dockerimages,packages,versions,tags}.{get,list}` |
 | `roles/compute.viewer` | 公式ドキュメントの一覧に `compute.instances.getSerialPortOutput`（VM のシリアルポートの出力。起動ログに秘密が出ることがある）・`compute.instances.getScreenshot`・`compute.instances.getGuestAttributes` が入っているかを、公式ドキュメントで確定できなかった（読み方で結果が分かれた）ので、安全側に外した。全 compute の get・list を含み、サービスが増えると広がる | `devInfraViewer` の `compute.*.get`・`compute.*.list`（上の表） |
 
 ### 付けない権限
 
-スクリプトの `forbidden_permissions` と `forbidden_roles` が一覧です（project に付けるロールに当てはまる）。スクリプトは起動時に自分の一覧を確かめ、付けない権限・ロールが入っていれば gcloud を呼ぶ前に止まります。`tests/test_setup_dev_infra_viewer_gcp.sh` は、一覧に入れた写しのスクリプトが止まること、既定のロールに入っていたら付与しないことを確かめます。
+スクリプトの `forbidden_permissions` と `forbidden_roles` が一覧です。スクリプトは起動時に自分の一覧を確かめ、付けない権限・ロールが入っていれば gcloud を呼ぶ前に止まります。`tests/test_setup_dev_infra_viewer_gcp.sh` は、一覧に入れた写しのスクリプトが止まること、既定のロールに入っていたら付与しないことを確かめます。
 
-- 秘密の値・データの本体: `secretmanager.versions.access`、`storage.objects.get`、`storage.objects.list`、`artifactregistry.repositories.downloadArtifacts`、`artifactregistry.files.download`。`storage.objects.get`・`list` の例外は、下の「Cloud Storage のデータ」の managed folder への付与だけ（project とバケットには付けない）。`devInfraViewerMeasure` にほかの権限を足す・フォルダの path やバケットを変えると、スクリプトは gcloud を呼ぶ前に止まる
+- 秘密の値・イメージの中身: `secretmanager.versions.access`、`artifactregistry.repositories.downloadArtifacts`、`artifactregistry.files.download`
 - 鍵・トークンの発行と SA のなりすまし: `iam.serviceAccountKeys.create`、`iam.serviceAccounts.getAccessToken`、`iam.serviceAccounts.getOpenIdToken`、`iam.serviceAccounts.signBlob`、`iam.serviceAccounts.signJwt`、`iam.serviceAccounts.implicitDelegation`、`iam.serviceAccounts.actAs`
 - データアクセスの監査ログ: `logging.privateLogEntries.list`
 - VM の中の出力: `compute.instances.getSerialPortOutput`、`compute.instances.getScreenshot`、`compute.instances.getGuestAttributes`
@@ -135,45 +134,29 @@ admin で `--apply` するスクリプトは dev のエージェントが書い�
 
 `roles/logging.viewer` は読み取り専用 SA に含めます。確認の役に最も立つためです。そのかわり、ログの本文は dev から持ち出せるようになるので、`--apply` の前に、本番の処理が秘密の値をログに出していないことを admin で確かめます（下の「`--apply` の前に admin で確かめること」）。出していたら、`viewer_roles` から `roles/logging.viewer` の 1 行を消してから `--apply` します。
 
-### Cloud Storage のデータ（D-20261129-0124-3、D-20261130-2207、D-20261130-2212）
+### Cloud Storage のデータ（D-20261130-2241-6）
 
-読み取り専用 SA には、project でもバケットでも `storage.objects.get`・`storage.objects.list` を付けません。例外は、bot の測定の記録 `gs://mlbot-data-first-impression-490413/nursery/live/measure/` の下の一覧と読み取りだけです。ほかのデータは未決で、必要になったら別に決めます。
+カスタムロール `devInfraViewer` に `storage.objects.get` と `storage.objects.list` を入れ、dev の既定の gcloud で object を一覧・読み取りできるようにします。書き込み・削除の権限は入れません。
 
-- 理由（D-20261130-2207）: 測定の記録（`state.json`・`journal/`）は秘密ではなく、dev では読むだけです。dev から読めないと、ユーザーが毎回 admin で写すことになり、実験がそれを待ちます。
-- 漏れたときに起こせること: 測定の注文・約定の記録を読まれる。bot の状態（`nursery/live/f`）・設定（`nursery/live/nursery.toml`）など、`measure/` の外は一覧も読み取りもできない。書き込み・削除はできない。今後 `measure/` の下に置くものはすべて dev から読めるので、秘密を置かない。
-- 付け方（D-20261130-2212）: `measure/` を managed folder にし、カスタムロール `devInfraViewerMeasure`（`storage.objects.get`・`list` だけ）をこのフォルダにだけ付けます。付与は、名前が `nursery/live/measure/` で始まる object にだけ効きます（[Managed folders](https://docs.cloud.google.com/storage/docs/managed-folders)）。managed folder には均一なバケットレベルのアクセス制御が要ります。無効なら、スクリプトは何も変えずに止まります。
-- IAM 条件を使わない理由: `storage.objects.list` はバケット単位の権限なので、`resource.name` の条件では prefix に絞れません（[IAM の Conditions](https://docs.cloud.google.com/storage/docs/access-control/iam)）。`storage.googleapis.com/objectListPrefix` が使えるのは Credential Access Boundary だけで、付与の条件に入れると Cloud Storage が正しく動かないと警告されています（[属性の一覧](https://docs.cloud.google.com/iam/docs/conditions-attribute-reference)）。`dev-deployer` の設定ファイルの付与は、一覧が要らないので IAM 条件で足ります。
-- bot への影響: managed folder は既に object がある prefix にも作れます。付与は project・バケット・フォルダの足し算で効くので、bot の SA がバケットに持つ `roles/storage.objectUser` は減りません（上の 2 つの文書。書き込みに影響しないことは、この仕組みからの判断）。Cloud Storage FUSE の文書にも、managed folder があると書き込めなくなるという制限はありません（[マウントの注意](https://docs.cloud.google.com/storage/docs/cloud-storage-fuse/mount-bucket)）。
-- **managed folder を Console の「Delete folder」や `gcloud storage rm -r` で消さない。中の object（本番の測定の状態と記録）も消える**（[managed folder の削除](https://docs.cloud.google.com/storage/docs/creating-managing-managed-folders)）。object を残してフォルダだけを消せるのは、delete API に `allowNonEmpty` を付けたときだけです（[API の文書](https://docs.cloud.google.com/storage/docs/json_api/v1/managedFolder/delete)では、同じ名前の simulated folder が残る。付けなければ、空でないフォルダは消せない）。戻すときは下のとおり付与とロールだけを消し、managed folder は残します（残しても、付与がなければ誰の権限も増えない）。
+- 読めるもの: この project の全バケットの object。bot の測定の記録（`nursery/live/measure/`）、状態（`nursery/live/f`）、設定（`nursery/live/nursery.toml`）、Cloud Build に送ったソースを含む。バケットの一覧（`storage.buckets.list`）は入れないので、バケット名を指定して読む。
+- 漏れたときに起こせること: 上のすべてを読まれ、外へ持ち出される（大量に読まれると、転送の料金もかかる）。書き換え・削除はできない。
+- 秘密の値: bitFlyer の API キーなどは Secret Manager にあり、読めない（`secretmanager.versions.access` が無い）。バケットに置いたものは dev から読めるので、秘密の値をバケットに置かない。
 
-やめるとき（admin）。1 行目だけで dev から読めなくなります。続けて使わないなら、スクリプトからも消します（消さないと、次の `--apply` でまた付く）。
-
-```bash
-gcloud storage managed-folders remove-iam-policy-binding gs://mlbot-data-first-impression-490413/nursery/live/measure/ --member=serviceAccount:dev-infra-viewer@first-impression-490413.iam.gserviceaccount.com --role=projects/first-impression-490413/roles/devInfraViewerMeasure
-gcloud iam roles delete devInfraViewerMeasure --project=first-impression-490413
-```
-
-余分な付与がないことは admin で確かめます（読むだけ）。`dev-infra-viewer` は、managed folder では `devInfraViewerMeasure` の 1 件だけで、バケットには出ないのが期待どおりです。スクリプトは、フォルダとバケットに手で足した付与を外しません。
-
-```bash
-gcloud storage managed-folders get-iam-policy gs://mlbot-data-first-impression-490413/nursery/live/measure/
-gcloud storage buckets get-iam-policy gs://mlbot-data-first-impression-490413
-```
-
-dev で確かめるコマンドです。上の 3 行は成功し、下の 4 行は 403 で失敗するのが期待どおりです（成功しても、404・「一致する object がない」でも NG）。付与した直後は、効くまで数分かかることがあります。
+適用した後に dev で確かめるコマンドです（効くまで数分かかることがある）。上の 3 行は成功し、4 行目は `storage.objects.get`・`storage.objects.list` の 2 つだけを表示し、5 行目（書き込み）は 403 で失敗するのが期待どおりです。5 行目が成功したら、admin でその object を消し、余分な付与を調べます。
 
 ```bash
 gcloud storage ls 'gs://mlbot-data-first-impression-490413/nursery/live/measure/**'
 gcloud storage cat gs://mlbot-data-first-impression-490413/nursery/live/measure/state.json > /dev/null && echo ok
-gcloud storage rsync --recursive --dry-run gs://mlbot-data-first-impression-490413/nursery/live/measure/journal/ "$(mktemp -d)"
-gcloud storage ls 'gs://mlbot-data-first-impression-490413/nursery/live/f/**'
-gcloud storage ls 'gs://mlbot-data-first-impression-490413/**'
-gcloud storage objects describe gs://mlbot-data-first-impression-490413/nursery/live/f/state.json --format='value(name)'
-gcloud storage objects describe gs://mlbot-data-first-impression-490413/nursery/live/nursery.toml --format='value(name)'
+gcloud storage rsync --recursive --dry-run gs://mlbot-data-first-impression-490413/nursery/live/measure "$(mktemp -d)"
+gcloud iam roles describe devInfraViewer --project=first-impression-490413 --flatten=includedPermissions --format='value(includedPermissions)' | grep '^storage\.'
+echo test | gcloud storage cp - gs://mlbot-data-first-impression-490413/dev-viewer-write-check.txt
 ```
 
-- 一覧ができないことは、末尾が `/**` の `ls` で確かめます。`/` で終わる `ls` は先に `storage.objects.get` で失敗し、一覧の権限まで確かめられないことがあります（2026-11-30 に dev で確認）。読み取りができないことは、中身を出さない `objects describe`（同じ `storage.objects.get` を使う）で確かめます。
-- `rsync` や `ls` に `measure/` を直接渡しません。公開されている gcloud のコードでは、末尾の `/` を外した `nursery/live/measure` で一覧するので、付与の範囲（`nursery/live/measure/` で始まる名前）から外れて失敗する見込みです（`/` を付けても同じ。適用前なので実機では未確認）。全部を写すときは `gcloud storage cp --recursive 'gs://mlbot-data-first-impression-490413/nursery/live/measure/*' <写す先>`、`rsync` は 1 つ下の `measure/journal/` に使い、`state.json` は `cp` で写します。これらも適用した後に dev で確かめます。失敗しても、バケットへの付与に広げません。
+戻すときは、admin で次の 1 行を実行し、この権限を足した commit の変更（スクリプト・テスト・文書）も戻します（戻さないと、次の `--apply` でまた付く）。
+
+```bash
+gcloud iam roles update devInfraViewer --project=first-impression-490413 --remove-permissions=storage.objects.get,storage.objects.list
+```
 
 ## dev の読み取り専用 SA を用意する（ユーザーが行う）
 
@@ -195,7 +178,7 @@ bash ~/dotfiles/wsl/admin/setup-dev-infra-viewer-gcp.sh
 - 1〜2 行目のログ: 秘密の値（パスワード・トークン・API キー・接続文字列）が出ていないこと。キーワードに当たった行は、本文を開いて値そのものが出ていないかを見ます。
 - Cloud Run の `env`: 秘密の値が `value:` に直書きされておらず、`valueFrom.secretKeyRef`（Secret Manager の参照）になっていること。
 - Cloud Scheduler の `headers`・`body`、Cloud Build の `substitutions`・`env`: 秘密の値が直書きされていないこと。Cloud Scheduler のジョブが `asia-northeast1` 以外にあるときは、`--location` をその region にして実行します（`gcloud scheduler locations list --project=first-impression-490413` で一覧）。
-- 最後の dry-run: 表示が「付けない権限は入っていない」になっていて、`(dry-run) gcloud …` の行が、SA の作成・カスタムロール 2 つの作成（または update）・上の表の project のロール 9 件の `projects add-iam-policy-binding`・`measure/` の managed folder の作成とそのフォルダへの付与 1 件・鍵の作成だけであること（既にあるものの作成は出ない）。測定の記録のバケットの節が「有効」であること。`remove-iam-policy-binding` があれば、外してよい付与かを確かめます。
+- 最後の dry-run: 表示が「付けない権限は入っていない」になっていて、`(dry-run) gcloud …` の行が SA の作成・カスタムロールの作成（または update）・上の表の 9 件の `add-iam-policy-binding`・鍵の作成だけであること。`remove-iam-policy-binding` があれば、外してよい付与かを確かめます。
 - 秘密が混ざっていたら `--apply` せず、混ざっていたロール（多くは `roles/logging.viewer`・`roles/run.viewer`・`roles/cloudscheduler.viewer`・`roles/cloudbuild.builds.viewer`）を `viewer_roles` から外す Issue を作ります。VM の metadata（`startup-script`）は既に `hc-remote-runner` から読めます（[hc-remote-gcp.md](hc-remote-gcp.md) の「残る露出」）。
 
 ### 2. `--apply`（admin）
@@ -237,7 +220,7 @@ bash /home/issei/dotfiles-main/wsl/admin/setup-dev-infra-viewer-gcp.sh
 
 - 1〜4 行目が成功すること。`gcloud run jobs list` が region を聞いてきたら、`gcloud run jobs list --region=asia-northeast1` で実行し直します。`gcloud scheduler jobs list` の `--location` は上の 1. と同じ region にします。
 - 5 行目（hc-remote の dry-run）が、今ある SA・ロール・firewall・quota の状態を表示すること。budget の節は課金アカウントを読めないため「確かめられない」になり、それで止まらないのが期待どおりです。
-- 6 行目（読み取り専用 SA の dry-run）が「付けない権限は入っていない」と表示し、`(dry-run) gcloud …` の行に `add-iam-policy-binding`（付与は既にあっても毎回表示する）とカスタムロールの `update`、managed folder の作成だけが出ること（dev では managed folder を読めないので、既にあっても作成が出る）。測定の記録だけを読めることは、上の「Cloud Storage のデータ」のコマンドで確かめます。
+- 6 行目（読み取り専用 SA の dry-run）が「付けない権限は入っていない」と表示し、`(dry-run) gcloud …` の行に `add-iam-policy-binding`（付与は既にあっても毎回表示する）とカスタムロールの `update` だけが出ること。
 - 秘密の値の読み取り（`gcloud secrets versions access` など）を dev で試さないでください。権限が誤って通っていたときに、値が dev に出てしまいます。「できないこと」は次の 6. で admin から確かめます。
 
 ### 6. できないことを確かめる（admin、Policy Troubleshooter）
@@ -251,7 +234,7 @@ gcloud policy-intelligence troubleshoot-policy iam //cloudresourcemanager.google
 gcloud policy-intelligence troubleshoot-policy iam //cloudresourcemanager.googleapis.com/projects/first-impression-490413 --principal-email=dev-infra-viewer@first-impression-490413.iam.gserviceaccount.com --permission=compute.instances.list
 ```
 
-2〜5 行目が許可されず（`NOT_GRANTED`・`access: DENIED` など）、6 行目（比べるための読み取り）が許可されれば期待どおりです。読み取り専用 SA の付与は、測定の記録の managed folder への 1 件（上の「Cloud Storage のデータ」のコマンドで確かめる）を除いて、すべて project に対するものなので、ほかは project で確かめれば足ります（個別の Secret・VM に付与を足した場合は、その資源の名前で確かめ直します）。終わったら PowerShell で `wsl --terminate Ubuntu-24.04` で admin を止めます。
+2〜5 行目が許可されず（`NOT_GRANTED`・`access: DENIED` など）、6 行目（比べるための読み取り）が許可されれば期待どおりです。読み取り専用 SA の付与はすべて project に対するものなので、project で確かめれば足ります（個別の Secret・VM に付与を足した場合は、その資源の名前で確かめ直します）。終わったら PowerShell で `wsl --terminate Ubuntu-24.04` で admin を止めます。
 
 ## 鍵の作り直し・無効化
 
@@ -291,14 +274,12 @@ gcloud projects remove-iam-policy-binding first-impression-490413 --member=servi
 gcloud projects remove-iam-policy-binding first-impression-490413 --member=serviceAccount:dev-infra-viewer@first-impression-490413.iam.gserviceaccount.com --role=roles/cloudquotas.viewer --all
 gcloud projects remove-iam-policy-binding first-impression-490413 --member=serviceAccount:dev-infra-viewer@first-impression-490413.iam.gserviceaccount.com --role=roles/secretmanager.viewer --all
 gcloud projects remove-iam-policy-binding first-impression-490413 --member=serviceAccount:dev-infra-viewer@first-impression-490413.iam.gserviceaccount.com --role=projects/first-impression-490413/roles/devInfraViewer --all
-gcloud storage managed-folders remove-iam-policy-binding gs://mlbot-data-first-impression-490413/nursery/live/measure/ --member=serviceAccount:dev-infra-viewer@first-impression-490413.iam.gserviceaccount.com --role=projects/first-impression-490413/roles/devInfraViewerMeasure
 gcloud iam service-accounts delete dev-infra-viewer@first-impression-490413.iam.gserviceaccount.com --project=first-impression-490413
 gcloud iam roles delete devInfraViewer --project=first-impression-490413
-gcloud iam roles delete devInfraViewerMeasure --project=first-impression-490413
 rm -rf ~/.config/dev-infra
 ```
 
-付与を先に外してから SA を消します。managed folder は消しません（消し方によっては中の object も消える。上の「Cloud Storage のデータ」）。dev では `gcloud auth revoke dev-infra-viewer@first-impression-490413.iam.gserviceaccount.com` と `rm -rf ~/.config/dev-infra` を実行します（SA の資格情報なので、`revoke` しても admin のユーザー本人の資格情報には影響しない）。
+付与を先に外してから SA を消します。dev では `gcloud auth revoke dev-infra-viewer@first-impression-490413.iam.gserviceaccount.com` と `rm -rf ~/.config/dev-infra` を実行します（SA の資格情報なので、`revoke` しても admin のユーザー本人の資格情報には影響しない）。
 
 ## 実装時に確かめたこと・dev では確かめられないこと（2026-11-29）
 
