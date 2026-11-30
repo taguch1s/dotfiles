@@ -29,8 +29,8 @@ CLOUDSDK_CONFIG=$HOME/.config/dev-deployer/gcloud BOT=mlbot-bot-nursery-live NUR
 
 - 作業ディレクトリは mlbot-dev の main の checkout です。`BOT`・`BROKER` などの環境変数は mlbot-dev の `docs/live_operations.md` のとおりに付けます。`schedule` で `BROKER`・`NURSERY` を省くと、ジョブの引数と Secret が変わります。
 - 設定ファイルの置き直しは `config` で行います。手元のファイル（環境変数 `CONFIG`。既定は `deploy/nursery/deployed.toml`）を、`NURSERY` の object に Cloud Storage の JSON API の upload で置きます。`gcloud storage cp` は使いません（下の「既知の制限」の「実機で確かめたこと」）。
-- 使える操作: bot の `image`・`init`・`schedule`・`pause`・`resume`・`measure-resume`・`config`（下の表の object の置き直し）、fetch の `image`・`run`・`schedule`・`pause`。
-- 使えない操作（admin で行う）: `setup`・`channel`・`alert`、fetch の `deploy`（下の「既知の制限」）。
+- 使える操作: bot の `image`・`init`・`schedule`・`pause`・`resume`・`measure-resume`・`config`（下の表の object の置き直し）、fetch の `image`・`deploy`・`run`・`schedule`・`pause`（fetch の `deploy` は `dev-deployer` では実機で未確認。下の「既知の制限」）。
+- 使えない操作（admin で行う）: `setup`・`channel`・`alert`。
 
 確かめるとき（監督役、dev の既定の gcloud = `dev-infra-viewer`）:
 
@@ -77,7 +77,8 @@ gcloud scheduler jobs describe <ジョブ> --location=asia-northeast1 --format='
 
 ## 既知の制限
 
-- fetch の `deploy`（`deploy/fetch/cloudrun.sh` の `gcloud run jobs add-iam-policy-binding … --role roles/run.invoker`）は `run.jobs.setIamPolicy` が要るので、`dev-deployer` では失敗します。今は admin から実行します。後続: mlbot-dev でその行を `setup` へ移す（D-20261130-0142-2）。
+- fetch の `deploy`（`deploy/fetch/cloudrun.sh`）が呼ぶ gcloud は `gcloud run jobs deploy` だけです。`roles/run.invoker` の付与（`gcloud run jobs add-iam-policy-binding`。`run.jobs.setIamPolicy` が要る）は、mlbot-dev の PR #436 で `deploy` から `setup` に移りました（D-20261130-0142-2）。`dev-deployer` での fetch の `deploy` は、実機ではまだ確かめていません。
+- fetch のジョブがまだ無い初回は、`setup`（admin）→ `image` → `deploy` → `setup`（admin）の順です。ジョブが無いうちは `setup` が `run.invoker` を付けられないので、`deploy` の後にもう一度実行します。
 - `mlbot-builder` は admin の `cloudrun.sh setup` が作ります。無いうちは、スクリプトはその actAs を飛ばします（setup の後に `--apply` をやり直す）。それまで dev から `image` はできません。
 - 実機で確かめたこと（2026-11-30）: `image` の `gcloud builds submit` は、上の source のバケットの権限（`devDeployer`・`devDeployerSource`）で足りた。`schedule` の `gcloud run jobs deploy` は image の読み取りが足りずに失敗したので、リポジトリ `mlbot` だけに `roles/artifactregistry.reader` を足した（D-20261130-0234）。足した後の `schedule` は、`BROKER=bitflyer` の `--set-secrets` つきで通った（deploy する主体に Secret の参照の権限は要らなかった。値を読むのは実行 SA）。設定ファイルの `gcloud storage cp` は 403 で失敗した（置く前に宛先を読み、`storage.objects.get` を求める）。権限は足さず、Cloud Storage の JSON API の upload（create・delete だけで足りる）で置いた（D-20261130-0950）。
 - 実機でまだ確かめていないこと: `cloudrun.sh config` の操作そのもの（mlbot-dev#432 の後片付けの PR で入る。同じ API の upload は上のとおり通った）。次の deploy のときに確かめる。権限が足りなければ、足す前に監督役に相談する（IAM の変更・Secret の値は足さない）。
@@ -117,7 +118,7 @@ gcloud config get account
 
 ## 戻し方
 
-- 前のイメージに戻す: main の前の commit を checkout した worktree で `image` と `schedule`（または fetch の `schedule`）を実行し直す。急ぐときは `gcloud run jobs update <ジョブ> --region=asia-northeast1 --image=<前の image>`（dev-deployer で）。前の image は `gcloud run jobs describe` の結果を判断記録に残しておく。
+- 前のイメージに戻す: main の前の commit を checkout した worktree で bot は `image` と `schedule`、fetch は `image` と `deploy` を実行し直す。急ぐときは `gcloud run jobs update <ジョブ> --region=asia-northeast1 --image=<前の image>`（dev-deployer で）。前の image は `gcloud run jobs describe` の結果を判断記録に残しておく。
 - 設定ファイルを戻す: 前の commit の設定ファイルで `cloudrun.sh config` をやり直す（`config` のある main の checkout で、環境変数 `CONFIG` に前の設定ファイルの path を渡す）。イメージも戻すときは、先に設定を戻す（前のイメージが今の設定を読めないことがある）。
 - Scheduler を止める: `cloudrun.sh pause`。
 
@@ -136,4 +137,4 @@ gcloud config get account
 | `dev-infra-viewer` に deploy の権限を足す | 既定の gcloud が常に書き込みできるようになる。用途ごとに SA を分ける決まり（[infra-credentials.md](infra-credentials.md) の「書き込みを足す」） |
 | `dev-deployer` に owner 相当・IAM の変更を渡し、infra も dev から | dev の中のどのセッションも本番の IAM を変えられるようになり、今の線より大きく下がる（D-20261130-0139 の退けた案） |
 | 設定ファイルにバケット全体の `roles/storage.objectAdmin` | データの読み取りと全削除まで入る。`storage.objectAdmin` は `setIamPolicy` も含む（D-20261130-0142-3） |
-| fetch の deploy のためにジョブ単位で `run.jobs.setIamPolicy` を付ける | IAM の変更は admin のまま（D-20261130-0142-2） |
+| fetch の `deploy` のためにジョブ単位で `run.jobs.setIamPolicy` を付ける | IAM の変更は admin のまま（D-20261130-0142-2）。`run.invoker` の付与は mlbot-dev の `setup` に移ったので（PR #436）、`deploy` にこの権限は要らない |

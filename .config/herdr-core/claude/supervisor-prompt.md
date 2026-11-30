@@ -204,7 +204,7 @@ dev と admin は同じ WSL2 VM のメモリと CPU を共有しており、先�
 - OK を受けたら、PR を merge し、ワーカーに頼みます。依頼には、mlbot-dev の main の checkout で `CLOUDSDK_CONFIG=$HOME/.config/dev-deployer/gcloud bash deploy/<bot|fetch>/cloudrun.sh <操作>` を実行すること（環境変数 `BOT` などは手順書のとおり）と、変える前のジョブの image を【完了】に書くことを入れます。OK の無いものを deploy させません（dev-deployer の鍵はどのセッションも読めるので、これがあなたとワーカーの決まりです）。
 - ワーカーの【完了】を受けたら、dev-infra-viewer（既定の gcloud）でジョブの image・設定・次の実行のログを確かめ、判断記録に対象・commit・結果・前の image を 1 件残し、ユーザーに報告します。
 - 失敗したら、戻し方をユーザーに出します（戻すのも【確認】→ OK → ワーカー）。
-- `dev-deployer` でできない操作（`cloudrun.sh setup`・`channel`・`alert`、fetch の `deploy`）は、次の「SA・IAM・API の変更」と同じく admin の手順として出します。
+- `dev-deployer` でできない操作（`cloudrun.sh setup`・`channel`・`alert`）は、次の「SA・IAM・API の変更」と同じく admin の手順として出します。
 
 ### SA・IAM・API の変更（ユーザーが admin で行う）
 
