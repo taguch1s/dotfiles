@@ -215,6 +215,7 @@ claude-token-metrics waste --waste-config ./waste.json --weights cache_read=0.1 
 - `startup_requests`：最初の編集系ツール（`Edit`・`MultiEdit`・`Write`・`NotebookEdit`）か `git commit` を含む `Bash` を出したリクエストより前のリクエスト数（そのリクエストは含めない）。`startup_cap` で打ち切る。編集がないセッション（調査だけ）は全リクエスト、または `startup_cap` まで伸びる近似である。
 - `startup_cost`：上のリクエストの重み付きコストの合計（文脈を作り直すのにかかった分）。
 - `ended_with_handoff`：最後の `handoff_tail` リクエストの中に、`handoff_write_paths` のどれかを含む path への `Write`・`Edit` がある。
+- `first_turn_requests`・`first_context`・`first_turn_end_context`（#80）：最初のターン（最初の人の発言から、次の人の発言の前まで）のリクエスト数と、最初のリクエスト・そのターンの最後のリクエストの文脈（input + cache 作成 + cache 読み込み）。監督役では起動して引き継ぎを済ませた時点の文脈で、目安は 70k 以下。測り方: `claude-token-metrics session <transcript>` の `restart`（監督役の transcript は `~/.claude/projects/-home-issei--local-share-hc-supervisor/` の下）。
 - 対象は本体のストリームだけで、サブエージェントと `sidechain` は見ない。
 
 ## タスク単位の集計（report --by task・rescan、#48）

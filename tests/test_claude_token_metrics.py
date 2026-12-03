@@ -829,6 +829,26 @@ class DelegationConfigTest(FixtureCase):
         self.assertEqual(data["restart"]["kind"], "fresh")
         self.assertIn("over_delegation", data["waste"]["rules"])
 
+    def test_first_turn_end_context(self):
+        """restart の first_turn_end_context は、2 回目の人の発言の前の最後のリクエストの文脈（#80）。"""
+        human = lambda text, minute: {"type": "user", "sessionId": SESSION, "version": VERSION,
+                                      "timestamp": f"2026-11-14T01:{minute:02d}:00.000Z",
+                                      "message": {"role": "user", "content": text}}
+        path = self.root / "projects" / "-home-y" / "turns.jsonl"
+        write_jsonl(path, [
+            human("監督を開始してください。", 0),
+            assistant("r1", "m1", usage(1, 50000, 0, 5), [tool_use("t1", "Bash", {"command": "ls"})], minute=1),
+            tool_result("t1", "a", minute=1),
+            assistant("r2", "m1", usage(1, 8000, 50000, 5), [{"type": "text", "text": "済み"}], minute=2),
+            human("次", 3),
+            assistant("r3", "m1", usage(1, 100, 58000, 5), [{"type": "text", "text": "はい"}], minute=4),
+        ])
+        result = self.run_cli("session", str(path))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        restart = json.loads(result.stdout)["restart"]
+        self.assertEqual((restart["first_turn_requests"], restart["first_context"], restart["first_turn_end_context"]),
+                         (2, 50001, 58001))
+
 
 # ---- タスク単位の記録（#48） ------------------------------------------------
 

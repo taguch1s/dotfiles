@@ -12,7 +12,8 @@ usage() {
   cat <<'EOF'
 Usage: hc-supervisor [start] [--cwd DIR] [--model fable|opus]
        hc-supervisor restart [--cwd DIR] [--model fable|opus]
-       hc-supervisor status | stop | board
+       hc-supervisor status | stop | board [--brief]
+       hc-supervisor check-handoff [PATH]
        hc-supervisor capacity [--json]
        hc-supervisor resume-worker --from WORKER --cwd WORKTREE --handoff PATH [--name NAME] [--model opus|sonnet] REQUEST
 
@@ -36,6 +37,13 @@ restart  監督役を作り直す（プロンプトや設定の変更を反映�
 status   監督役の状態を表示する。
 stop     監督役を止める。監督役が起動したワーカーは止まらない（--outlive-parent）。
 board    監督役の進捗ボード（~/.local/share/hc-supervisor/board.md）を表示する。どのセッションからでも使える。
+         --brief なら、先頭（題と「更新:」）と「あなたの対応待ち」「次にやること」「進行中」の節だけを出す
+         （監督役が起動時に読む物）。
+check-handoff
+         監督役の引き継ぎ（既定 ~/.local/share/hc-supervisor/handoff.md）が、ひな形の題・見出し・順番を守り、
+         上限（HC_SUPERVISOR_HANDOFF_MAX_BYTES、既定 8192 バイト）以下かを確かめる。崩れていれば理由を出して
+         終了コード 1。restart は、監督役自身が実行したときは崩れた引き継ぎで作り直さず、外から実行したときは
+         作り直して警告を出す。
 capacity 今あと何個ワーカーを起動してよいか（slots）と、効いている制約（limit_by）、根拠の値を出す。
          読み取りだけ。メモリ（/proc/meminfo の MemAvailable）、メモリの PSI（/proc/pressure/memory の
          some avg10）、CPU（/proc/loadavg の load1 と nproc）、動いている role=worker の数（hc ls --json）
@@ -127,7 +135,54 @@ launch() {
     && printf 'Herdr app のこのスペースにタブとして表示します: %s\n' "$name"
 }
 
-restart_request='【再起動の準備】hc-supervisor restart からの依頼です。監督役を作り直すので、システムプロンプトの「作り直し」の手順 1 のとおり、進行中のワーカーと未回答の質問を ~/.local/share/hc-supervisor/handoff.md に書いてください。書き終えたら、hc-supervisor restart は実行せずにターンを終えてください。'
+restart_request='【再起動の準備】hc-supervisor restart からの依頼です。監督役を作り直すので、システムプロンプトの「作り直し」の手順 1 のとおり、引き継ぎを ~/.local/share/hc-supervisor/handoff.md にひな形でまっさらから書き、hc-supervisor check-handoff で確かめてください。書き終えたら、hc-supervisor restart は実行せずにターンを終えてください。'
+
+# 引き継ぎ（handoff.md）のひな形の見出し。順番もこのとおり。supervisor-prompt.md の「作り直し」のひな形と
+# 同じにする（tests/test_hc_supervisor.sh が突き合わせる）。前の引き継ぎを写して育たないよう、大きさに上限を置く。
+handoff_title='# 監督役の引き継ぎ'
+handoff_sections=(進行中のワーカー 回答待ちの相談 ユーザーへの未回答の質問 起動後に出し直す報告 次にやること 今の状態)
+handoff_max_bytes="${HC_SUPERVISOR_HANDOFF_MAX_BYTES:-8192}"
+
+# 引き継ぎの形を確かめる。崩れていれば理由を 1 行ずつ標準出力に出して 1 を返す。
+check_handoff() {
+  python3 - "$1" "$handoff_max_bytes" "$handoff_title" "${handoff_sections[@]}" <<'PY'
+import sys
+from pathlib import Path
+
+path, limit, title, sections = Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4:]
+try:
+    data = path.read_bytes()
+except OSError as error:
+    print(f"引き継ぎを読めません: {error}")
+    sys.exit(1)
+problems = []
+if len(data) > limit:
+    problems.append(f"大きさが上限を超えています: {len(data)} バイト > {limit} バイト（前の引き継ぎを写さず、要る物だけを書く）")
+lines = data.decode(errors="replace").splitlines()
+if not lines or not lines[0].startswith(title):
+    problems.append(f"1 行目が「{title}（<日時>、<tN>、<理由>）」ではありません")
+headings = [line[3:].strip() for line in lines if line.startswith("## ")]
+found = []
+for section in sections:
+    match = next((i for i, heading in enumerate(headings) if heading == section or heading.startswith(section + "（")), None)
+    if match is None:
+        problems.append(f"見出し「## {section}」がありません（空なら「なし」と書く）")
+    else:
+        found.append(match)
+if found != sorted(found):
+    problems.append("見出しの順番がひな形と違います: " + " → ".join(sections))
+for problem in problems:
+    print(problem)
+sys.exit(1 if problems else 0)
+PY
+}
+
+# restart で引き継ぎの形を確かめる。崩れていても作り直しは止めず、知らせる（新しい監督役は読めるので）。
+warn_handoff() {
+  local problems
+  problems="$(check_handoff "$handoff")" && return 0
+  printf '警告: 引き継ぎ（%s）がひな形と違います。新しい監督役は読めますが、漏れが無いか確かめてください。\n%s\n' "$handoff" "$problems"
+}
 
 # 監督役の terminal <tN> の中で、Claude Code だけを止めて起動し直す（terminal・tN・ラベルはそのまま）。
 # hc-claude が <tN>.pid に書いた自分の pid の子（claude）を止める。hc-claude は <tN>.restart の依頼文で
@@ -185,6 +240,10 @@ restart() {
   # 親のない別の terminal に切り離して作り直す。引き継ぎは監督役が先に書いておく。
   if [[ -n "${HC_TERMINAL_ID:-}" && ( "$HC_TERMINAL_ID" == "$address" || "$HC_TERMINAL_ID" == "$name" ) ]]; then
     [[ -f "$handoff" ]] || die "先に引き継ぎを $handoff に書いてください"
+    local problems
+    problems="$(check_handoff "$handoff")" \
+      || die "引き継ぎ（$handoff）がひな形と違うので、作り直していません。直してからもう一度実行してください。
+$problems"
     mkdir -p "$state_dir"
     hc run --bg --no-parent --rm --no-notify --name "$name-restart" -- \
       env "${passthrough_env[@]}" bash -c '"$0" restart --handoff-ready --cwd "$1" ${3:+--model "$3"} >>"$2" 2>&1' "$self_path" "$cwd" "$restart_log" "$supervisor_model" >/dev/null
@@ -212,6 +271,7 @@ restart() {
     ((mtime >= started)) \
       || die "引き継ぎ（$handoff）が書かれませんでした。監督役は止めていません。hc read $name で画面を確かめてください。"
   fi
+  warn_handoff
 
   if swap_in_place "$address"; then
     return
@@ -528,6 +588,7 @@ done
 self_path="$(readlink -f "${BASH_SOURCE[0]}")"
 cwd="$default_cwd"
 handoff_ready=0
+board_brief=0
 # 監督役に選べるモデル（hc-claude supervisor の --model と同じ。先頭が既定で、それ以外は
 # claude-supervisor-<モデル> のテンプレートがある）。空なら --model の指定なし。
 supervisor_models=(fable opus)
@@ -539,7 +600,7 @@ is_supervisor_model() {
 }
 # resume-worker・capacity は自分の引数を持つので、ここでは読まずに後で渡す。
 resume_args=()
-if [[ "$command" == resume-worker || "$command" == capacity ]]; then
+if [[ "$command" == resume-worker || "$command" == capacity || "$command" == check-handoff ]]; then
   resume_args=("$@")
   set --
 fi
@@ -555,6 +616,11 @@ while (($#)); do
       is_supervisor_model "$2" || die "--model は ${supervisor_models[*]} のどれかにしてください: $2"
       supervisor_model="$2"
       shift 2
+      ;;
+    --brief)
+      [[ "$command" == board ]] || die '--brief は board にだけ付けられます'
+      board_brief=1
+      shift
       ;;
     --handoff-ready)
       # restart の内部用: 引き継ぎは書かれているので、監督役に頼まずに作り直す。
@@ -577,6 +643,16 @@ if [[ "$command" == capacity ]]; then
   capacity "${resume_args[@]}"
   exit 0
 fi
+# check-handoff も読み取りだけ。
+if [[ "$command" == check-handoff ]]; then
+  ((${#resume_args[@]} <= 1)) || { usage >&2; exit 2; }
+  target="${resume_args[0]:-$handoff}"
+  if check_handoff "$target"; then
+    printf '引き継ぎはひな形どおりです: %s（%s バイト、上限 %s）\n' "$target" "$(wc -c <"$target")" "$handoff_max_bytes"
+    exit 0
+  fi
+  exit 1
+fi
 
 command -v hc >/dev/null 2>&1 || die 'hc が PATH にありません（herdr-core を導入してください）'
 
@@ -590,7 +666,10 @@ case "$command" in
     exit 0
     ;;
   board)
-    if [[ -f "$board" ]]; then
+    if [[ -f "$board" ]] && ((board_brief)); then
+      # 先頭（最初の「## 」より前）と、起動時に要る 3 つの節だけ。
+      awk 'BEGIN { keep = 1 } /^## / { keep = ($0 ~ /^## (あなたの対応待ち|次にやること|進行中)([（ ]|$)/) } keep' "$board"
+    elif [[ -f "$board" ]]; then
       cat "$board"
     else
       printf '進捗ボードはまだありません（監督役が %s に書きます）

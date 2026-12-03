@@ -942,8 +942,13 @@ def restart_metrics(main: Stream, weights: dict, config: dict) -> dict:
     tail = len(requests) - config["handoff_tail"]
     ended = any(index >= tail and touches(name, tool_input, config["handoff_write_paths"], ("Write", "Edit"))
                 for index, name, tool_input in calls)
+    # 最初のターン（最初の人の発言から、次の人の発言の前まで）の文脈。監督役の起動の重さを比べる（Issue #80）
+    first_turn = next((index for index, request in enumerate(requests) if index and request.get("prev") == "human"),
+                      len(requests))
     return {"kind": kind, "startup_requests": startup, "startup_cost": round(startup_cost, 4),
-            "ended_with_handoff": ended}
+            "ended_with_handoff": ended, "first_turn_requests": first_turn,
+            "first_context": requests[0]["context"] if requests else None,
+            "first_turn_end_context": requests[first_turn - 1]["context"] if first_turn else None}
 
 
 def over_delegation_findings(delegation: dict, config: dict) -> list[dict]:
