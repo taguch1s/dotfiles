@@ -35,8 +35,22 @@ expected="--model opus --effort medium --permission-mode bypassPermissions --set
 [[ "$(args)" == "$expected" ]] && ok 'dev: ワーカーを effort medium・bypassPermissions・hc 用 settings・役割のプロンプトで起動する' \
   || ng "ワーカーの引数が違う: $(args)"
 "$launcher" supervisor
-[[ "$(args)" == "--model fable --effort high "*"--append-system-prompt-file $config/supervisor-prompt.md" ]] && ok 'dev: 監督役は fable・effort high・監督役のプロンプトで起動する' \
+[[ "$(args)" == "--model fable --effort high "*"--append-system-prompt-file $config/supervisor-prompt.md --fallback-model opus" ]] && ok 'dev: 監督役は fable・effort high・監督役のプロンプトで起動する' \
   || ng "監督役の引数が違う: $(args)"
+
+# 監督役が fable のときだけ --fallback-model opus を足す（opus の監督役とワーカーには足さない）。
+fallback=" --fallback-model opus"
+"$launcher" supervisor '依頼文'
+[[ "$(args)" == *"/supervisor-prompt.md$fallback 依頼文" ]] && ok '切り替え先: 監督役の fable には --fallback-model opus を足す' \
+  || ng "監督役 fable の切り替え先が違う: $(args)"
+"$launcher" supervisor --model opus '依頼文'
+[[ "$(args)" != *--fallback-model* ]] && ok '切り替え先: 監督役の opus には足さない' || ng "監督役 opus に切り替え先が付いた: $(args)"
+worker_bad=0
+for m in opus sonnet; do
+  "$launcher" worker --model "$m" '依頼文'
+  [[ "$(args)" != *--fallback-model* ]] || { ng "ワーカー $m に切り替え先が付いた: $(args)"; worker_bad=1; }
+done
+[[ "$worker_bad" == 0 ]] && ok '切り替え先: ワーカーには足さない'
 
 # モデル: 既定は opus。ワーカーだけ役割の直後の --model で opus / sonnet を選べる（#33）。
 worker_tail="--effort medium --permission-mode bypassPermissions --settings $config/session-settings.json --append-system-prompt-file $config/worker-prompt.md"
@@ -157,6 +171,25 @@ HC_TERMINAL_ID=t5 HC_CLAUDE_STATE_DIR="$state" HC_CLAUDE_BIN="$fixture/bin/claud
 rm -f "$fixture/bin/runs" "$fixture/bin/restarted"
 HC_TERMINAL_ID=t6 HC_CLAUDE_STATE_DIR="$state" HC_CLAUDE_BIN="$fixture/bin/claude-restart-once" "$launcher" worker x >/dev/null || true
 [[ ! -e "$state/t6.pid" ]] && ok 'ワーカーは入れ替えの仕組みを使わない（exec で claude に置き換わる）' || ng 'ワーカーが pid の印を書いた'
+
+# 起動し直しでモデルが替われば、切り替え先もそのモデルに合わせる（fable → opus → fable）。
+cat >"$fixture/bin/claude-switch-model" <<'EOF'
+#!/usr/bin/env bash
+dir="$(dirname "$0")"
+printf '%s\n' "$*" >>"$dir/switch-runs"
+case "$(wc -l <"$dir/switch-runs")" in
+  1) next=opus ;;
+  2) next=fable ;;
+  *) exit 0 ;;
+esac
+printf '%s' "$next" >"$HC_CLAUDE_STATE_DIR/t7.model"
+printf '依頼' >"$HC_CLAUDE_STATE_DIR/t7.restart"
+EOF
+chmod +x "$fixture/bin/claude-switch-model"
+HC_TERMINAL_ID=t7 HC_CLAUDE_BIN="$fixture/bin/claude-switch-model" "$launcher" supervisor >/dev/null
+mapfile -t runs <"$fixture/bin/switch-runs"
+[[ "${#runs[@]}" == 3 && "${runs[0]}" == *'--fallback-model opus'* && "${runs[1]}" != *--fallback-model* && "${runs[2]}" == *'--fallback-model opus'* ]] \
+  && ok '切り替え先: 起動し直しでモデルが替われば、fable のときだけ足す' || ng "起動し直しの切り替え先が違う: ${runs[*]}"
 
 rm -f "$fixture/bin/args"
 echo admin >"$HC_CLAUDE_ROLE_FILE"

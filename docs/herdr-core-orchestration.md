@@ -231,6 +231,7 @@ hc run --bg --outlive-parent --label role=worker --name small-issue --cwd <workt
 
 - 監督役のモデルは Fable（既定）か Opus で、起動のときに選びます（ユーザーの判断、2026-11-27。それまでは opus 固定）。
 - `hc-supervisor start --model <fable|opus>` で選びます。fable はテンプレート `claude-supervisor`、opus は `claude-supervisor-opus`（`hc-claude supervisor --model opus`）で起動し、terminal のラベル `model` に残します。`hc-claude` は、許可しない名前を警告して fable で起動します。
+- 監督役が fable のとき、`hc-claude` は `--fallback-model opus` を足します。過負荷やモデルが使えないときは、そのターンだけ Opus に切り替わります。[docs の Fallback model chains](https://code.claude.com/docs/en/model-config) は rate-limit・billing のエラーでは切り替わらないとしているので、使用上限では切り替わらない見込みです。opus の監督役とワーカーには足しません。この変更より前に起動した監督役には、`hc-claude` を起動し直す（`hc-supervisor stop` → `start`）まで効きません。
 - `hc-supervisor restart --model <fable|opus>` は、同じ terminal のままモデルも替えます（`<状態>/<tN>.model` に名前を書き、`hc-claude` が起動し直す claude に渡す）。`--model` を付けなければ、いまのモデルのままです。terminal を作り直す場合は、ラベル `model`（無い・不正なら fable）で起動します。
 - モデルを選べるようになる前に起動した監督役は、同じ terminal のままではモデルを替えられません（古い `hc-claude` が動いているため）。`hc-supervisor stop` → `hc-supervisor start --model ...` で起動し直します。
 

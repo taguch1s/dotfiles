@@ -25,6 +25,7 @@ hc 上の監督役は、hc-supervisor restart で同じ terminal のまま claud
 モデルは役割の直後の --model で選べる。監督役は既定が fable で、fable か opus
 （hc のテンプレート claude-supervisor-opus が --model opus を渡す）。ワーカーは既定が opus で、
 opus か sonnet（hc のテンプレート claude-worker-sonnet が --model sonnet を渡す）。
+監督役が fable のときは --fallback-model opus を足す（過負荷・モデルが使えないとき用。使用上限では切り替わらない見込み）。
 EOF
 }
 
@@ -112,10 +113,19 @@ export HC_CLAUDE_ROLE="$role"
 
 claude_args=(--model "$model" --effort "$effort" --permission-mode bypassPermissions
   --settings "$settings" --append-system-prompt-file "$prompt")
+# 監督役が fable のときだけ、過負荷・モデルが使えないときの切り替え先を opus にする。rate-limit・billing の
+# エラーでは切り替わらない（docs の Fallback model chains）。起動し直しでモデルが替わるので、起動のたびに決める。
+set_fallback_args() {
+  fallback_args=()
+  if [[ "$role" == supervisor && "$model" == fable ]]; then
+    fallback_args=(--fallback-model opus)
+  fi
+}
+set_fallback_args
 
 # ワーカー、または hc の外: claude に置き換わる。
 if [[ "$role" != supervisor || -z "${HC_TERMINAL_ID:-}" ]]; then
-  exec "${HC_CLAUDE_BIN:-claude}" "${claude_args[@]}" "$@"
+  exec "${HC_CLAUDE_BIN:-claude}" "${claude_args[@]}" "${fallback_args[@]}" "$@"
 fi
 
 # 監督役: 同じ terminal（同じ tN）のまま Claude Code だけを入れ替えられるよう、claude を子として動かす。
@@ -136,7 +146,8 @@ trap 'rm -f "$pid_file"' EXIT
 args=("$@")
 while :; do
   status=0
-  "${HC_CLAUDE_BIN:-claude}" "${claude_args[@]}" "${args[@]}" || status=$?
+  set_fallback_args
+  "${HC_CLAUDE_BIN:-claude}" "${claude_args[@]}" "${fallback_args[@]}" "${args[@]}" || status=$?
   [[ -f "$restart_file" ]] || exit "$status"
   request="$(<"$restart_file")"
   rm -f "$restart_file"
