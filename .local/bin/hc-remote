@@ -65,7 +65,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
     "limits": {
         "max_cpu": 8,
         "max_memory_gb": 32,
-        "max_timeout": "2h",
+        "max_timeout": "3h",
         "max_concurrent_jobs": 2,
         "max_upload_mb": 200,
         # 監督役の仮定 D-20261203-2131: GPU は T4・L4・A10G まで。置くデータの合計の上限は 2048 MB

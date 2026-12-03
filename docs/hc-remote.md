@@ -69,7 +69,7 @@ hc-remote run --gpu T4 --data <名前> --timeout 1h -- 'uv run python train.py -
 
 - Modal の GPU の形を進める（ユーザー、2026-12-03）
 - 使うのは Modal の月の無料枠の中だけ。枠を超えるジョブは「ユーザー確認が必要」で拒む（監督役の仮定、D-20261203-2131。無料枠の設定そのものは 2026-11-23 のユーザーの決定）
-- 今ある上限の値（`max_timeout` 2 時間・`max_concurrent_jobs` 2・`max_upload_mb` 200・`max_cpu`・`max_memory_gb`）は変えない（監督役の仮定、D-20261203-2131）
+- 今ある上限の値（`max_timeout` 2 時間・`max_concurrent_jobs` 2・`max_upload_mb` 200・`max_cpu`・`max_memory_gb`）は変えない（監督役の仮定、D-20261203-2131）。`max_timeout` だけは後で 3 時間に上げた（ユーザー、2026-12-04「いいよ」、D-20261204-0022）
 - 使える GPU は T4・L4・A10G まで。それ以外は設定の上限で拒む（監督役の仮定、D-20261203-2131）
 
 形:
@@ -130,7 +130,7 @@ VM を消す場面（受け入れ条件。`tests/test_hc_remote.py` の `GcpTest
 | --- | --- | --- |
 | `limits.max_cpu` | 8 | 1 ジョブの物理コア数 |
 | `limits.max_memory_gb` | 32 | 1 ジョブのメモリ（GiB） |
-| `limits.max_timeout` | `"2h"` | 1 ジョブの時間 |
+| `limits.max_timeout` | `"3h"` | 1 ジョブの時間 |
 | `limits.max_concurrent_jobs` | 2 | 同時に動かすジョブ数（hc-remote が起動したもの。`local` も数える） |
 | `limits.max_upload_mb` | 200 | 送る tar.gz の大きさ |
 | `limits.allowed_gpus` | `["T4", "L4", "A10G"]` | `--gpu` で使える種類（監督役の仮定、D-20261203-2131） |
@@ -316,7 +316,7 @@ hc-remote run --backend gcp --cpu 0.25 --memory 0.5 --timeout 10m -- 'sleep 300'
 - `run` を Ctrl-C しても（Claude Code の Bash の時間制限で止められても）遠隔のジョブは止まらない（`hc-remote cancel <id>`）。持ち帰りは `hc-remote wait <id>` で行う。起動の途中（launch から記録までの間）で止められると、記録に無いジョブが残りうる。
 - Modal のログは poll のたびに Volume からまるごと読む。ログがとても大きいジョブは、コマンドの側でファイルに書いて `--out` で持ち帰る。
 - GPU の実機で確かめたのは T4 だけ（L4・A10G は未実施）。GPU の見積額が請求と合うかも未確認（billing report は反映が遅れる）。image に NumPy は無く、`--with torch` だけだと `Failed to initialize NumPy` の警告が出るので、NumPy を使うコマンドは `--with numpy` も付ける。
-- GPU は Modal の T4・L4・A10G の 1 台だけ（`limits.allowed_gpus`）。GCP・手元には GPU のジョブを回さない。1 ジョブは `max_timeout`（2 時間）までなので、それより長い学習はコマンドの側で区切り、途中の結果を `--out` で持ち帰る。
+- GPU は Modal の T4・L4・A10G の 1 台だけ（`limits.allowed_gpus`）。GCP・手元には GPU のジョブを回さない。1 ジョブは `max_timeout`（3 時間）までなので、それより長い学習はコマンドの側で区切り、途中の結果を `--out` で持ち帰る。
 - 置いたデータ（`hc-remote data`）は Modal の Volume に残り続ける。使い終わったら `hc-remote data rm <名前>` で消す。ジョブの記録とは結び付けていない。
 - GCP: 使用額は記録上の見積もりで、請求額ではない。料金表の東京の値は確かめていない（上の「GCP」）。budget のアラートが後ろ盾になる。
 - GCP: `run` を止めると VM ごと止まる（Modal と違い、`hc-remote wait` で続きを待てない）。長いジョブは Bash の `run_in_background` で実行する。

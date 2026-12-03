@@ -4,7 +4,7 @@
 [limits]
 max_cpu = 8               # 1 ジョブの物理コア数
 max_memory_gb = 32        # 1 ジョブのメモリ（GiB）
-max_timeout = "2h"        # 1 ジョブの時間
+max_timeout = "3h"        # 1 ジョブの時間
 max_concurrent_jobs = 2   # 同時に動かすジョブ数（hc-remote が起動したもの）
 max_upload_mb = 200       # 送る tar.gz の大きさ
 # 監督役の仮定 D-20261203-2131: GPU は T4・L4・A10G まで（--gpu。Modal だけで動かす）

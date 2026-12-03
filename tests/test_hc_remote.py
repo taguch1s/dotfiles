@@ -474,7 +474,7 @@ class LimitsTest(Base):
         for flags, word in (
             (["--cpu", "9"], "max_cpu"),
             (["--memory", "64"], "max_memory_gb"),
-            (["--timeout", "3h"], "max_timeout"),
+            (["--timeout", "4h"], "max_timeout"),
         ):
             code, _, err = self.run_cli("run", "--backend", "local", *flags, "--", "true")
             self.assertEqual(code, HC.EXIT_REFUSED, flags)
