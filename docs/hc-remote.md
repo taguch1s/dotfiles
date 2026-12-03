@@ -75,8 +75,8 @@ hc-remote run --gpu T4 --data <名前> --timeout 1h -- 'uv run python train.py -
 形:
 
 - `--gpu <種類>` は Function に `gpu="<種類>"` を付ける（1 台だけ。`T4:2` のような台数の指定は上限の一覧に無いので拒む）。種類は大文字にしてから `limits.allowed_gpus` と照らし、無ければ終了コード 3。
-- image は CPU のジョブと同じ（`debian_slim`）。Modal が GPU のコンテナに driver と `nvidia-smi` を入れ、PyTorch の wheel は CUDA の runtime を同梱しているので、コマンドの側の `uv run --with torch …` で CUDA を使える見込み（実機の結果は下の「実機で確かめる」の GPU の節）。
-- Modal は、支払い方法を登録していない workspace では GPU の Function の作成を拒む（2026-12-03 の実機: `InvalidError: Please add a payment method to use T4 GPU functions.`）。無料枠のクレジットだけでは GPU を使えない。拒まれたときは理由を出して終了コード 125 で止まる（手元へ回さない）。
+- image は CPU のジョブと同じ（`debian_slim`）。Modal が GPU のコンテナに driver と `nvidia-smi` を入れ、PyTorch の wheel は CUDA の runtime を同梱しているので、コマンドの側の `uv run --with torch …` で CUDA を使える（2026-12-03 に T4 で確かめた。結果は下の「実機で確かめる」の GPU の節）。
+- Modal は、支払い方法を登録していない workspace では GPU の Function の作成を拒む（2026-12-03 の実機: `InvalidError: Please add a payment method to use T4 GPU functions.`）。無料枠のクレジットだけでは GPU を使えない（同じ日にユーザーが登録し、その後は T4 のジョブが動いた）。拒まれたときは理由を出して終了コード 125 で止まる（手元へ回さない）。
 - データは Modal の Volume（`[modal] data_volume`、既定 `hc-remote-data`）に名前ごとのディレクトリで置き、`--data <名前>` を付けたジョブにだけ `read_only()` で `/data` に付ける（`/data/<名前>` で読める。ジョブから書き換えられない）。`--data` は何度でも書ける。置いていない名前は起動前に止める（終了コード 2）。
 - 例（mlbot-dev で 1 回の学習を 2 時間以内のジョブとして出す。学習のコマンドは mlbot-dev の側で決める）:
 
@@ -271,8 +271,10 @@ hc-remote run --gpu H100 -- true            # (d) → 終了コード 3「--gpu 
 hc-remote data put <数 MB のディレクトリ> hc79-sample && hc-remote data ls   # (c) 置けた（3.0 MB / 上限 2048）
 hc-remote run --cpu 0.25 --memory 0.5 --timeout 5m --data hc79-sample -- 'md5sum /data/hc79-sample/blob.bin; touch /data/hc79-sample/w || echo readonly-ok'
 #                                            # (c) md5 が手元と一致、書き込みは失敗（読み取り専用）。30 秒、見積もり $0.0001（確かめた）
-hc-remote run --gpu T4 --cpu 2 --memory 8 --timeout 15m -- 'nvidia-smi; uv run --no-project --with torch python -c "import torch; print(torch.cuda.is_available())"'
-#                                            # (a)(b) Modal が支払い方法の未登録で拒んだ（上の「GPU とデータ」）。未実施
+hc-remote run --gpu T4 --cpu 2 --memory 8 --timeout 15m -- 'nvidia-smi; uv run --no-project --python 3.12 --with torch python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"'
+#                                            # (a)(b) 確かめた（支払い方法の登録後）。driver 620.70.06、torch 2.15.0+cu132、
+#                                            #   is_available True、Tesla T4 15651373056 バイト、行列積も cuda:0 で成功
+#                                            # (e) 1分9秒、ls の est$ と budget の今月の記録に GPU 分込みの $0.0135
 ```
 
 ### GCP（Spot VM）
@@ -313,7 +315,7 @@ hc-remote run --backend gcp --cpu 0.25 --memory 0.5 --timeout 10m -- 'sleep 300'
 - billing report は反映が遅れることがあり、その分は `margin_usd` で吸収する。手元の見積もりは image の build・Volume の保存を含まない。
 - `run` を Ctrl-C しても（Claude Code の Bash の時間制限で止められても）遠隔のジョブは止まらない（`hc-remote cancel <id>`）。持ち帰りは `hc-remote wait <id>` で行う。起動の途中（launch から記録までの間）で止められると、記録に無いジョブが残りうる。
 - Modal のログは poll のたびに Volume からまるごと読む。ログがとても大きいジョブは、コマンドの側でファイルに書いて `--out` で持ち帰る。
-- GPU の実機の確かめは未実施（Issue #79 の (a)(b) と、(e) の GPU の分）。理由: Modal が支払い方法の登録を求めた（2026-12-03 21:40 頃 JST、`modal.exception.InvalidError: Please add a payment method to use T4 GPU functions.`）。支払い方法を登録するかはユーザーが決める（監督役の判断 D-20261203-2142）。登録の後に確かめるまで、GPU の image で PyTorch が CUDA を使えるか、GPU の見積額が請求と合うかは分からない。
+- GPU の実機で確かめたのは T4 だけ（L4・A10G は未実施）。GPU の見積額が請求と合うかも未確認（billing report は反映が遅れる）。image に NumPy は無く、`--with torch` だけだと `Failed to initialize NumPy` の警告が出るので、NumPy を使うコマンドは `--with numpy` も付ける。
 - GPU は Modal の T4・L4・A10G の 1 台だけ（`limits.allowed_gpus`）。GCP・手元には GPU のジョブを回さない。1 ジョブは `max_timeout`（2 時間）までなので、それより長い学習はコマンドの側で区切り、途中の結果を `--out` で持ち帰る。
 - 置いたデータ（`hc-remote data`）は Modal の Volume に残り続ける。使い終わったら `hc-remote data rm <名前>` で消す。ジョブの記録とは結び付けていない。
 - GCP: 使用額は記録上の見積もりで、請求額ではない。料金表の東京の値は確かめていない（上の「GCP」）。budget のアラートが後ろ盾になる。
