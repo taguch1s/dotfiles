@@ -133,10 +133,13 @@ SECRET_NAMES = [
     "auth.json",
     "service-account*.json",
 ]
-# 中身で照合する（.bin/check-dotfiles.sh と同じ形式 + AWS・Anthropic）。大きいファイルは見ない。
+# 中身で照合する（.bin/check-dotfiles.sh の形式 + AWS・Anthropic）。大きいファイルは見ない。
+# gh?_ のトークンは「接頭辞 + 36 文字以上の英数字」を語として見る（highs_and_lows のような識別子に当てない）。
+# ghs_ には「ghs_<App ID>_<JWT>」の形もある。
 SECRET_CONTENT = re.compile(
     rb"(-----BEGIN (RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"
-    rb"|github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}"
+    rb"|github_pat_[A-Za-z0-9_]{20,}|\bgh[pousr]_[A-Za-z0-9]{36,}\b"
+    rb"|\bghs_[0-9]+_eyJ[A-Za-z0-9_-]{10,}"
     rb"|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16})"
 )
 SECRET_SCAN_MAX_BYTES = 2 * 1024 * 1024
@@ -706,7 +709,8 @@ class ModalBackend(Backend):
 
     def data_put(self, src: Path, name: str) -> None:
         volume = self.data_volume()
-        with contextlib.suppress(FileNotFoundError, self.sdk.exception.NotFoundError):
+        # 無い path の remove_file は InvalidError になる（実機）。例外を握りつぶさず、あるときだけ消す
+        if any(PurePosixPath(str(e.path).lstrip("/")).parts[:1] == (name,) for e in volume.listdir("/")):
             volume.remove_file(name, recursive=True)
         with volume.batch_upload(force=True) as batch:
             batch.put_directory(str(src), f"/{name}")

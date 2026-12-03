@@ -39,6 +39,10 @@ class FakeNotFound(Exception):
     pass
 
 
+class FakeInvalid(Exception):
+    pass
+
+
 class FakeVolume:
     def __init__(self, sdk, name):
         self.sdk = sdk
@@ -92,7 +96,7 @@ class FakeVolume:
     def remove_file(self, path, recursive=False):
         p = self._path(path)
         if not p.exists():
-            raise FakeNotFound(path)
+            raise FakeInvalid(path)  # 実機の Volume は NotFoundError ではなく InvalidError
         if p.is_dir():
             if not recursive:
                 raise IsADirectoryError(path)
@@ -456,6 +460,25 @@ class FilesTest(Base):
             self.assertIn(name, joined)
         self.assertNotIn("id_utils.py", joined)
 
+    def test_github_token_shape_is_found_but_identifiers_are_not(self):
+        # 検査に引っかからないよう、実行時に組み立てる
+        tokens = {
+            "classic.txt": "token = " + "ghp" + "_" + "a1B2" * 9 + "\n",
+            "app.txt": '"' + "ghs" + "_" + "Z9" * 18 + '"\n',
+            "jwt.txt": "ghs" + "_12345_" + "eyJ" + "hbGciOi" * 3 + "\n",
+        }
+        for name, body in tokens.items():
+            (self.repo / name).write_text(body)
+        (self.repo / "test_microstructure.py").write_text(
+            "def test_hig" + "hs_and_lows_are_computed_per_bar_window():\n    pass\n"
+            "weighs_" + "x" * 40 + " = 1\n"
+        )
+        files, _ = HC.list_files(self.repo)
+        joined = " ".join(HC.find_secrets(self.repo, files))
+        for name in tokens:
+            self.assertIn(name, joined)
+        self.assertNotIn("test_microstructure.py", joined)
+
     def test_run_stops_without_sending_when_a_secret_is_present(self):
         (self.repo / ".env").write_text("TOKEN=x\n")
         code, _, err = self.run_cli("run", "--backend", "local", "--", "true")
@@ -804,6 +827,17 @@ class ModalTest(Base):
         code, out, _ = self.run_cli("data", "rm", "sample", sdk=sdk)
         self.assertEqual(code, 0)
         self.assertFalse((vol.root / "sample").exists())
+
+    def test_data_put_does_not_hide_remove_errors(self):
+        sdk = self.sdk(report=[])
+        src = self.make_data({"a": b"1"})
+        code, _, err = self.run_cli("data", "put", str(src), "d", sdk=sdk)  # 初めての名前
+        self.assertEqual(code, 0, err)
+        vol = sdk.volumes["hc-remote-data"]
+        with mock.patch.object(vol, "remove_file", side_effect=FakeInvalid("boom")):
+            with self.assertRaisesRegex(FakeInvalid, "boom"):
+                self.run_cli("data", "put", str(src), "d", sdk=sdk)
+        self.assertEqual((vol.root / "d" / "a").read_bytes(), b"1")
 
     def test_data_put_refuses_secrets_over_the_limit_and_bad_names(self):
         sdk = self.sdk(report=[])

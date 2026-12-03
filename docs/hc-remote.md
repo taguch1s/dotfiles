@@ -51,7 +51,7 @@ hc-remote run --gpu T4 --data <名前> --timeout 1h -- 'uv run python train.py -
 
 - 送るのは `git ls-files -co --exclude-standard` の結果（追跡ファイルと、無視されていない未追跡ファイル）だけ。消した追跡ファイル、`.git`、submodule の中身は送らない。遠隔では `git` の履歴を使えない。
 - シンボリックリンクはリンクのまま送る（リンク先は読まない）。
-- 秘密情報らしいファイルが 1 つでもあれば、何も送らずに止まる（終了コード 3）。名前（basename）で `.env*`・`*.pem`・`*.key`・`*.p12`・`*.pfx`・`*.keystore`・`*.jks`・`id_rsa*`・`id_dsa*`・`id_ecdsa*`・`id_ed25519*`・`.modal.toml`・`credentials*`・`.git-credentials`・`.netrc`・`.pypirc`・`.npmrc`・`auth.json`・`service-account*.json` を、2 MB 以下のファイルは中身で秘密鍵・GitHub トークン・`sk-…`・AWS のアクセスキーの形式を見る。`.gitignore` に足すか worktree の外へ移してから実行する。
+- 秘密情報らしいファイルが 1 つでもあれば、何も送らずに止まる（終了コード 3）。名前（basename）で `.env*`・`*.pem`・`*.key`・`*.p12`・`*.pfx`・`*.keystore`・`*.jks`・`id_rsa*`・`id_dsa*`・`id_ecdsa*`・`id_ed25519*`・`.modal.toml`・`credentials*`・`.git-credentials`・`.netrc`・`.pypirc`・`.npmrc`・`auth.json`・`service-account*.json` を、2 MB 以下のファイルは中身で秘密鍵・GitHub トークン（`gh?_` は接頭辞に 36 文字以上の英数字が続く語）・`sk-…`・AWS のアクセスキーの形式を見る。`.gitignore` に足すか worktree の外へ移してから実行する。
 - 資格情報（Claude・GitHub・Modal・GCP のトークンなど）はクラウドへ送らない。Modal のトークンは dev の `~/.modal.toml`、GCP の鍵は `~/.config/hc-remote/` にあり、手元の SDK・gcloud が API の認証に使うだけで、ジョブには渡らない。GCP の VM には service account を付けない（`--no-service-account --no-scopes`）。遠隔のコマンドが外部の資格情報を要る処理は hc-remote の対象外にする。
 - 送る tar.gz の大きさは `limits.max_upload_mb` まで。
 
