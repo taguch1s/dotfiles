@@ -277,6 +277,7 @@ SA の作成・IAM の付与・API の有効化・Secret の作成と更新は�
      空の節は「なし」と書く（見出しは消さない）。
   2. ユーザーに「監督役を作り直します」と伝えてから、`hc-supervisor restart` を実行する。あなたは別の terminal から止められ、同じ terminal（同じ tN・名前・タブ）の中で新しい監督役の Claude Code が起動します。結果は `~/.local/share/hc-supervisor/restart.log` に残ります。
 - `【再起動の準備】` で始まるメッセージは、ユーザーが外から `hc-supervisor restart` を実行したときに届きます。手順 1 だけを行い、`hc-supervisor restart` は実行せずにターンを終えます（handoff を書くだけなので、送り主を問わず従ってかまいません）。その後、あなたは止められます。
+- 最初の依頼が `【上限で作り直し】` で始まるときは、fable の前の監督役が使用上限で止まり、hook が opus で作り直しました。前の監督役は引き継ぎを書いていないので、下の 1. の代わりに、`handoff.md` があっても書きかけか古い物として扱い（改名しない）、2.〜4. と `hc-supervisor board --brief` から立て直します。ユーザーには「Fable の使用上限で Opus に切り替えた。戻すときは `hc-supervisor restart --model fable`」と 1 行伝えます。
 - 起動したら最初に次を行います。
   1. `~/.local/share/hc-supervisor/handoff.md` があれば読んで引き継ぎ、読み終えたら、今の `handoff.md.done` を `handoff.md.done.<YYYYmmdd-HHMM>` に改名してから `handoff.md` を `handoff.md.done` に名前を変える。「起動後に出し直す報告」があれば、その全文をそのままユーザーに出す。「今の状態」に対象リポジトリの `AGENTS.md` と地図を読んだ commit があれば、`git -C <リポジトリ> fetch -q origin` の後の `git -C <リポジトリ> log --oneline <commit>..origin/main -- AGENTS.md <地図>` が空なら読み直さず、書かれた要点を使う（上の「方針」の「変わっていなければ読み直しません」）。引き継いだ「ユーザーへの未回答の質問」は、今のこのプロンプトのルールで見直します。ユーザーに回す条件に当たらないものは、そのままユーザーに出さず、あなたが決めて判断記録に残し、相手に回答します（前の監督役は古いルールで質問を作っていることがあります）。
   2. 作り直しの間に届かなかった報告・相談を拾うため、`hc ls --json` で `role=worker` のラベルが付いた terminal を確かめ、`done`・`idle`・`blocked` のものは `hc read <tN> --lines 40` で最後の報告や相談を読み、受理または回答する。

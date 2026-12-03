@@ -16,6 +16,7 @@ Usage: hc-supervisor [start] [--cwd DIR] [--model fable|opus]
        hc-supervisor check-handoff [PATH]
        hc-supervisor capacity [--json]
        hc-supervisor resume-worker --from WORKER --cwd WORKTREE --handoff PATH [--name NAME] [--model opus|sonnet] REQUEST
+       hc-supervisor on-limit < <StopFailure の hook 入力>
 
 start    監督役（名前 supervisor、ラベル role=supervisor）を起動する。既に監督役がいれば起動しない。
          モデルは --model で選ぶ（fable か opus。既定は fable）。fable はテンプレート claude-supervisor、
@@ -61,6 +62,12 @@ resume-worker
          モデルは --model、無ければ前のワーカーのラベル model（無い・不正なら opus）。opus は
          テンプレート claude-worker、sonnet は claude-worker-sonnet で起動し、ラベル model に残す。
          監督役が実行する。
+on-limit Claude Code の StopFailure hook（session-settings.json、matcher rate_limit）から呼ぶ。標準入力の
+         hook 入力の error が rate_limit（使用上限）で、呼んだのが監督役（HC_CLAUDE_ROLE=supervisor、
+         HC_TERMINAL_ID が監督役の terminal）のときだけ動く。監督役のラベル model（無ければ fable）が fable なら、
+         別の terminal で restart --after-limit を動かし、引き継ぎを頼まずに opus で作り直す（新しい監督役への
+         最初の依頼に、前の監督役が上限で止まり引き継ぎが無いことを書く）。opus なら作り直さない。どちらも
+         restart.log に 1 行残す。Fable に戻すのは自動にしない（hc-supervisor restart --model fable）。
 EOF
 }
 
@@ -136,6 +143,43 @@ launch() {
 }
 
 restart_request='【再起動の準備】hc-supervisor restart からの依頼です。監督役を作り直すので、システムプロンプトの「作り直し」の手順 1 のとおり、引き継ぎを ~/.local/share/hc-supervisor/handoff.md にひな形でまっさらから書き、hc-supervisor check-handoff で確かめてください。書き終えたら、hc-supervisor restart は実行せずにターンを終えてください。'
+
+# 使用上限で opus に作り直した新しい監督役への最初の依頼（restart --after-limit）。前の監督役は引き継ぎを書けていない。
+limit_request='【上限で作り直し】監督を開始してください。前の監督役（fable）は使用上限で止まったので、opus で作り直しました。前の監督役は引き継ぎ（handoff.md）を書いていません。システムプロンプトの「作り直し」の起動時の手順の、上限で作り直したときの行のとおりに立て直してください。'
+
+# 使用上限の知らせ（StopFailure hook）を受けて、監督役が fable なら opus で作り直す。hook の出力と終了コードは
+# Claude Code に無視されるので、何もしないときも黙って 0 で終わる。上限で止まった監督役はもうリクエストを
+# 送れないので、引き継ぎは頼まない。作り直しは監督役の claude を止めるので、hook（その子）の中では行わず、
+# 監督役自身の restart と同じく親のない別の terminal に切り離す。
+on_limit() {
+  local input json address model
+  input="$(cat)"
+  [[ "$(json_value field "$input" error)" == rate_limit ]] || return 0
+  [[ "${HC_CLAUDE_ROLE:-}" == supervisor && -n "${HC_TERMINAL_ID:-}" ]] || return 0
+  json="$(hc get "$name" --json 2>/dev/null)" || return 0
+  address="$(json_value field "$json" address)"
+  [[ "$HC_TERMINAL_ID" == "$address" || "$HC_TERMINAL_ID" == "$name" ]] || return 0
+  # モデルは監督役のラベル model（start・restart --model が付ける）。無い・不正なら既定（fable）。
+  model="$(json_value label "$json" model)"
+  is_supervisor_model "$model" || model="${supervisor_models[0]}"
+  mkdir -p "$state_dir"
+  if [[ "$model" != fable ]]; then
+    limit_log "$model の監督役が使用上限（rate_limit）で止まりました。切り替え先が無いので、作り直しません。"
+    return 0
+  fi
+  if exists "$name-restart"; then
+    limit_log "fable の監督役が使用上限（rate_limit）で止まりましたが、作り直しの最中なので何もしません。"
+    return 0
+  fi
+  limit_log "fable の監督役が使用上限（rate_limit）で止まったので opus で作り直します。Fable に戻すとき: hc-supervisor restart --model fable"
+  hc run --bg --no-parent --rm --no-notify --name "$name-restart" -- \
+    env "${passthrough_env[@]}" bash -c '"$0" restart --after-limit --cwd "$1" >>"$2" 2>&1' "$self_path" "$cwd" "$restart_log" >/dev/null \
+    || limit_log "作り直しの terminal を起動できませんでした（hc ls で確かめてください）。"
+}
+
+limit_log() {
+  printf '%s on-limit: %s\n' "$(date '+%F %T')" "$*" >>"$restart_log"
+}
 
 # 引き継ぎ（handoff.md）のひな形の見出し。順番もこのとおり。supervisor-prompt.md の「作り直し」のひな形と
 # 同じにする（tests/test_hc_supervisor.sh が突き合わせる）。前の引き継ぎを写して育たないよう、大きさに上限を置く。
@@ -255,11 +299,14 @@ $problems"
   # シェルに引き継ぎの依頼を打ち込まないよう、エージェントの状態でなければ止める。
   case "$(json_value status "$json" state)" in
     idle|working|done) ;;
-    *) ((handoff_ready)) \
+    *) ((handoff_ready || after_limit)) \
          || die "監督役の terminal で Claude Code が応答できる状態ではありません（herdr-core の再起動後のシェル、ダイアログ待ちなど）。hc read $name で確かめ、必要なら hc-supervisor stop → hc-supervisor で起動し直してください。" ;;
   esac
 
-  if ((handoff_ready)); then
+  if ((after_limit)); then
+    # 使用上限で止まった監督役はリクエストを送れないので、引き継ぎを頼まず・確かめない。
+    :
+  elif ((handoff_ready)); then
     [[ -f "$handoff" ]] || die "引き継ぎ（$handoff）がありません。監督役は止めていません。"
   else
     local started mtime
@@ -271,7 +318,7 @@ $problems"
     ((mtime >= started)) \
       || die "引き継ぎ（$handoff）が書かれませんでした。監督役は止めていません。hc read $name で画面を確かめてください。"
   fi
-  warn_handoff
+  ((after_limit)) || warn_handoff
 
   if swap_in_place "$address"; then
     return
@@ -588,6 +635,7 @@ done
 self_path="$(readlink -f "${BASH_SOURCE[0]}")"
 cwd="$default_cwd"
 handoff_ready=0
+after_limit=0
 board_brief=0
 # 監督役に選べるモデル（hc-claude supervisor の --model と同じ。先頭が既定で、それ以外は
 # claude-supervisor-<モデル> のテンプレートがある）。空なら --model の指定なし。
@@ -627,6 +675,12 @@ while (($#)); do
       handoff_ready=1
       shift
       ;;
+    --after-limit)
+      # restart の内部用（on-limit が使う）: 監督役は使用上限で止まっているので、引き継ぎを頼まずに opus で作り直す。
+      [[ "$command" == restart ]] || die '--after-limit は restart にだけ付けられます'
+      after_limit=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -652,6 +706,18 @@ if [[ "$command" == check-handoff ]]; then
     exit 0
   fi
   exit 1
+fi
+
+if ((after_limit)); then
+  supervisor_model=opus
+  start_request="$limit_request"
+fi
+
+# on-limit は hook から呼ばれる。hc が無いなどで動けなくても、hook として失敗を出さずに終わる。
+if [[ "$command" == on-limit ]]; then
+  command -v hc >/dev/null 2>&1 || exit 0
+  on_limit || true
+  exit 0
 fi
 
 command -v hc >/dev/null 2>&1 || die 'hc が PATH にありません（herdr-core を導入してください）'

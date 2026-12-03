@@ -260,6 +260,18 @@ new_claude="$(pgrep -P "$hc_claude_pid" || true)"
 [[ ! -e "$fixture/home/.local/state/hc-claude/t9.restart" ]] && ok 'restart: 入れ替えの印は使い終わると消える' || ng '入れ替えの印が残った'
 [[ "$(tail -n 1 "$fixture/claude-model.log")" == fable ]] && ok 'restart: --model がなければ、同じモデル（既定の fable）のまま入れ替える' \
   || ng "入れ替え後のモデルが違う: $(cat "$fixture/claude-model.log")"
+# restart --after-limit（on-limit が使う）: 引き継ぎを頼まず・無くても、同じ terminal のまま opus で起動し直す。
+old_claude="$new_claude"
+rm -f "$sup_handoff"
+reset
+"$launcher" restart --after-limit >"$fixture/out" 2>&1
+new_claude="$(pgrep -P "$hc_claude_pid" || true)"
+[[ -n "$new_claude" && "$new_claude" != "$old_claude" && "$(tail -n 1 "$fixture/claude-model.log")" == opus ]] \
+  && [[ "$(tail -n 1 "$fixture/claude.log")" == 'claude 【上限で作り直し】監督を開始してください。'* ]] \
+  && ! grep -q $'^send' "$fixture/hc.log" && tr '\037' ' ' <"$fixture/hc.log" | grep -q 'label supervisor model=opus' \
+  && ok 'restart --after-limit: 引き継ぎを頼まず、同じ terminal のまま opus で、上限で作り直したと分かる依頼で起動し直す' \
+  || ng "restart --after-limit の入れ替えが違う: $(cat "$fixture/claude-model.log") / $(tail -n 1 "$fixture/claude.log") / $(<"$fixture/out") / $(cat "$fixture/hc.log")"
+echo handoff >"$sup_handoff"
 # restart --model: 同じ terminal のまま、起動し直す claude のモデルだけを替える。
 old_claude="$new_claude"
 reset
@@ -277,6 +289,53 @@ reset
 "$launcher" restart --handoff-ready >"$fixture/out" 2>&1
 [[ "$(cmds)" == 'kill wait rm run label ' ]] && grep -q '新しい監督役の子になりません' "$fixture/out" \
   && ok 'restart: 入れ替えられなければ作り直し、親子関係が切れることを知らせる' || ng "作り直しへの切り替えが違う: $(cmds) / $(<"$fixture/out")"
+rm -f "$sup_handoff"
+reset
+"$launcher" restart --after-limit >"$fixture/out" 2>&1
+[[ "$(cmds)" == 'kill wait rm run label ' && "$(runs)" == *'--label model=opus '*'claude-supervisor-opus 【上限で作り直し】'* ]] \
+  && ok 'restart --after-limit: 入れ替えられなければ、引き継ぎなしで opus の監督役を作り直す' || ng "--after-limit の作り直しが違う: $(cmds) / $(runs) / $(<"$fixture/out")"
+
+# on-limit: StopFailure hook の入力（偽物）で、fable の監督役だけを opus で作り直す。
+limit_input='{"session_id":"s","hook_event_name":"StopFailure","error":"rate_limit","last_assistant_message":"API Error: Rate limit reached"}'
+on_limit() { printf '%s' "${2:-$limit_input}" | HC_CLAUDE_ROLE="${ROLE:-supervisor}" HC_TERMINAL_ID="${1:-t9}" "$launcher" on-limit >"$fixture/out" 2>&1; }
+limit_runs() { runs | grep -c 'name supervisor-restart -- env bash -c .*restart --after-limit' || true; }
+echo live >"$fixture/live/supervisor"
+rm -f "$home/restart.log"
+for model in fable none; do
+  # 偽の hc run は起動した名前を live に残すので、前の回の supervisor-restart を消しておく。
+  rm -f "$fixture/live/supervisor-restart"
+  if [[ "$model" == none ]]; then rm -f "$fixture/labels/supervisor"; else echo '{"model":"fable"}' >"$fixture/labels/supervisor"; fi
+  reset
+  on_limit
+  [[ "$(limit_runs)" == 1 && "$(cmds)" == 'run ' ]] && grep -q 'on-limit: fable の監督役が使用上限（rate_limit）で止まったので opus で作り直します' "$home/restart.log" \
+    && ok "on-limit（ラベル model: $model）: fable の監督役は、別の terminal で restart --after-limit を動かし、restart.log に残す" \
+    || ng "on-limit（$model）の作り直しが違う: $(cmds) / $(runs) / $(cat "$home/restart.log" 2>/dev/null)"
+done
+rm -f "$fixture/live/supervisor-restart"
+echo '{"model":"opus"}' >"$fixture/labels/supervisor"
+reset
+on_limit
+[[ "$(limit_runs)" == 0 ]] && grep -q 'on-limit: opus の監督役が使用上限（rate_limit）で止まりました。切り替え先が無いので、作り直しません' "$home/restart.log" \
+  && ok 'on-limit: opus の監督役は作り直さず、restart.log に 1 行残すだけ' || ng "opus の on-limit が違う: $(runs) / $(cat "$home/restart.log")"
+echo '{"model":"fable"}' >"$fixture/labels/supervisor"
+reset
+ROLE=worker on_limit
+[[ "$(limit_runs)" == 0 ]] && ok 'on-limit: ワーカー（HC_CLAUDE_ROLE=worker）では何もしない' || ng "ワーカーで作り直した: $(runs)"
+reset
+on_limit t5
+[[ "$(limit_runs)" == 0 ]] && ok 'on-limit: 監督役でない terminal からは何もしない' || ng "別の terminal で作り直した: $(runs)"
+reset
+on_limit t9 '{"hook_event_name":"StopFailure","error":"server_error"}'
+[[ "$(limit_runs)" == 0 ]] && ok 'on-limit: rate_limit 以外のエラーでは何もしない' || ng "rate_limit 以外で作り直した: $(runs)"
+echo live >"$fixture/live/supervisor-restart"
+reset
+on_limit
+[[ "$(limit_runs)" == 0 ]] && grep -q '作り直しの最中なので何もしません' "$home/restart.log" \
+  && ok 'on-limit: 作り直しの最中（supervisor-restart が動いている）なら二重に作り直さない' || ng "作り直し中に二重に作り直した: $(runs)"
+rm -f "$fixture/live/supervisor-restart" "$fixture/labels/supervisor"
+grep -q '"matcher": "rate_limit"' "$repository_root/.config/herdr-core/claude/session-settings.json" \
+  && grep -q 'hc-supervisor\\" on-limit' "$repository_root/.config/herdr-core/claude/session-settings.json" \
+  && ok 'session-settings.json: StopFailure（rate_limit）の hook で hc-supervisor on-limit を呼ぶ' || ng 'session-settings.json に on-limit の hook が無い'
 
 board_file="$home/board.md"
 rm -f "$board_file"
