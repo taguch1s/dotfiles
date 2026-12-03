@@ -42,7 +42,7 @@ board    監督役の進捗ボード（~/.local/share/hc-supervisor/board.md）�
          （監督役が起動時に読む物）。
 check-handoff
          監督役の引き継ぎ（既定 ~/.local/share/hc-supervisor/handoff.md）が、ひな形の題・見出し・順番を守り、
-         上限（HC_SUPERVISOR_HANDOFF_MAX_BYTES、既定 8192 バイト）以下かを確かめる。崩れていれば理由を出して
+         上限（HC_SUPERVISOR_HANDOFF_MAX_BYTES、既定 6144 バイト）以下かを確かめる。崩れていれば理由を出して
          終了コード 1。restart は、監督役自身が実行したときは崩れた引き継ぎで作り直さず、外から実行したときは
          作り直して警告を出す。
 capacity 今あと何個ワーカーを起動してよいか（slots）と、効いている制約（limit_by）、根拠の値を出す。
@@ -183,9 +183,9 @@ limit_log() {
 
 # 引き継ぎ（handoff.md）のひな形の見出し。順番もこのとおり。supervisor-prompt.md の「作り直し」のひな形と
 # 同じにする（tests/test_hc_supervisor.sh が突き合わせる）。前の引き継ぎを写して育たないよう、大きさに上限を置く。
-handoff_title='# 監督役の引き継ぎ'
-handoff_sections=(進行中のワーカー 回答待ちの相談 ユーザーへの未回答の質問 起動後に出し直す報告 次にやること 今の状態)
-handoff_max_bytes="${HC_SUPERVISOR_HANDOFF_MAX_BYTES:-8192}"
+handoff_title='# Supervisor handoff'
+handoff_sections=(Workers 'Pending consultations' 'Unanswered user questions' 'Reports to re-send' 'Next actions' State)
+handoff_max_bytes="${HC_SUPERVISOR_HANDOFF_MAX_BYTES:-6144}"
 
 # 引き継ぎの形を確かめる。崩れていれば理由を 1 行ずつ標準出力に出して 1 を返す。
 check_handoff() {
@@ -204,13 +204,13 @@ if len(data) > limit:
     problems.append(f"大きさが上限を超えています: {len(data)} バイト > {limit} バイト（前の引き継ぎを写さず、要る物だけを書く）")
 lines = data.decode(errors="replace").splitlines()
 if not lines or not lines[0].startswith(title):
-    problems.append(f"1 行目が「{title}（<日時>、<tN>、<理由>）」ではありません")
+    problems.append(f"1 行目が「{title} (<YYYY-MM-DD HH:MM>, <tN>, <reason>)」ではありません")
 headings = [line[3:].strip() for line in lines if line.startswith("## ")]
 found = []
 for section in sections:
-    match = next((i for i, heading in enumerate(headings) if heading == section or heading.startswith(section + "（")), None)
+    match = next((i for i, heading in enumerate(headings) if heading == section or heading.startswith(section + " (")), None)
     if match is None:
-        problems.append(f"見出し「## {section}」がありません（空なら「なし」と書く）")
+        problems.append(f"見出し「## {section}」がありません（空なら none と書く）")
     else:
         found.append(match)
 if found != sorted(found):

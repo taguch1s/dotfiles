@@ -132,8 +132,8 @@ sup_handoff="$home/handoff.md"
 cmds() { grep -v $'^get\x1f' "$fixture/hc.log" | cut -d $'\x1f' -f 1 | tr '\n' ' ' || true; }
 # ひな形どおりの引き継ぎ（supervisor-prompt.md の「作り直し」のひな形と同じ見出し・順番）。
 valid_handoff() {
-  printf '%s\n' '# 監督役の引き継ぎ（2026-12-03 22:00、t9、閾値）' '## 進行中のワーカー' 'なし' '## 回答待ちの相談' 'なし' \
-    '## ユーザーへの未回答の質問' 'なし' '## 起動後に出し直す報告' 'なし' '## 次にやること' '1. 待つ' '## 今の状態' 'なし'
+  printf '%s\n' '# Supervisor handoff (2026-12-03 22:00, t9, threshold)' '## Workers' 'none' '## Pending consultations' 'none' \
+    '## Unanswered user questions' 'none' '## Reports to re-send' 'none' '## Next actions' '1. wait' '## State' 'none'
 }
 
 # check-handoff: 題・見出し・順番・大きさの上限を確かめる。hc を使わない（admin でも使える）。
@@ -142,20 +142,20 @@ valid_handoff >"$sup_handoff"
 reset
 out="$("$launcher" check-handoff 2>&1)" && [[ "$out" == *'ひな形どおりです'* && -z "$(cmds)" ]] \
   && ok 'check-handoff: ひな形どおりなら終了コード 0 で、hc を使わない' || ng "check-handoff（正しい）が違う: $out / $(cmds)"
-valid_handoff | grep -v '^## 回答待ちの相談$' >"$fixture/h1"
+valid_handoff | grep -v '^## Pending consultations$' >"$fixture/h1"
 out="$("$launcher" check-handoff "$fixture/h1" 2>&1)" && ng '見出しの欠けた引き継ぎを通した' \
-  || { [[ "$out" == *'見出し「## 回答待ちの相談」がありません'* ]] && ok 'check-handoff: 見出しの欠けを知らせる' || ng "見出しの欠けの表示が違う: $out"; }
-{ valid_handoff | sed -n '1,9p'; printf '%s\n' '## 今の状態' 'なし' '## 次にやること' '1. 待つ'; } >"$fixture/h2"
+  || { [[ "$out" == *'見出し「## Pending consultations」がありません'* ]] && ok 'check-handoff: 見出しの欠けを知らせる' || ng "見出しの欠けの表示が違う: $out"; }
+{ valid_handoff | sed -n '1,9p'; printf '%s\n' '## State' 'none' '## Next actions' '1. wait'; } >"$fixture/h2"
 out="$("$launcher" check-handoff "$fixture/h2" 2>&1)" && ng '順番の違う引き継ぎを通した' \
   || { [[ "$out" == *'見出しの順番がひな形と違います'* ]] && ok 'check-handoff: 見出しの順番の違いを知らせる' || ng "順番の表示が違う: $out"; }
-{ valid_handoff; head -c 9000 /dev/zero | tr '\0' 'x'; } >"$fixture/h3"
+{ valid_handoff; head -c 7000 /dev/zero | tr '\0' 'x'; } >"$fixture/h3"
 out="$("$launcher" check-handoff "$fixture/h3" 2>&1)" && ng '上限を超えた引き継ぎを通した' \
-  || { [[ "$out" == *'大きさが上限を超えています'*'> 8192 バイト'* ]] && ok 'check-handoff: 8 KB を超えたら知らせる' || ng "上限超えの表示が違う: $out"; }
+  || { [[ "$out" == *'大きさが上限を超えています'*'> 6144 バイト'* ]] && ok 'check-handoff: 6 KB を超えたら知らせる' || ng "上限超えの表示が違う: $out"; }
 HC_SUPERVISOR_HANDOFF_MAX_BYTES=20000 "$launcher" check-handoff "$fixture/h3" >/dev/null 2>&1 \
   && ok 'check-handoff: 上限は HC_SUPERVISOR_HANDOFF_MAX_BYTES で変えられる' || ng '上限の環境変数が効かない'
 # プロンプトのひな形そのものが検査を通る（見出しの一覧がプロンプトとずれていない）。
 prompt="$repository_root/.config/herdr-core/claude/supervisor-prompt.md"
-sed -n '/^     # 監督役の引き継ぎ（/,/^     ```/p' "$prompt" | sed -e 's/^     //' -e '/^```/d' >"$fixture/h4"
+sed -n '/^     # Supervisor handoff (/,/^     ```/p' "$prompt" | sed -e 's/^     //' -e '/^```/d' >"$fixture/h4"
 [[ -s "$fixture/h4" ]] && "$launcher" check-handoff "$fixture/h4" >/dev/null 2>"$fixture/err" \
   && ok 'check-handoff: supervisor-prompt.md のひな形はそのまま検査を通る' || ng "プロンプトのひな形が検査を通らない: $("$launcher" check-handoff "$fixture/h4" 2>&1)"
 grep -q '最初に `hc --skill` を読んでください' "$prompt" && ng 'プロンプトが hc --skill の全文を読ませている' \
@@ -209,7 +209,7 @@ if HC_TERMINAL_ID=t9 "$launcher" restart >/dev/null 2>"$fixture/err"; then ng '�
 echo handoff >"$sup_handoff"
 reset
 if HC_TERMINAL_ID=t9 "$launcher" restart >/dev/null 2>"$fixture/err"; then ng '監督役自身が崩れた引き継ぎで作り直した'; fi
-[[ -z "$(cmds)" ]] && grep -q 'ひな形と違うので、作り直していません' "$fixture/err" && grep -q '見出し「## 進行中のワーカー」がありません' "$fixture/err" \
+[[ -z "$(cmds)" ]] && grep -q 'ひな形と違うので、作り直していません' "$fixture/err" && grep -q '見出し「## Workers」がありません' "$fixture/err" \
   && ok 'restart（監督役自身）: 引き継ぎがひな形と違えば理由を出して何もしない' || ng "監督役自身・崩れた引き継ぎが違う: $(cmds) / $(<"$fixture/err")"
 
 valid_handoff >"$sup_handoff"

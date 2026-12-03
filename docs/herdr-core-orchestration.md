@@ -282,7 +282,7 @@ hc run --bg --outlive-parent --label role=worker --name small-issue --cwd <workt
 
 監督役は、メッセージが届くたびに自分の文脈（実測で平均 80k〜109k）を読み直します。監督役のコストは、ほぼ「リクエスト数 × 平均文脈」なので、ワーカーからのメッセージの数と長さ、受理での確認の回数を減らします（Issue #34）。相談の禁止や回数の上限は設けません（判断の質を下げないため）。
 
-- ワーカー（[worker-prompt.md](../.config/herdr-core/claude/worker-prompt.md) の「報告と相談の形」）: 監督役に送るのは `【相談】`・`【完了】`・`【中断】`・`【引き継ぎ】` だけで、途中経過は送りません。相談は同じ Unit の論点を番号付きで 1 通にまとめ、回答に左右されない作業は待たずに進めます。完了・中断の報告は `PR:`・`検証:`・`未解決:`・`判断:`・`詳細:` の各 1 行で、長い内容はファイルに書いて `詳細:` に path を書きます。`【引き継ぎ】<path>` の 1 行（#31）は変えていません。
+- ワーカー（[worker-prompt.md](../.config/herdr-core/claude/worker-prompt.md) の「報告と相談の形」）: 監督役に送るのは `【相談】`・`【完了】`・`【中断】`・`【引き継ぎ】` だけで、途中経過は送りません。相談は同じ Unit の論点を番号付きで 1 通にまとめ、回答に左右されない作業は待たずに進めます。完了・中断の報告は `PR:`・`checks:`・`open:`・`decisions:`・`details:` の各 1 行で、長い内容はファイルに書いて `details:` に path を書きます。相談・報告・依頼文・引き継ぎ書は人が読まないので、英語の `key: value` で書きます（合図の語 `【…】` は日本語のまま。Issue #83）。`【引き継ぎ】<path>` の 1 行（#31）は変えていません。
 - 監督役（[supervisor-prompt.md](../.config/herdr-core/claude/supervisor-prompt.md) の「待ち方」「受理時の確認の型」）: 待つのは `hc wait --children any` だけで、`reason: timeout` では何も読まずに待ち直します。受理では、`gh pr view --json state,isDraft,mergeable,headRefOid,body,statusCheckRollup` と `git -C <worktree> status`・`log` を 1 回の Bash 呼び出しで出し、要る値だけを確かめます（実測は省きません）。`hc read` で画面を読むのは、報告が欠けたときだけです。複数の論点がある相談には、論点ごとに判断記録を残して 1 通で返します。
 
 ### フォルダ信頼（trust）
@@ -299,7 +299,7 @@ hc templates       # claude-supervisor / claude-worker / claude-worker-sonnet �
 hc-supervisor      # 監督役を起動。Herdr app のタブから実行すると、そのスペースに「supervisor」タブが出る
 hc-supervisor status
 hc-supervisor board  # 進捗ボードを表示（どのセッションからでも）。--brief で「あなたの対応待ち」「次にやること」「進行中」だけ
-hc-supervisor check-handoff  # 監督役の引き継ぎがひな形（見出し・順番・8 KB 以下）どおりか確かめる
+hc-supervisor check-handoff  # 監督役の引き継ぎがひな形（見出し・順番・6 KB 以下）どおりか確かめる
 hc-supervisor stop # 止める（ワーカーは止まらない）
 hc-supervisor restart  # 引き継ぎを書かせてから、同じ terminal の中で Claude Code を起動し直す（プロンプトや設定の変更を反映する）
 hc attach supervisor   # 端末から見る場合。Ctrl+\ で離れる（止まらない）

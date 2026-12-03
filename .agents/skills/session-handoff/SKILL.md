@@ -89,6 +89,15 @@ Update this one handoff at session start, after every Unit commit/review, before
 ## Next-session prompt
 ```
 
+## Style
+
+The handoff is read by agents, not people, so write it to save tokens (dotfiles `AGENTS.md`「エージェント間の文書」, Issue #83):
+
+- English. Quote the user's words verbatim in the original language.
+- One `key: value` line per fact under the fixed headings above. No preamble, politeness, restated reasons, or closing summary.
+- Point, don't copy: cite Issue/PR URLs, file paths, commit SHAs, decision IDs, and log paths instead of pasting their text. When updating, replace stale lines with the current state instead of appending history.
+- Keep a reader able to act after one read: no invented abbreviations or symbols.
+
 ## 権限と制約の書き方
 
 handoff は commit・merge・push・PR などの可否を決める正本ではない。可否はリポジトリの `AGENTS.md`（と、その回のユーザーの明示指示）で決まる。
