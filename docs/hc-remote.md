@@ -62,7 +62,7 @@ hc-remote run --gpu T4 --data <名前> --timeout 1h -- 'uv run python train.py -
 - bundle・ログ・結果・持ち帰るものは Volume（`[modal] volume`、既定 `hc-remote`）の `jobs/<id>/` に置く。コンテナは 10 秒ごとに Volume を commit し、手元はそれを読んでログを流す。終わったら bundle と持ち帰ったものの tar を Volume から消し、ログと結果は残す。
 - cpu と memory は request = limit にする（`cpu=(N, N)`、`memory=(MiB, MiB)`）。Modal は request と実際の使用量の大きい方で課金するため、limit で使用量を抑え、最大見積もりを上限にする。
 - Function の時間制限は `--timeout` + 300 秒（展開と持ち帰りの分）。コマンドは `--timeout` で止め（SIGTERM、10 秒後に SIGKILL）、それまでのログと `--out` を持ち帰る。`retries=0`。
-- `--out` の親ディレクトリが手元の symlink（worktree の `runs` が本体を指すなど）なら、その実体の下に展開する（どの backend でも同じ）。持ち帰った tar の中身は展開先の外に出られない。`--out` に symlink そのもの（上の例の `runs`）を指定した場合は対象外なので、その中の path（`runs/<実験名>`）を指定する。
+- `--out` の親ディレクトリが手元の symlink（worktree の `runs` が本体を指すなど）なら、その実体の下に展開する（どの backend でも同じ）。持ち帰った tar で書き込めるのは `--out` の下だけで、`--out` の外を指す symlink・hard link が結果にあると展開を止める（tar は記録の場所に残る）。`--out` に symlink そのもの（上の例の `runs`）を指定した場合は対象外なので、その中の path（`runs/<実験名>`）を指定する。
 
 ### GPU とデータ（Issue #79）
 

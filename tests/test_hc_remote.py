@@ -619,18 +619,52 @@ class LocalRunTest(Base):
             "symlink-relative": [member("runs/a/l", tarfile.SYMTYPE, "../../outside")],
             "hardlink-out": [member("runs/a/h", tarfile.LNKTYPE, "tracked.txt")],
             "not-under-the-link": [member("other", tarfile.SYMTYPE, str(outside)), member("other/escaped")],
+            "absolute": [member(str(outside / "escaped"))],
+            "not-under-any-out": [member("Makefile")],
+            "symlink-to-sibling": [member("runs/a/l", tarfile.SYMTYPE, "../other"), member("runs/a/l/result.txt")],
+            "out-itself-is-symlink": [member("runs/a", tarfile.SYMTYPE, "other"), member("runs/a/result.txt")],
+            "hardlink-to-sibling": [
+                member("runs/a/h", tarfile.LNKTYPE, "runs/other/result.txt"),
+                member("runs/a/h"),
+            ],
+            "hardlink-dotdot": [member("runs/a/h", tarfile.LNKTYPE, "runs/a/../other/result.txt")],
+            "hardlink-missing": [member("runs/a/h", tarfile.LNKTYPE, "runs/a/nope")],
+            "out-is-the-local-symlink": [member("runs/a")],
         }
+        (shared / "other").mkdir()
+        (shared / "other" / "result.txt").write_text("keep\n")
         for label, members in cases.items():
             with self.subTest(label):
+                outs = ["runs"] if label == "out-is-the-local-symlink" else ["runs/a"]
                 path = self.tmp / f"{label}.tar"
                 with tarfile.open(path, "w") as tar:
                     for info in members:
                         tar.addfile(info)
                 with self.assertRaises(tarfile.TarError):
-                    HC.extract_outs(path, self.repo, ["runs/a"])
+                    HC.extract_outs(path, self.repo, outs)
+                self.assertEqual((shared / "other" / "result.txt").read_text(), "keep\n")
+                self.assertFalse((self.repo / "Makefile").exists())
+                shutil.rmtree(shared / "a", ignore_errors=True)
                 self.assertFalse((self.tmp / "escaped").exists())
                 self.assertFalse((shared / "escaped").exists())
                 self.assertFalse((outside / "escaped").exists())
+
+    def test_extract_outs_symlink_changed_by_a_later_member_stays_inside(self):
+        # l は s ができる前は out の中を指す。Python の版により、拒否されるか、中に収まる形で展開される
+        (self.repo / "other").mkdir()
+        path = self.tmp / "later.tar"
+        with tarfile.open(path, "w") as tar:
+            for name, kind, linkname in (
+                ("out/l", tarfile.SYMTYPE, "s/.."),
+                ("out/s", tarfile.SYMTYPE, "."),
+                ("out/l/other/result.txt", tarfile.REGTYPE, ""),
+            ):
+                info = tarfile.TarInfo(name)
+                info.type, info.linkname = kind, linkname
+                tar.addfile(info)
+        with contextlib.suppress(tarfile.TarError):
+            HC.extract_outs(path, self.repo, ["out"])
+        self.assertFalse((self.repo / "other" / "result.txt").exists())
 
     def test_multiple_words_are_quoted(self):
         code, out, err = self.run_cli("run", "--backend", "local", "--", "printf", "%s|", "a b", "c")
