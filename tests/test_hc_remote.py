@@ -760,6 +760,50 @@ class ModalTest(Base):
         code, out, _ = self.run_cli("budget", "--json", sdk=sdk)
         self.assertEqual(budget_of(json.loads(out), "modal")["jobs"][0]["gpu"], "T4")
 
+    def test_restarted_container_counts_every_attempt(self):
+        # 前のコンテナが 2700 秒で失われた状態から、同じ入力でやり直される
+        sdk = self.sdk(report=[])
+        spawn = FakeFunction.spawn
+
+        def preempted_then_spawn(fn, job_id, *args):
+            job = sdk.volume_root / "jobs" / job_id
+            (job / "attempts.json").write_text(json.dumps([{"start": 1000.0, "seen": 3700.0}]))
+            return spawn(fn, job_id, *args)
+
+        with mock.patch.object(FakeFunction, "spawn", preempted_then_spawn):
+            code, _, err = self.run_cli("run", "--gpu", "A10G", "--timeout", "2h", "--", "true", sdk=sdk)
+        self.assertEqual(code, 0, err)
+        self.assertIn("起動し直された", err)
+        (record,) = self.records().values()
+        self.assertEqual((record["restarts"], record["lost_seconds"]), (1, 2700.0))
+        self.assertGreaterEqual(record["seconds"], 2700 + 2 * HC.STARTUP_S)
+        backend = HC.ModalBackend(HC.DEFAULTS, self.state, sdk=sdk)
+        self.assertAlmostEqual(
+            record["est_usd"], round(backend.estimate_usd(2, 4, record["seconds"], "A10G"), 4), places=3
+        )
+        attempts = json.loads((sdk.volume_root / "jobs" / record["id"] / "attempts.json").read_text())
+        self.assertEqual(len(attempts), 2)
+        # report を取れないときの使用額にも全部の回が入る
+        sdk.report = RuntimeError("no report")
+        _, out, _ = self.run_cli("budget", "--json", sdk=sdk)
+        self.assertEqual(budget_of(json.loads(out), "modal")["used_usd"], record["est_usd"])
+
+    def test_running_job_reserves_the_lost_attempts_too(self):
+        sdk = self.sdk(report=[])
+        sdk.calls["fc-run"] = FakeCall(sdk, "fc-run", error=sdk.exception.TimeoutError())
+        HC.Store(self.state).append({"event": "launch", "id": "r", "backend": "modal", "status": "running",
+                                     "created_at": HC.iso(NOW), "max_usd": 1.0, "cpu": 2, "memory_gb": 4,
+                                     "handle": {"call_id": "fc-run", "volume": "hc-remote", "app": "hc-remote"}})
+        job = sdk.volume_root / "jobs" / "r"
+        job.mkdir(parents=True)
+        (job / "attempts.json").write_text(json.dumps([{"start": 0, "seen": 3570}, {"start": 3600, "seen": 3610}]))
+        _, out, _ = self.run_cli("budget", "--json", sdk=sdk)
+        backend = HC.ModalBackend(HC.DEFAULTS, self.state, sdk=sdk)
+        self.assertEqual(
+            budget_of(json.loads(out), "modal")["running_reserved_usd"],
+            round(1.0 + backend.estimate_usd(2, 4, 3600), 4),
+        )
+
     def test_gpu_job_does_not_fall_back_to_gcp_or_local(self):
         # 無料枠を超える → auto でも手元へ回さず、ユーザー確認が必要で止まる
         sdk = self.sdk(report=[26.99])
