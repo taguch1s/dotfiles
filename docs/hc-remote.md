@@ -22,6 +22,12 @@ hc-remote logs <id>       # ジョブのログ
 hc-remote wait <id>       # run を Ctrl-C した後などに、続きを待ってログと --out を持ち帰る
 hc-remote cancel <id>     # ジョブを止める（記録にあるものだけ。GCP は VM を消す）
 hc-remote gc [--dry-run]  # 残った GCP の VM（ラベル hc-remote=1）のうち、記録で終わったもの・期限切れを消す
+
+# GPU（Modal だけ）と、git に無いデータ（Modal の Volume。ジョブからは /data/<名前> を読み取り専用で読む）
+hc-remote data put <手元のディレクトリ> <名前>   # 置く（同じ名前は置き換える）
+hc-remote data ls                               # 置いたデータと大きさ、合計と上限
+hc-remote data rm <名前>                        # 消す
+hc-remote run --gpu T4 --data <名前> --timeout 1h -- 'uv run python train.py --data /data/<名前>'
 ```
 
 - `--backend auto|modal|gcp|local`（既定は設定の `defaults.backend` = `auto`）。
@@ -38,6 +44,7 @@ hc-remote gc [--dry-run]  # 残った GCP の VM（ラベル hc-remote=1）の�
 - `--backend modal` / `--backend gcp` と指定したときは、枠を超えれば止まる（終了コード 3）。手元には回さない。
 - 起動の途中で失敗したとき（GCP の VM を作れない・SSH で入れない）は、`auto` なら次へ進み、指定したときは終了コード 125 で止まる。
 - `local` は同じ手順を手元の一時ディレクトリ（`~/.local/share/hc-remote/jobs/<id>/work`）で行う。`--cpu`・`--memory` は効かず、`--timeout` だけが効く。
+- `--gpu`・`--data` を付けたジョブは Modal だけで動かす（`auto` でも GCP・手元へ回さない）。無料枠を超えれば終了コード 3、Modal を使えなければ（SDK・資格情報など）理由を出して終了コード 2 で止まる。`--backend gcp|local` と一緒には使えない（終了コード 2）。
 - Modal SDK は `uv run --script` の inline 依存（`modal==1.6.4`、Python 3.12）で用意する。dotfiles に venv は持たない。初回だけ PyPI から入れる。
 
 ## 送るもの・送らないもの
@@ -55,6 +62,36 @@ hc-remote gc [--dry-run]  # 残った GCP の VM（ラベル hc-remote=1）の�
 - bundle・ログ・結果・持ち帰るものは Volume（`[modal] volume`、既定 `hc-remote`）の `jobs/<id>/` に置く。コンテナは 10 秒ごとに Volume を commit し、手元はそれを読んでログを流す。終わったら bundle と持ち帰ったものの tar を Volume から消し、ログと結果は残す。
 - cpu と memory は request = limit にする（`cpu=(N, N)`、`memory=(MiB, MiB)`）。Modal は request と実際の使用量の大きい方で課金するため、limit で使用量を抑え、最大見積もりを上限にする。
 - Function の時間制限は `--timeout` + 300 秒（展開と持ち帰りの分）。コマンドは `--timeout` で止め（SIGTERM、10 秒後に SIGKILL）、それまでのログと `--out` を持ち帰る。`retries=0`。
+
+### GPU とデータ（Issue #79）
+
+方針（Issue #79 の「方針」）:
+
+- Modal の GPU の形を進める（ユーザー、2026-12-03）
+- 使うのは Modal の月の無料枠の中だけ。枠を超えるジョブは「ユーザー確認が必要」で拒む（監督役の仮定、D-20261203-2131。無料枠の設定そのものは 2026-11-23 のユーザーの決定）
+- 今ある上限の値（`max_timeout` 2 時間・`max_concurrent_jobs` 2・`max_upload_mb` 200・`max_cpu`・`max_memory_gb`）は変えない（監督役の仮定、D-20261203-2131）
+- 使える GPU は T4・L4・A10G まで。それ以外は設定の上限で拒む（監督役の仮定、D-20261203-2131）
+
+形:
+
+- `--gpu <種類>` は Function に `gpu="<種類>"` を付ける（1 台だけ。`T4:2` のような台数の指定は上限の一覧に無いので拒む）。種類は大文字にしてから `limits.allowed_gpus` と照らし、無ければ終了コード 3。
+- image は CPU のジョブと同じ（`debian_slim`）。Modal が GPU のコンテナに driver と `nvidia-smi` を入れ、PyTorch の wheel は CUDA の runtime を同梱しているので、コマンドの側の `uv run --with torch …` で CUDA を使える見込み（実機の結果は下の「実機で確かめる」の GPU の節）。
+- Modal は、支払い方法を登録していない workspace では GPU の Function の作成を拒む（2026-12-03 の実機: `InvalidError: Please add a payment method to use T4 GPU functions.`）。無料枠のクレジットだけでは GPU を使えない。拒まれたときは理由を出して終了コード 125 で止まる（手元へ回さない）。
+- データは Modal の Volume（`[modal] data_volume`、既定 `hc-remote-data`）に名前ごとのディレクトリで置き、`--data <名前>` を付けたジョブにだけ `read_only()` で `/data` に付ける（`/data/<名前>` で読める。ジョブから書き換えられない）。`--data` は何度でも書ける。置いていない名前は起動前に止める（終了コード 2）。
+- 例（mlbot-dev で 1 回の学習を 2 時間以内のジョブとして出す。学習のコマンドは mlbot-dev の側で決める）:
+
+  ```bash
+  # mlbot-dev の worktree で。git に無い入力を 1 回だけ置く（2 つで約 650 MB、max_data_mb 2048 に収まる）
+  hc-remote data put data/processed/bitflyer_signal bitflyer_signal
+  hc-remote data put data/processed/bitflyer_events bitflyer_events
+  # 置いたものを worktree の元の場所に見せてから学習する。結果は runs/ を持ち帰る
+  hc-remote run --gpu T4 --cpu 4 --memory 16 --timeout 2h \
+    --data bitflyer_signal --data bitflyer_events --out runs/<実験名> -- \
+    'mkdir -p data/processed && ln -sfn /data/bitflyer_signal data/processed/bitflyer_signal && ln -sfn /data/bitflyer_events data/processed/bitflyer_events && uv run <学習のコマンド> --out runs/<実験名>'
+  ```
+
+  最大見積額は約 $1.78（上の「料金の見積もり」）。worktree の追跡ファイルと無視されていない未追跡ファイルが `max_upload_mb`（200 MB）を超えるときは、大きいものを `.gitignore` に入れるか `data put` で置く。
+- `data put` は、置くディレクトリの中の全ファイル（`.gitignore` は見ない）に、送るものと同じ秘密情報の検査（名前と、2 MB 以下の中身）を掛け、1 つでも当たれば何も置かずに終了コード 3。symlink があれば止める（リンク先を置かない）。置く量は、置いてある他の名前と合わせて `limits.max_data_mb`（2048 MB）まで（超えれば終了コード 3）。同じ名前は消してから置き直す。
 
 ## 遠隔の環境（GCP の Spot VM）
 
@@ -96,6 +133,8 @@ VM を消す場面（受け入れ条件。`tests/test_hc_remote.py` の `GcpTest
 | `limits.max_timeout` | `"2h"` | 1 ジョブの時間 |
 | `limits.max_concurrent_jobs` | 2 | 同時に動かすジョブ数（hc-remote が起動したもの。`local` も数える） |
 | `limits.max_upload_mb` | 200 | 送る tar.gz の大きさ |
+| `limits.allowed_gpus` | `["T4", "L4", "A10G"]` | `--gpu` で使える種類（監督役の仮定、D-20261203-2131） |
+| `limits.max_data_mb` | 2048 | `data put` で置くデータの合計（MB） |
 | `defaults.backend` / `cpu` / `memory_gb` / `timeout` | `auto` / 2 / 4 / `"30m"` | `run` で指定しなかったときの値 |
 | `budget.modal.free_credit_usd` | 30 | 月の無料クレジット |
 | `budget.modal.margin_usd` | 3 | billing report の反映の遅れの分の余裕 |
@@ -103,7 +142,8 @@ VM を消す場面（受け入れ条件。`tests/test_hc_remote.py` の `GcpTest
 | `budget.gcp.usd_jpy` | 170 | 記録（USD）と予算（円）の換算。円安側に置くほど枠が小さくなる |
 | `pricing.modal.*` | 下の料金 | 見積もりに使う 1 秒あたりの料金 |
 | `pricing.gcp.*` | 下の料金 | E2 の Spot の 1 時間あたりの料金と、disk・外部 IP の分 |
-| `modal.app` / `volume` / `python` / `uv` | `hc-remote` / `hc-remote` / `3.12` / `0.11.25` | Modal の app 名・Volume 名・image |
+| `pricing.modal.gpu_second_usd.<種類>` | 下の料金 | GPU 1 台の 1 秒あたりの料金（`allowed_gpus` の種類ごと） |
+| `modal.app` / `volume` / `data_volume` / `python` / `uv` | `hc-remote` / `hc-remote` / `hc-remote-data` / `3.12` / `0.11.25` | Modal の app 名・ジョブの Volume 名・データの Volume 名・image |
 | `gcp.project` / `zone` | `first-impression-490413` / `asia-northeast1-a` | service account の IAM 条件と同じにする |
 | `gcp.cloudsdk_config` / `gcloud` | `~/.config/hc-remote/gcloud` / `gcloud` | gcloud の設定ディレクトリと実行ファイル |
 | `gcp.image_family` / `image_project` / `boot_disk_gb` / `uv` | `debian-12` / `debian-cloud` / 20 / `0.11.25` | VM の image・disk・uv の版 |
@@ -124,6 +164,17 @@ https://modal.com/pricing を 2026-11-23 に確かめた値（Function、物理�
 - 1 ジョブの最大見積額 = `(timeout + 300 秒) × (cpu × CPU 単価 + memory × メモリ単価)`。例: 既定（2 コア・4 GiB・30 分）は約 $0.07、上限いっぱい（8 コア・32 GiB・2 時間）は約 $1.32。
 - 終わったジョブの見積額 = `(コンテナで測った時間 + 30 秒) × 同じ単価`。image の build、Volume の保存などは入らない（余裕で吸収する）。
 - 料金が変わったら `pricing.modal` と `DEFAULTS`（スクリプト）、この表を一緒に直す（テストが設定ファイルと `DEFAULTS` の一致を確かめる）。
+
+GPU（https://modal.com/pricing を 2026-12-03 に確かめた値。1 台あたり、CPU・メモリの分は別に上の単価で掛かる）:
+
+| GPU（`--gpu`） | 料金 | 1 時間あたり |
+| --- | --- | --- |
+| `T4` | $0.000150 / 秒 | 約 $0.54 |
+| `L4` | $0.000206 / 秒 | 約 $0.74 |
+| `A10G`（ページの表記は「A10」） | $0.000275 / 秒 | 約 $0.99 |
+
+- GPU のジョブの最大見積額 = `(timeout + 300 秒) × (cpu × CPU 単価 + memory × メモリ単価 + GPU 単価)`。終わったジョブの見積額・`budget`・`ls` の est$ も同じ式に GPU の分を足す（記録の `gpu` を使う）。例: `--gpu T4 --cpu 4 --memory 16 --timeout 2h` は最大約 $1.78、`--gpu A10G` で同じなら約 $2.72。
+- Volume の保存は $0.09 / GiB / 月だが、月 1 TiB まで無料（同じページ、2026-12-03）。`max_data_mb`（2 GB）の範囲では掛からないので、見積もりには入れない。
 
 ### GCP（E2 の Spot、asia-northeast1）
 
@@ -213,6 +264,17 @@ hc-remote run --cpu 0.25 --memory 0.5 --timeout 5m --out out -- 'mkdir -p out &&
 
 確かめること: 送る対象に資格情報が無いこと（送る対象は worktree で `git ls-files -co --exclude-standard` を実行すると見られる）、`enable_output` の表示がワーカーの出力に多すぎないこと、10 秒ごとの Volume の commit でログが流れること。
 
+### GPU とデータ（Issue #79、2026-12-03）
+
+```bash
+hc-remote run --gpu H100 -- true            # (d) → 終了コード 3「--gpu H100 が上限 allowed_gpus=[...] に無い」（確かめた）
+hc-remote data put <数 MB のディレクトリ> hc79-sample && hc-remote data ls   # (c) 置けた（3.0 MB / 上限 2048）
+hc-remote run --cpu 0.25 --memory 0.5 --timeout 5m --data hc79-sample -- 'md5sum /data/hc79-sample/blob.bin; touch /data/hc79-sample/w || echo readonly-ok'
+#                                            # (c) md5 が手元と一致、書き込みは失敗（読み取り専用）。30 秒、見積もり $0.0001（確かめた）
+hc-remote run --gpu T4 --cpu 2 --memory 8 --timeout 15m -- 'nvidia-smi; uv run --no-project --with torch python -c "import torch; print(torch.cuda.is_available())"'
+#                                            # (a)(b) Modal が支払い方法の未登録で拒んだ（上の「GPU とデータ」）。未実施
+```
+
 ### GCP（Spot VM）
 
 前提: [hc-remote-gcp.md](hc-remote-gcp.md) の「dev で使う」の 1〜4（鍵・`CLOUDSDK_CONFIG`・疎通）が済んでいること。admin では行わない（admin の gcloud はユーザー本人の資格情報なので）。最小の VM（`e2-custom-2-1024`、約 $0.05/時）を数分動かすだけで、1 円未満〜数円。
@@ -251,7 +313,9 @@ hc-remote run --backend gcp --cpu 0.25 --memory 0.5 --timeout 10m -- 'sleep 300'
 - billing report は反映が遅れることがあり、その分は `margin_usd` で吸収する。手元の見積もりは image の build・Volume の保存を含まない。
 - `run` を Ctrl-C しても（Claude Code の Bash の時間制限で止められても）遠隔のジョブは止まらない（`hc-remote cancel <id>`）。持ち帰りは `hc-remote wait <id>` で行う。起動の途中（launch から記録までの間）で止められると、記録に無いジョブが残りうる。
 - Modal のログは poll のたびに Volume からまるごと読む。ログがとても大きいジョブは、コマンドの側でファイルに書いて `--out` で持ち帰る。
-- GPU は扱わない（`Spec` と `launch` に足せる形にだけしてある）。
+- GPU の実機の確かめは未実施（Issue #79 の (a)(b) と、(e) の GPU の分）。理由: Modal が支払い方法の登録を求めた（2026-12-03 21:40 頃 JST、`modal.exception.InvalidError: Please add a payment method to use T4 GPU functions.`）。支払い方法を登録するかはユーザーが決める（監督役の判断 D-20261203-2142）。登録の後に確かめるまで、GPU の image で PyTorch が CUDA を使えるか、GPU の見積額が請求と合うかは分からない。
+- GPU は Modal の T4・L4・A10G の 1 台だけ（`limits.allowed_gpus`）。GCP・手元には GPU のジョブを回さない。1 ジョブは `max_timeout`（2 時間）までなので、それより長い学習はコマンドの側で区切り、途中の結果を `--out` で持ち帰る。
+- 置いたデータ（`hc-remote data`）は Modal の Volume に残り続ける。使い終わったら `hc-remote data rm <名前>` で消す。ジョブの記録とは結び付けていない。
 - GCP: 使用額は記録上の見積もりで、請求額ではない。料金表の東京の値は確かめていない（上の「GCP」）。budget のアラートが後ろ盾になる。
 - GCP: `run` を止めると VM ごと止まる（Modal と違い、`hc-remote wait` で続きを待てない）。長いジョブは Bash の `run_in_background` で実行する。
 - GCP: 手元が SIGKILL・電源断で落ちると、VM は `--max-run-duration` まで残る。VM を作ってから記録を書くまでの間に落ちると、その VM の分は記録上の使用額に入らない（最大で 1 ジョブの最大見積額）。

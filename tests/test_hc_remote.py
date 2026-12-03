@@ -43,8 +43,27 @@ class FakeVolume:
     def __init__(self, sdk, name):
         self.sdk = sdk
         self.name = name
-        self.root = sdk.volume_root
+        # ジョブの Volume は spawn が /vol の代わりに使う。データの Volume は別のディレクトリ
+        self.root = sdk.volume_root if name == "hc-remote" else Path(sdk.tmp) / f"vol-{name}"
+        self.root.mkdir(exist_ok=True)
         self.commits = 0
+        self.readonly = False
+
+    def read_only(self):
+        view = FakeVolume.__new__(FakeVolume)
+        view.__dict__.update(self.__dict__)
+        view.readonly = True
+        return view
+
+    def listdir(self, path, recursive=False):
+        base = self._path(path)
+        if not base.exists():
+            raise FakeNotFound(path)
+        found = base.rglob("*") if recursive else base.iterdir()
+        return [
+            types.SimpleNamespace(path=str(f.relative_to(self.root)), size=f.stat().st_size if f.is_file() else 0)
+            for f in sorted(found)
+        ]
 
     def _path(self, path):
         return self.root / str(path).lstrip("/")
@@ -59,6 +78,9 @@ class FakeVolume:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src, dest)
 
+            def put_directory(self, src, dst):
+                shutil.copytree(src, volume._path(dst))
+
         yield Batch()
 
     def read_file(self, path):
@@ -68,7 +90,15 @@ class FakeVolume:
         return iter([p.read_bytes()])
 
     def remove_file(self, path, recursive=False):
-        self._path(path).unlink()
+        p = self._path(path)
+        if not p.exists():
+            raise FakeNotFound(path)
+        if p.is_dir():
+            if not recursive:
+                raise IsADirectoryError(path)
+            shutil.rmtree(p)
+        else:
+            p.unlink()
 
     def commit(self):
         self.commits += 1
@@ -392,6 +422,19 @@ class ValuesTest(unittest.TestCase):
         self.assertAlmostEqual(backend.estimate_max_usd(spec), backend.estimate_usd(8, 32, 7200 + HC.GRACE_S))
         self.assertEqual(HC.LocalBackend(HC.DEFAULTS, Path("/tmp")).estimate_max_usd(spec), 0)
 
+    def test_estimate_adds_the_gpu_price(self):
+        backend = HC.ModalBackend(HC.load_config(Path("/nonexistent")), Path("/tmp"), sdk=object())
+        # 2026-12-03 の https://modal.com/pricing: T4 $0.000150/秒
+        self.assertAlmostEqual(
+            backend.estimate_usd(2, 4, 1000, "T4"), backend.estimate_usd(2, 4, 1000) + 1000 * 0.000150
+        )
+        spec = HC.Spec("x", [], 2, 4, 3600, gpu="A10G")
+        self.assertAlmostEqual(backend.estimate_max_usd(spec), (3600 + HC.GRACE_S) * (2 * 0.0000131 + 4 * 0.00000222 + 0.000275))
+        with self.assertRaises(HC.Unavailable):
+            backend.estimate_usd(2, 4, 10, "H100")
+        with self.assertRaises(HC.Unavailable):
+            HC.GcpBackend(HC.DEFAULTS, Path("/tmp")).estimate_usd(2, 4, 10, "T4")
+
 
 # ---------------------------------------------------------------- 送るファイルと秘密情報
 
@@ -437,6 +480,24 @@ class LimitsTest(Base):
             self.assertEqual(code, HC.EXIT_REFUSED, flags)
             self.assertIn("ユーザー確認が必要", err)
             self.assertIn(word, err)
+        self.assertEqual(self.records(), {})
+
+    def test_gpu_outside_the_allowed_list_is_refused(self):
+        code, _, err = self.run_cli("run", "--gpu", "H100", "--", "true")
+        self.assertEqual(code, HC.EXIT_REFUSED)
+        self.assertIn("ユーザー確認が必要", err)
+        self.assertIn("allowed_gpus", err)
+        self.write_config('[limits]\nallowed_gpus = ["L4"]\n')
+        code, _, err = self.run_cli("run", "--gpu", "t4", "--", "true")
+        self.assertEqual(code, HC.EXIT_REFUSED)
+        self.assertIn("--gpu T4", err)
+        self.assertEqual(self.records(), {})
+
+    def test_gpu_and_data_are_only_for_modal(self):
+        for flags in (["--backend", "local", "--gpu", "T4"], ["--backend", "gcp", "--data", "x"]):
+            code, _, err = self.run_cli("run", *flags, "--", "true")
+            self.assertEqual(code, HC.EXIT_USAGE, flags)
+            self.assertIn("Modal だけ", err)
         self.assertEqual(self.records(), {})
 
     def test_config_lowers_the_limits(self):
@@ -650,6 +711,128 @@ class ModalTest(Base):
         self.assertEqual(status["remaining_usd"], 20.5)
         code, out, _ = self.run_cli("budget", sdk=sdk)
         self.assertIn("残り: $20.50", out)
+
+    def test_gpu_job_runs_on_modal_with_the_gpu_and_counts_its_price(self):
+        sdk = self.sdk(report=[1.0])
+        code, out, err = self.run_cli("run", "--gpu", "t4", "--timeout", "10m", "--", "echo gpu-job", sdk=sdk)
+        self.assertEqual(code, 0, err)
+        self.assertIn("gpu-job", out)
+        ((options, _),) = sdk.spawned
+        self.assertEqual(options["gpu"], "T4")
+        self.assertNotIn(HC.DATA_MOUNT, options["volumes"])
+        (record,) = self.records().values()
+        self.assertEqual(record["gpu"], "T4")
+        backend = HC.ModalBackend(HC.DEFAULTS, self.state, sdk=sdk)
+        self.assertAlmostEqual(record["max_usd"], round(backend.estimate_usd(2, 4, 600 + HC.GRACE_S, "T4"), 4))
+        self.assertAlmostEqual(
+            record["est_usd"], round(backend.estimate_usd(2, 4, record["seconds"], "T4"), 4), places=4
+        )
+        self.assertGreater(record["est_usd"], round(backend.estimate_usd(2, 4, record["seconds"]), 4))
+        # 最大見積もりの行に GPU の分が入る
+        self.assertIn(f"このジョブの最大 ${record['max_usd']:.2f}", err)
+        code, out, _ = self.run_cli("ls", sdk=sdk)
+        self.assertIn(" T4 ", out)
+        code, out, _ = self.run_cli("budget", sdk=sdk)
+        self.assertIn("gpu=T4", out)
+        code, out, _ = self.run_cli("budget", "--json", sdk=sdk)
+        self.assertEqual(budget_of(json.loads(out), "modal")["jobs"][0]["gpu"], "T4")
+
+    def test_gpu_job_does_not_fall_back_to_gcp_or_local(self):
+        # 無料枠を超える → auto でも手元へ回さず、ユーザー確認が必要で止まる
+        sdk = self.sdk(report=[26.99])
+        code, _, err = self.run_cli("run", "--gpu", "T4", "--", "true", sdk=sdk)
+        self.assertEqual(code, HC.EXIT_REFUSED, err)
+        self.assertIn("無料枠を超える", err)
+        self.assertNotIn("手元", err)
+        self.assertEqual(self.records(), {})
+        # Modal を使えない → 理由を出して止まる
+        sdk.report = []
+        with mock.patch.object(HC.ModalBackend, "check_available", side_effect=HC.Unavailable("SDK が無い")):
+            code, _, err = self.run_cli("run", "--gpu", "T4", "--", "true", sdk=sdk)
+        self.assertEqual(code, HC.EXIT_USAGE, err)
+        self.assertIn("Modal を使えない", err)
+        self.assertIn("SDK が無い", err)
+        self.assertEqual(self.records(), {})
+
+    def test_gpu_job_rejected_by_modal_stops_with_the_reason(self):
+        # 実機の 2026-12-03: 支払い方法の無い workspace では GPU の Function の作成を InvalidError で拒む
+        sdk = self.sdk(report=[])
+        rejected = RuntimeError("Please add a payment method to use T4 GPU functions.")
+        with mock.patch.object(FakeFunction, "spawn", side_effect=rejected):
+            code, _, err = self.run_cli("run", "--gpu", "T4", "--", "true", sdk=sdk)
+        self.assertEqual(code, HC.EXIT_INFRA, err)
+        self.assertIn("payment method", err)
+        self.assertNotIn("手元", err)
+        self.assertEqual(self.records(), {})
+
+    def make_data(self, files):
+        src = self.tmp / "data-src"
+        for rel, body in files.items():
+            (src / rel).parent.mkdir(parents=True, exist_ok=True)
+            (src / rel).write_bytes(body)
+        return src
+
+    def test_data_put_ls_run_and_rm(self):
+        sdk = self.sdk(report=[])
+        src = self.make_data({"a.parquet": b"x" * 2048, "sub/b.txt": b"hello"})
+        code, out, err = self.run_cli("data", "put", str(src), "sample", sdk=sdk)
+        self.assertEqual(code, 0, err)
+        vol = sdk.volumes["hc-remote-data"]
+        self.assertEqual((vol.root / "sample" / "sub" / "b.txt").read_bytes(), b"hello")
+        code, out, _ = self.run_cli("data", "ls", sdk=sdk)
+        self.assertEqual(code, 0)
+        self.assertRegex(out, r"sample\s+0\.0 MB")
+        # 同じ名前は置き換える
+        (src / "a.parquet").unlink()
+        code, _, err = self.run_cli("data", "put", str(src), "sample", sdk=sdk)
+        self.assertEqual(code, 0, err)
+        self.assertFalse((vol.root / "sample" / "a.parquet").exists())
+        # ジョブには読み取り専用で /data に付く
+        code, _, err = self.run_cli("run", "--data", "sample", "--", "true", sdk=sdk)
+        self.assertEqual(code, 0, err)
+        ((options, _),) = sdk.spawned
+        self.assertTrue(options["volumes"][HC.DATA_MOUNT].readonly)
+        self.assertEqual(options["volumes"][HC.DATA_MOUNT].name, "hc-remote-data")
+        self.assertNotIn("gpu", options)
+        (record,) = self.records().values()
+        self.assertEqual(record["data"], ["sample"])
+        # 置いていない名前は起動しない
+        code, _, err = self.run_cli("run", "--data", "nope", "--", "true", sdk=sdk)
+        self.assertEqual(code, HC.EXIT_USAGE)
+        self.assertIn("nope", err)
+        self.assertEqual(len(sdk.spawned), 1)
+        code, out, _ = self.run_cli("data", "rm", "sample", sdk=sdk)
+        self.assertEqual(code, 0)
+        self.assertFalse((vol.root / "sample").exists())
+
+    def test_data_put_refuses_secrets_over_the_limit_and_bad_names(self):
+        sdk = self.sdk(report=[])
+        src = self.make_data({"ok.csv": b"1,2\n", "deep/.env": b"TOKEN=1\n"})
+        code, _, err = self.run_cli("data", "put", str(src), "d", sdk=sdk)
+        self.assertEqual(code, HC.EXIT_REFUSED)
+        self.assertIn("deep/.env", err)
+        (src / "deep" / ".env").unlink()
+        (src / "deep" / "k.txt").write_text(FAKE_KEY)
+        code, _, err = self.run_cli("data", "put", str(src), "d", sdk=sdk)
+        self.assertEqual(code, HC.EXIT_REFUSED)
+        self.assertIn("鍵・トークン", err)
+        (src / "deep" / "k.txt").unlink()
+        # 秘密の検査は Volume に触る前に止める
+        self.assertNotIn("hc-remote-data", sdk.volumes)
+        # 上限は置いてある他のデータと合わせて数える
+        self.write_config("[limits]\nmax_data_mb = 1\n")
+        (src / "big.bin").write_bytes(b"0" * 600 * 1024)
+        code, _, err = self.run_cli("data", "put", str(src), "first", sdk=sdk)
+        self.assertEqual(code, 0, err)
+        code, _, err = self.run_cli("data", "put", str(src), "second", sdk=sdk)
+        self.assertEqual(code, HC.EXIT_REFUSED)
+        self.assertIn("max_data_mb=1", err)
+        # 同じ名前の置き換えは、古い分を数えない
+        code, _, err = self.run_cli("data", "put", str(src), "first", sdk=sdk)
+        self.assertEqual(code, 0, err)
+        for bad in ("../x", ".hidden", "a/b", ""):
+            code, _, err = self.run_cli("data", "put", str(src), bad, sdk=sdk)
+            self.assertEqual(code, HC.EXIT_USAGE, bad)
 
     def test_modal_cancel_terminates_the_call(self):
         sdk = self.sdk(report=[])

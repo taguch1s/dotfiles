@@ -5,7 +5,9 @@
 # ///
 """重い処理を手元の git worktree から遠隔（Modal・GCP の Spot VM）へ回す。説明は docs/hc-remote.md。
 
-  hc-remote run [--backend auto|modal|gcp|local] [--cpu N] [--memory GB] [--timeout DUR] [--out PATH]... -- CMD...
+  hc-remote run [--backend auto|modal|gcp|local] [--cpu N] [--memory GB] [--timeout DUR] [--out PATH]...
+                [--gpu T4|L4|A10G] [--data NAME]... -- CMD...
+  hc-remote data put <DIR> <NAME> | data ls | data rm <NAME>
   hc-remote budget [--json]
   hc-remote ls [--json]
   hc-remote logs <id>
@@ -21,6 +23,8 @@
   課金のある backend は、起動前に今月の使用額 + このジョブの最大見積額が枠（Modal は無料枠 − 余裕、
   GCP は月の予算）に収まるかを確かめる。auto は modal → gcp の順に試し、どれにも収まらなければ手元で実行する。
 - 記録: ~/.local/share/hc-remote/jobs.jsonl（追記だけ）。ls・logs・wait・cancel はここにあるジョブだけを扱う。
+- GPU（--gpu）と置いたデータ（--data、Modal の Volume の /data/NAME に読み取り専用で見える）を使うジョブは
+  Modal だけで動かす。使える GPU の種類は limits.allowed_gpus、置く量は limits.max_data_mb で決める。
 - 環境変数: HC_REMOTE_CONFIG（設定の path）、HC_REMOTE_STATE_DIR（記録の置き場所）。
 
 backend は Backend の小さなインターフェース（見積もり・使用額・launch・poll・read_log・fetch_outputs・
@@ -48,7 +52,7 @@ import tarfile
 import threading
 import time
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
@@ -64,6 +68,9 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "max_timeout": "2h",
         "max_concurrent_jobs": 2,
         "max_upload_mb": 200,
+        # 監督役の仮定 D-20261203-2131: GPU は T4・L4・A10G まで。置くデータの合計の上限は 2048 MB
+        "allowed_gpus": ["T4", "L4", "A10G"],
+        "max_data_mb": 2048,
     },
     "defaults": {"backend": "auto", "cpu": 2, "memory_gb": 4, "timeout": "30m"},
     "budget": {
@@ -73,12 +80,17 @@ DEFAULTS: dict[str, dict[str, Any]] = {
     },
     "pricing": {
         # Modal Function の料金（https://modal.com/pricing を 2026-11-23 に確認）。Sandbox は約 3 倍なので使わない。
-        "modal": {"cpu_core_second_usd": 0.0000131, "memory_gib_second_usd": 0.00000222},
+        # GPU も同じページ（2026-12-03 に確認）。ページの「A10」が Modal の gpu="A10G"。
+        "modal": {
+            "cpu_core_second_usd": 0.0000131,
+            "memory_gib_second_usd": 0.00000222,
+            "gpu_second_usd": {"T4": 0.000150, "L4": 0.000206, "A10G": 0.000275},
+        },
         # E2 の Spot の料金。公式の価格ページで確かめられたのは us-central1（vCPU $0.01309/時、メモリ $0.001754/GiB/時、
         # 2026-11-23）だけで、東京の値はページに出なかったため、約 1.5 倍に切り上げた。fixed は boot disk と外部 IP の分。
         "gcp": {"vcpu_hour_usd": 0.02, "memory_gib_hour_usd": 0.0027, "fixed_hour_usd": 0.01},
     },
-    "modal": {"app": "hc-remote", "volume": "hc-remote", "python": "3.12", "uv": "0.11.25"},
+    "modal": {"app": "hc-remote", "volume": "hc-remote", "data_volume": "hc-remote-data", "python": "3.12", "uv": "0.11.25"},
     # docs/hc-remote-gcp.md の「gcp backend（#56）との約束」と同じ値
     "gcp": {
         "project": "first-impression-490413",
@@ -243,6 +255,8 @@ class Spec:
     cpu: float
     memory_gb: float
     timeout_s: int
+    gpu: str | None = None
+    data: list[str] = field(default_factory=list)
 
     def payload(self) -> dict[str, Any]:
         return {"cmd": self.cmd, "outs": self.outs, "timeout_s": self.timeout_s}
@@ -261,8 +275,19 @@ def check_limits(spec: Spec, limits: dict[str, Any]) -> None:
         reasons.append(
             f"--timeout {format_duration(spec.timeout_s)} が上限 max_timeout={limits['max_timeout']} を超える"
         )
+    if spec.gpu is not None and spec.gpu not in [str(g).upper() for g in limits["allowed_gpus"]]:
+        reasons.append(f"--gpu {spec.gpu} が上限 allowed_gpus={list(limits['allowed_gpus'])} に無い")
     if reasons:
         raise Refused("; ".join(reasons))
+
+
+DATA_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+def check_data_name(name: str) -> str:
+    if not DATA_NAME.fullmatch(name):
+        raise UsageError(f"データの名前は英数字・._- で、英数字で始めてください（64 文字まで）: {name!r}")
+    return name
 
 
 def check_outs(outs: list[str]) -> list[str]:
@@ -438,6 +463,7 @@ def execute_job(
 
 
 MOUNT = "/vol"
+DATA_MOUNT = "/data"  # hc-remote data put で置いたもの（[modal] data_volume）を読み取り専用で見せる
 
 
 def modal_entry(job_id: str, spec: dict[str, Any], volume_name: str, mount: str = MOUNT, work: str = "/work"):
@@ -504,14 +530,22 @@ class Backend:
         p = self.cfg["pricing"][self.name]
         return float(p["cpu_core_second_usd"]), float(p["memory_gib_second_usd"])
 
-    def estimate_usd(self, cpu: float, memory_gb: float, seconds: float) -> float:
+    def gpu_rate(self, gpu: str) -> float:
+        """GPU 1 台の 1 秒あたりの料金。GPU を扱わない backend・料金の無い種類は Unavailable。"""
+        rates = self.cfg["pricing"].get(self.name, {}).get("gpu_second_usd") if self.billable else None
+        if not rates or gpu not in rates:
+            raise Unavailable(f"{self.name} では GPU {gpu} を扱わない（[pricing.{self.name}.gpu_second_usd] に無い）")
+        return float(rates[gpu])
+
+    def estimate_usd(self, cpu: float, memory_gb: float, seconds: float, gpu: str | None = None) -> float:
         if not self.billable:
             return 0.0
         cpu_rate, mem_rate = self.rates()
-        return seconds * (cpu * cpu_rate + memory_gb * mem_rate)
+        gpu_rate = self.gpu_rate(gpu) if gpu else 0.0
+        return seconds * (cpu * cpu_rate + memory_gb * mem_rate + gpu_rate)
 
     def estimate_max_usd(self, spec: Spec) -> float:
-        return self.estimate_usd(spec.cpu, spec.memory_gb, spec.timeout_s + GRACE_S)
+        return self.estimate_usd(spec.cpu, spec.memory_gb, spec.timeout_s + GRACE_S, spec.gpu)
 
     def billed_seconds(self, record: dict[str, Any], result: dict[str, Any], now: datetime, final: bool) -> float:
         """終わったジョブの課金の秒数の見積もり。final は後始末（cleanup）まで済ませるとき。"""
@@ -655,6 +689,31 @@ class ModalBackend(Backend):
     def volume(self) -> Any:
         return self.sdk.Volume.from_name(self.opts["volume"], create_if_missing=True)
 
+    def data_volume(self) -> Any:
+        return self.sdk.Volume.from_name(self.opts["data_volume"], create_if_missing=True)
+
+    def data_sizes(self) -> dict[str, int]:
+        """置いたデータの名前ごとの大きさ（バイト）。"""
+        sizes: dict[str, int] = {}
+        for entry in self.data_volume().listdir("/", recursive=True):
+            parts = PurePosixPath(str(entry.path).lstrip("/")).parts
+            if not parts:
+                continue
+            sizes.setdefault(parts[0], 0)
+            if len(parts) > 1:
+                sizes[parts[0]] += int(getattr(entry, "size", 0) or 0)
+        return sizes
+
+    def data_put(self, src: Path, name: str) -> None:
+        volume = self.data_volume()
+        with contextlib.suppress(FileNotFoundError, self.sdk.exception.NotFoundError):
+            volume.remove_file(name, recursive=True)
+        with volume.batch_upload(force=True) as batch:
+            batch.put_directory(str(src), f"/{name}")
+
+    def data_rm(self, name: str) -> None:
+        self.data_volume().remove_file(name, recursive=True)
+
     def image(self) -> Any:
         return (
             self.sdk.Image.debian_slim(python_version=str(self.opts["python"]))
@@ -686,18 +745,28 @@ class ModalBackend(Backend):
             batch.put_file(str(bundle), f"/jobs/{job_id}/bundle.tar")
         app = sdk.App(self.opts["app"])
         memory_mib = int(round(spec.memory_gb * 1024))
+        volumes = {MOUNT: volume}
+        if spec.data:
+            volumes[DATA_MOUNT] = self.data_volume().read_only()
+        options: dict[str, Any] = {}
+        if spec.gpu:
+            options["gpu"] = spec.gpu
         fn = app.function(
             image=self.image(),
-            volumes={MOUNT: volume},
+            volumes=volumes,
             cpu=(float(spec.cpu), float(spec.cpu)),
             memory=(memory_mib, memory_mib),
             timeout=spec.timeout_s + GRACE_S,
             retries=0,
             serialized=True,
             name=f"job-{job_id}",
+            **options,
         )(modal_entry)
-        with sdk.enable_output(), app.run(detach=True):
-            call = fn.spawn(job_id, spec.payload(), self.opts["volume"])
+        try:
+            with sdk.enable_output(), app.run(detach=True):
+                call = fn.spawn(job_id, spec.payload(), self.opts["volume"])
+        except Exception as exc:  # 例: GPU に支払い方法が要る（InvalidError）。起動していないので課金は image の build だけ
+            raise Unavailable(f"Modal が起動を拒んだ: {type(exc).__name__}: {exc}") from exc
         with contextlib.suppress(FileNotFoundError):
             bundle.unlink()
         return {"app": self.opts["app"], "volume": self.opts["volume"], "call_id": str(call.object_id)}
@@ -858,7 +927,9 @@ class GcpBackend(Backend):
         )
         return min(options, key=lambda m: m.hour_usd)
 
-    def estimate_usd(self, cpu: float, memory_gb: float, seconds: float) -> float:
+    def estimate_usd(self, cpu: float, memory_gb: float, seconds: float, gpu: str | None = None) -> float:
+        if gpu:
+            raise Unavailable("gcp では GPU を扱わない")
         return self.machine(cpu, memory_gb).hour_usd * max(seconds, GCP_MIN_BILL_S) / 3600
 
     def max_run_s(self, spec: Spec) -> int:
@@ -1226,7 +1297,7 @@ def budget_status(ctx: Ctx, name: str) -> dict[str, Any]:
         "limit_text": limit_text,
         "remaining_usd": round(limit - used - reserved, 4),
         "jobs": [
-            {k: r.get(k) for k in ("id", "status", "exit_code", "cpu", "memory_gb", "seconds", "est_usd", "max_usd")}
+            {k: r.get(k) for k in ("id", "status", "exit_code", "cpu", "memory_gb", "gpu", "seconds", "est_usd", "max_usd")}
             for r in this_month
         ],
     }
@@ -1286,7 +1357,13 @@ def eligible(ctx: Ctx, names: list[str], spec: Spec, reasons: list[str]):
 def launch_first(
     ctx: Ctx, requested: str, spec: Spec, job_id: str, bundle: Path, nfiles: int, size: int
 ) -> tuple[Backend, float, dict[str, Any], str | None]:
-    """枠に収まる backend で起動する。auto でどの remote でも起動できなければ、手元（local）で実行する。"""
+    """枠に収まる backend で起動する。auto でどの remote でも起動できなければ、手元（local）で実行する。
+
+    GPU・置いたデータを使うジョブは Modal だけで動かし、Modal で起動できなければ止める（手元へ回さない）。
+    """
+    modal_only = bool(spec.gpu or spec.data)
+    if modal_only:
+        requested = "modal"
     names = AUTO_ORDER if requested == "auto" else [requested]
     reasons: list[str] = []
     for backend, max_usd in eligible(ctx, names, spec, reasons):
@@ -1300,6 +1377,9 @@ def launch_first(
             reasons.append(f"{backend.name}: {exc}")
             ctx.say(f"{backend.name} で起動できない。次を試す: {exc}")
     if requested != "auto":
+        if modal_only and any(not r.startswith("modal: " + ctx.backend("modal").budget_word) for r in reasons):
+            # 枠ではなく Modal が使えない（SDK・資格情報など）。上限ではないので usage と同じ扱い
+            raise Unavailable("GPU・--data のジョブは Modal だけで動かすが、Modal を使えない: " + "; ".join(reasons))
         raise Refused("; ".join(reasons))
     fallback = "; ".join(reasons)
     ctx.say(f"どの remote にも収まらないため、手元（local）で実行する: {fallback}")
@@ -1322,6 +1402,7 @@ def record_failed_launch(ctx: Ctx, backend: Backend, job_id: str, spec: Spec, ex
             "cmd": spec.cmd,
             "cpu": spec.cpu,
             "memory_gb": spec.memory_gb,
+            "gpu": spec.gpu,
             "timeout_s": spec.timeout_s,
             "est_usd": round(exc.spent_usd, 4),
             "error": str(exc),
@@ -1348,10 +1429,14 @@ def cmd_run(ctx: Ctx, args: argparse.Namespace, cwd: Path) -> int:
         cpu=float(args.cpu if args.cpu is not None else defaults["cpu"]),
         memory_gb=float(args.memory if args.memory is not None else defaults["memory_gb"]),
         timeout_s=parse_duration(args.timeout if args.timeout is not None else defaults["timeout"]),
+        gpu=args.gpu.upper() if args.gpu else None,
+        data=[check_data_name(d) for d in dict.fromkeys(args.data or [])],
     )
     requested = args.backend or defaults["backend"]
     if requested != "auto" and requested not in BACKENDS:
         raise UsageError(f"知らない backend: {requested}")
+    if (spec.gpu or spec.data) and requested not in ("auto", "modal"):
+        raise UsageError(f"--gpu・--data のジョブは Modal だけで動かす（--backend {requested} とは使えない）")
     root = git_root(cwd)
     files, skipped = list_files(root)
     found = find_secrets(root, files)
@@ -1363,6 +1448,12 @@ def cmd_run(ctx: Ctx, args: argparse.Namespace, cwd: Path) -> int:
     if skipped:
         ctx.say(f"ディレクトリ（submodule など）は送らない: {', '.join(skipped)}")
     check_limits(spec, limits)
+    if spec.data:
+        modal = ctx.backend("modal")
+        modal.check_available()
+        missing = [d for d in spec.data if d not in modal.data_sizes()]
+        if missing:
+            raise UsageError(f"--data の名前が置かれていない（hc-remote data ls で確かめる）: {', '.join(missing)}")
 
     job_id = new_job_id(ctx.now())
     job_dir = ctx.store.job_dir(job_id)
@@ -1398,6 +1489,10 @@ def cmd_run(ctx: Ctx, args: argparse.Namespace, cwd: Path) -> int:
                 "max_usd": round(max_usd, 4),
                 "handle": handle,
             }
+            if spec.gpu:
+                record["gpu"] = spec.gpu
+            if spec.data:
+                record["data"] = spec.data
             if fallback:
                 record["fallback_reason"] = fallback
             ctx.store.append(record)
@@ -1475,7 +1570,7 @@ def finish(ctx: Ctx, record: dict[str, Any], poll: Poll, *, fetch: bool) -> int:
     else:
         status = "done"
     seconds = backend.billed_seconds(record, result, ctx.now(), final=fetch)
-    est = backend.estimate_usd(float(record["cpu"]), float(record["memory_gb"]), seconds)
+    est = backend.estimate_usd(float(record["cpu"]), float(record["memory_gb"]), seconds, record.get("gpu"))
     event: dict[str, Any] = {
         "event": "finish",
         "id": record["id"],
@@ -1565,7 +1660,9 @@ def cmd_ls(ctx: Ctx, args: argparse.Namespace) -> int:
     if not records:
         ctx.out.write("hc-remote のジョブの記録はありません\n")
         return 0
-    ctx.out.write(f"{'id':<24} {'backend':<7} {'status':<9} {'exit':>4} {'cpu':>4} {'mem':>5} {'time':>7} {'est$':>8}  cmd\n")
+    ctx.out.write(
+        f"{'id':<24} {'backend':<7} {'status':<9} {'exit':>4} {'cpu':>4} {'mem':>5} {'gpu':<4} {'time':>7} {'est$':>8}  cmd\n"
+    )
     for r in records[-30:]:
         exit_code = "" if r.get("exit_code") is None else str(r["exit_code"])
         elapsed = format_duration(r["seconds"]) if r.get("seconds") is not None else ""
@@ -1574,7 +1671,7 @@ def cmd_ls(ctx: Ctx, args: argparse.Namespace) -> int:
         cmd = cmd if len(cmd) <= 50 else cmd[:47] + "..."
         ctx.out.write(
             f"{r['id']:<24} {r.get('backend', ''):<7} {r.get('status', ''):<9} {exit_code:>4} "
-            f"{r.get('cpu', 0):>4g} {r.get('memory_gb', 0):>5g} {elapsed:>7} {est:>8}  {cmd}\n"
+            f"{r.get('cpu', 0):>4g} {r.get('memory_gb', 0):>5g} {r.get('gpu') or '-':<4} {elapsed:>7} {est:>8}  {cmd}\n"
         )
     return 0
 
@@ -1600,7 +1697,68 @@ def cmd_budget(ctx: Ctx, args: argparse.Namespace) -> int:
         )
         for j in s["jobs"]:
             est = "" if j.get("est_usd") is None else f"${j['est_usd']:.4f}"
-            ctx.out.write(f"    {j['id']} {j.get('status')} cpu={j.get('cpu')} mem={j.get('memory_gb')}GB {est}\n")
+            gpu = f" gpu={j['gpu']}" if j.get("gpu") else ""
+            ctx.out.write(f"    {j['id']} {j.get('status')} cpu={j.get('cpu')} mem={j.get('memory_gb')}GB{gpu} {est}\n")
+    return 0
+
+
+def list_data_files(src: Path) -> list[str]:
+    """置くディレクトリの中のファイル（src からの相対 path）。symlink は送らない（中身が外を指しうる）。"""
+    files = []
+    for dirpath, dirnames, filenames in os.walk(src):
+        dirnames.sort()
+        for name in sorted(filenames):
+            path = Path(dirpath) / name
+            if path.is_symlink():
+                raise UsageError(f"symlink は置かない（実体をコピーしてから置く）: {path}")
+            files.append(str(path.relative_to(src)))
+    return files
+
+
+def cmd_data(ctx: Ctx, args: argparse.Namespace) -> int:
+    """git に無いデータを Modal の Volume（[modal] data_volume）に置く。ジョブからは /data/<名前> で読む。"""
+    modal = ctx.backend("modal")
+    if args.data_command == "put":
+        src = Path(args.dir).expanduser().resolve()
+        name = check_data_name(args.name)
+        if not src.is_dir():
+            raise UsageError(f"置くのはディレクトリにしてください: {args.dir}")
+        files = list_data_files(src)
+        if not files:
+            raise UsageError(f"ディレクトリが空: {src}")
+        found = find_secrets(src, files)
+        if found:
+            raise Refused("秘密情報らしいファイルがあるため置きません（取り除いてから置く）: " + ", ".join(found))
+        size = sum((src / rel).stat().st_size for rel in files)
+        modal.check_available()
+        others = sum(v for k, v in modal.data_sizes().items() if k != name)
+        limit_mb = ctx.cfg["limits"]["max_data_mb"]
+        if size + others > float(limit_mb) * 1024 * 1024:
+            raise Refused(
+                f"置く量 {size / 1024 / 1024:.1f} MB + 置いてある他のデータ {others / 1024 / 1024:.1f} MB が"
+                f"上限 max_data_mb={limit_mb} を超える"
+            )
+        ctx.say(f"{src} を {name} として置く（{len(files)} ファイル、{size / 1024 / 1024:.1f} MB）")
+        modal.data_put(src, name)
+        ctx.out.write(f"置いた: {name}（ジョブでは hc-remote run --data {name} で /data/{name} に見える）\n")
+        return 0
+    if args.data_command == "ls":
+        modal.check_available()
+        sizes = modal.data_sizes()
+        if not sizes:
+            ctx.out.write("置いたデータはありません\n")
+        for name, size in sorted(sizes.items()):
+            ctx.out.write(f"{name:<32} {size / 1024 / 1024:>10.1f} MB\n")
+        total = sum(sizes.values())
+        limit_mb = ctx.cfg["limits"]["max_data_mb"]
+        ctx.out.write(f"合計 {total / 1024 / 1024:.1f} MB / 上限 max_data_mb={limit_mb}\n")
+        return 0
+    name = check_data_name(args.name)
+    modal.check_available()
+    if name not in modal.data_sizes():
+        raise UsageError(f"置かれていない: {name}")
+    modal.data_rm(name)
+    ctx.out.write(f"消した: {name}\n")
     return 0
 
 
@@ -1666,6 +1824,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--memory", type=float, help="GiB")
     run.add_argument("--timeout", help="例: 30m、2h")
     run.add_argument("--out", action="append", help="持ち帰る path（worktree からの相対）。何度でも書ける")
+    run.add_argument("--gpu", help="GPU の種類（limits.allowed_gpus。例: T4）。Modal だけで動かす")
+    run.add_argument("--data", action="append", help="hc-remote data put で置いた名前。/data/<名前> で読める。Modal だけで動かす")
     run.add_argument("cmd", nargs=argparse.REMAINDER)
     budget = sub.add_parser("budget", help="今月の使用額と枠（Modal の無料枠・GCP の予算）の残り")
     budget.add_argument("--json", action="store_true")
@@ -1674,6 +1834,14 @@ def build_parser() -> argparse.ArgumentParser:
     for name, text in (("logs", "ジョブのログ"), ("wait", "ジョブを待ってログと --out を持ち帰る"), ("cancel", "ジョブを止める")):
         p = sub.add_parser(name, help=text)
         p.add_argument("id")
+    data = sub.add_parser("data", help="git に無いデータを Modal の Volume に置く・見る・消す")
+    data_sub = data.add_subparsers(dest="data_command", required=True)
+    put = data_sub.add_parser("put", help="手元のディレクトリを名前を付けて置く（同じ名前は置き換える）")
+    put.add_argument("dir")
+    put.add_argument("name")
+    data_sub.add_parser("ls", help="置いたデータと大きさ")
+    rm = data_sub.add_parser("rm", help="置いたデータを消す")
+    rm.add_argument("name")
     gc = sub.add_parser("gc", help="残った GCP の VM（ラベル hc-remote=1）のうち、終わったもの・期限切れを消す")
     gc.add_argument("--dry-run", action="store_true", help="消さずに表示だけする")
     return parser
@@ -1702,7 +1870,7 @@ def main(
         ctx = Ctx(load_config(), Store(state_dir()), sdk, out, err, now)
         if args.command == "run":
             return cmd_run(ctx, args, cwd or Path.cwd())
-        return {"budget": cmd_budget, "ls": cmd_ls, "logs": cmd_logs, "wait": cmd_wait, "cancel": cmd_cancel, "gc": cmd_gc}[
+        return {"budget": cmd_budget, "ls": cmd_ls, "data": cmd_data, "logs": cmd_logs, "wait": cmd_wait, "cancel": cmd_cancel, "gc": cmd_gc}[
             args.command
         ](ctx, args)
     except Refused as exc:

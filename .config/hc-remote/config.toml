@@ -7,6 +7,9 @@ max_memory_gb = 32        # 1 ジョブのメモリ（GiB）
 max_timeout = "2h"        # 1 ジョブの時間
 max_concurrent_jobs = 2   # 同時に動かすジョブ数（hc-remote が起動したもの）
 max_upload_mb = 200       # 送る tar.gz の大きさ
+# 監督役の仮定 D-20261203-2131: GPU は T4・L4・A10G まで（--gpu。Modal だけで動かす）
+allowed_gpus = ["T4", "L4", "A10G"]
+max_data_mb = 2048        # hc-remote data put で Modal の Volume に置くデータの合計
 
 [defaults]
 backend = "auto"          # auto は modal（無料枠内）→ gcp（予算内）→ local（手元）の順
@@ -29,6 +32,13 @@ usd_jpy = 170
 cpu_core_second_usd = 0.0000131
 memory_gib_second_usd = 0.00000222
 
+# GPU 1 台の 1 秒あたり（同じページを 2026-12-03 に確認）。ページの「A10」が Modal の gpu="A10G"。
+# Volume の保存は $0.09/GiB/月だが月 1 TiB まで無料なので、max_data_mb の範囲では見積もりに入れない。
+[pricing.modal.gpu_second_usd]
+T4 = 0.000150
+L4 = 0.000206
+A10G = 0.000275
+
 # GCP の E2 の Spot の 1 時間あたりの料金（USD）。公式の価格ページ（https://cloud.google.com/spot-vms/pricing、
 # 2026-11-23）で確かめられたのは us-central1 の vCPU $0.01309・メモリ $0.001754/GiB だけで、東京（asia-northeast1）の
 # 値はページに出なかった。東京の割高と日々の変動の分として約 1.5 倍に切り上げている。fixed は boot disk と外部 IP の分。
@@ -40,6 +50,7 @@ fixed_hour_usd = 0.01
 [modal]
 app = "hc-remote"
 volume = "hc-remote"
+data_volume = "hc-remote-data"   # hc-remote data put の置き場。ジョブからは /data に読み取り専用で見える
 python = "3.12"
 uv = "0.11.25"
 
