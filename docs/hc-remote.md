@@ -162,7 +162,7 @@ https://modal.com/pricing を 2026-11-23 に確かめた値（Function、物理�
 
 - Starter プランの無料クレジットは月 $30。最小は 0.125 コア・128 MiB。リージョンの指定は 1.15〜1.75 倍、非プリエンプティブは 3 倍（hc-remote はどちらも指定しない）。
 - 1 ジョブの最大見積額 = `(timeout + 300 秒) × (cpu × CPU 単価 + memory × メモリ単価)`。例: 既定（2 コア・4 GiB・30 分）は約 $0.07、上限いっぱい（8 コア・32 GiB・2 時間）は約 $1.32。
-- 終わったジョブの見積額 = `(コンテナで測った時間 + 30 秒) × 同じ単価`。image の build、Volume の保存などは入らない（余裕で吸収する）。
+- 終わったジョブの見積額 = `(コンテナで測った時間 + 30 秒) × 同じ単価`。コンテナが起動し直されたジョブは、失われた回の時間と起動の 30 秒も足す（下の「起動し直し」）。image の build、Volume の保存などは入らない（余裕で吸収する）。
 - 料金が変わったら `pricing.modal` と `DEFAULTS`（スクリプト）、この表を一緒に直す（テストが設定ファイルと `DEFAULTS` の一致を確かめる）。
 
 GPU（https://modal.com/pricing を 2026-12-03 に確かめた値。1 台あたり、CPU・メモリの分は別に上の単価で掛かる）:
@@ -203,7 +203,8 @@ GPU（https://modal.com/pricing を 2026-12-03 に確かめた値。1 台あた�
 
 - 今月の使用額: UTC の月初から今までの `modal.Workspace.from_context().billing.report(start=…, end=…, resolution="h")` の `cost` の合計。`resolution="d"` だと途中の区間（今日）がまるごと抜けるので時間単位にする。`mlbot-remote` など hc-remote 以外の Modal の使用分も入るので、同じ枠で数えられる。
 - report を取れないとき（資格情報が無い、プランで使えないなど）は、手元の記録（`jobs.jsonl` の今月の hc-remote の modal のジョブの見積額）を使い、どちらを使ったかと取れなかった理由を出す。この見積もりには hc-remote 以外の使用分が入らない。
-- 実行中のジョブは最大見積額で数える（report に一部が入っていても二重に数える側に倒す）。
+- 実行中のジョブは最大見積額で数える（report に一部が入っていても二重に数える側に倒す）。起動し直しがあれば、失われた回の分を足す。
+- 起動し直し: Modal は preemption（https://modal.com/docs/guide/preemption）でコンテナを止め、同じ入力で最初からやり直す（`retries=0` でも起きた。GPU のジョブは preemption を外せない）。コンテナは回ごとの開始と最後に生きていた時刻（10 秒ごと）を Volume の `jobs/<id>/attempts.json` に残し、終了の記録の `seconds`・`est_usd` は全部の回の合計になる（`restarts`・`lost_seconds` も記録する）。起動前の最大見積額は 1 回分なので、起動し直しがあると超えることがある。
 - 収まらなければ Modal では起動しない。`auto` なら次の backend（gcp）を試す。
 - GCP は請求額を API で取らない（#56 の Non-goal）。今月の使用額は手元の記録（`jobs.jsonl` の今月の gcp のジョブの見積額。起動に失敗するまでに VM が動いた分も `launch_failed` として入る）。円の予算を USD の見積もりと比べるため、`usd_jpy` で換算する。表示には円も添える。
 - 予算を超えるなら GCP では起動しない。`auto` なら手元で実行する。

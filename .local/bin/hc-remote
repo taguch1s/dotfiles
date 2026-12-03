@@ -378,6 +378,7 @@ def execute_job(
     on_tick: Callable[[], None] | None = None,
     tick_s: float = 10.0,
     stop: threading.Event | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """bundle を work に展開して `bash -lc cmd` を動かし、outs を out_tar に詰め、result を書く。
 
@@ -456,6 +457,7 @@ def execute_job(
         "cancelled": cancelled,
         "missing_outs": missing,
         "seconds": round(ended - started, 3),
+        **(extra or {}),
     }
     tmp = _Path(str(result_path) + ".tmp")
     tmp.write_text(_json.dumps(result))
@@ -470,13 +472,36 @@ DATA_MOUNT = "/data"  # hc-remote data put で置いたもの（[modal] data_vol
 
 
 def modal_entry(job_id: str, spec: dict[str, Any], volume_name: str, mount: str = MOUNT, work: str = "/work"):
-    """Modal の Function の本体（コンテナの中）。ログと結果は Volume に置き、定期的に commit する。"""
+    """Modal の Function の本体（コンテナの中）。ログと結果は Volume に置き、定期的に commit する。
+
+    Modal は preemption などでコンテナを起動し直し、retries=0 でも同じ入力で最初からやり直す。失われた回も
+    課金されるので、回ごとの開始と最後に生きていた時刻を attempts.json に残し、result に足し込む。
+    """
+    import json as _json
+    import time as _time
+    from pathlib import Path as _Path
+
     import modal
 
     volume = modal.Volume.from_name(volume_name)
     d = f"{mount}/jobs/{job_id}"
+    path = _Path(f"{d}/attempts.json")
+    attempts = _json.loads(path.read_text()) if path.exists() else []
+    lost = {"restarts": len(attempts), "lost_seconds": round(sum(a["seen"] - a["start"] for a in attempts), 3)}
+    now = _time.time()
+    attempts.append({"start": now, "seen": now})
+
+    def beat() -> None:
+        attempts[-1]["seen"] = _time.time()
+        tmp = _Path(f"{path}.tmp")
+        tmp.write_text(_json.dumps(attempts))
+        tmp.replace(path)
+        volume.commit()
+
+    beat()
     return execute_job(
-        f"{d}/bundle.tar", work, f"{d}/log", f"{d}/out.tar", f"{d}/result.json", spec, on_tick=volume.commit
+        f"{d}/bundle.tar", work, f"{d}/log", f"{d}/out.tar", f"{d}/result.json", spec,
+        on_tick=beat, extra=lost if lost["restarts"] else None,
     )
 
 
@@ -551,9 +576,13 @@ class Backend:
         return self.estimate_usd(spec.cpu, spec.memory_gb, spec.timeout_s + GRACE_S, spec.gpu)
 
     def billed_seconds(self, record: dict[str, Any], result: dict[str, Any], now: datetime, final: bool) -> float:
-        """終わったジョブの課金の秒数の見積もり。final は後始末（cleanup）まで済ませるとき。"""
+        """終わったジョブの課金の秒数の見積もり。final は後始末（cleanup）まで済ませるとき。
+
+        コンテナが起動し直されたジョブは、失われた回の時間と起動の分も数える。
+        """
         if "seconds" in result:
-            return float(result["seconds"]) + (STARTUP_S if self.billable else 0)
+            seconds = float(result["seconds"]) + float(result.get("lost_seconds", 0))
+            return seconds + (STARTUP_S * (1 + int(result.get("restarts", 0))) if self.billable else 0)
         return (now - datetime.fromisoformat(record["created_at"])).total_seconds()
 
     def budget_limit(self) -> tuple[float, dict[str, Any], str]:
@@ -561,6 +590,10 @@ class Backend:
         limit = float(budget["free_credit_usd"]) - float(budget["margin_usd"])
         info = {"free_credit_usd": float(budget["free_credit_usd"]), "margin_usd": float(budget["margin_usd"])}
         return limit, info, f"無料枠 ${info['free_credit_usd']:.2f} − 余裕 ${info['margin_usd']:.2f}"
+
+    def lost_usd(self, record: dict[str, Any]) -> float:
+        """実行中のジョブが、起動し直しで失った分の見積額（最大見積額に足して予約する）。"""
+        return 0.0
 
     def check_available(self) -> None:
         pass
@@ -781,6 +814,18 @@ class ModalBackend(Backend):
             return b"".join(volume.read_file(f"jobs/{record['id']}/{name}"))
         except (FileNotFoundError, self.sdk.exception.NotFoundError):
             return None
+
+    def lost_usd(self, record: dict[str, Any]) -> float:
+        try:
+            attempts = json.loads(self._read(record, "attempts.json") or b"[]")
+        except Exception as exc:
+            self.say(f"{record['id']} の起動し直しを確かめられない: {type(exc).__name__}: {exc}")
+            return 0.0
+        lost = attempts[:-1]  # 最後の回は max_usd に入っている
+        if not lost:
+            return 0.0
+        seconds = sum(a["seen"] - a["start"] + STARTUP_S for a in lost)
+        return self.estimate_usd(float(record["cpu"]), float(record["memory_gb"]), seconds, record.get("gpu"))
 
     def poll(self, record: dict[str, Any]) -> Poll:
         exc_mod = self.sdk.exception
@@ -1287,7 +1332,9 @@ def budget_status(ctx: Ctx, name: str) -> dict[str, Any]:
         used = sum(float(r.get("est_usd") or 0) for r in this_month if r.get("status") != "running")
         source = "local"
         note = str(exc)
-    reserved = sum(float(r.get("max_usd") or 0) for r in records if r.get("status") == "running")
+    reserved = sum(
+        float(r.get("max_usd") or 0) + backend.lost_usd(r) for r in records if r.get("status") == "running"
+    )
     limit, info, limit_text = backend.budget_limit()
     return {
         "backend": name,
@@ -1584,6 +1631,13 @@ def finish(ctx: Ctx, record: dict[str, Any], poll: Poll, *, fetch: bool) -> int:
         "seconds": round(seconds, 1),
         "est_usd": round(est, 4),
     }
+    if result.get("restarts"):
+        event["restarts"] = result["restarts"]
+        event["lost_seconds"] = result["lost_seconds"]
+        ctx.say(
+            f"{record['id']}: コンテナが {result['restarts']} 回起動し直された"
+            f"（失った {format_duration(result['lost_seconds'])} も時間と見積額に数える）"
+        )
     if poll.error:
         event["error"] = poll.error
         ctx.say(f"{record['id']}: {poll.error}")
