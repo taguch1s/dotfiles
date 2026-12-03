@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import tomllib
@@ -584,6 +585,52 @@ class LocalRunTest(Base):
         self.assertIn("no-ignored", out)
         code, out, _ = self.run_cli("ls")
         self.assertIn(record["id"], out)
+
+    def test_out_through_a_symlinked_parent_directory(self):
+        shared = self.tmp / "shared-runs"
+        shared.mkdir()
+        (self.repo / ".gitignore").write_text("ignored.txt\nruns\n")
+        (self.repo / "runs").symlink_to(shared)
+        cmd = "mkdir -p runs/issue_1 && echo result > runs/issue_1/res.txt && ln runs/issue_1/res.txt runs/issue_1/hard.txt"
+        code, _, err = self.run_cli("run", "--backend", "local", "--out", "runs/issue_1", "--", cmd)
+        self.assertEqual(code, 0, err)
+        self.assertEqual((shared / "issue_1" / "res.txt").read_text(), "result\n", err)
+        self.assertEqual((shared / "issue_1" / "hard.txt").read_text(), "result\n", err)
+        self.assertTrue((self.repo / "runs").is_symlink())
+        (record,) = self.records().values()
+        self.assertNotIn("error", record)
+
+    def test_extract_outs_rejects_members_that_escape(self):
+        shared = self.tmp / "shared-runs"
+        shared.mkdir()
+        (self.repo / "runs").symlink_to(shared)
+        outside = self.tmp / "outside"
+        outside.mkdir()
+
+        def member(name, kind=tarfile.REGTYPE, linkname=""):
+            info = tarfile.TarInfo(name)
+            info.type, info.linkname = kind, linkname
+            return info
+
+        cases = {
+            "dotdot": [member("runs/a/../../escaped")],
+            "dotdot-from-root": [member("../escaped")],
+            "symlink-out": [member("runs/a/l", tarfile.SYMTYPE, str(outside)), member("runs/a/l/escaped")],
+            "symlink-relative": [member("runs/a/l", tarfile.SYMTYPE, "../../outside")],
+            "hardlink-out": [member("runs/a/h", tarfile.LNKTYPE, "tracked.txt")],
+            "not-under-the-link": [member("other", tarfile.SYMTYPE, str(outside)), member("other/escaped")],
+        }
+        for label, members in cases.items():
+            with self.subTest(label):
+                path = self.tmp / f"{label}.tar"
+                with tarfile.open(path, "w") as tar:
+                    for info in members:
+                        tar.addfile(info)
+                with self.assertRaises(tarfile.TarError):
+                    HC.extract_outs(path, self.repo, ["runs/a"])
+                self.assertFalse((self.tmp / "escaped").exists())
+                self.assertFalse((shared / "escaped").exists())
+                self.assertFalse((outside / "escaped").exists())
 
     def test_multiple_words_are_quoted(self):
         code, out, err = self.run_cli("run", "--backend", "local", "--", "printf", "%s|", "a b", "c")

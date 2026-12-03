@@ -1608,6 +1608,37 @@ def abort(ctx: Ctx, record: dict[str, Any], why: str, *, cancelled: bool) -> Non
     finish(ctx, record, Poll(True, error=why), fetch=True)
 
 
+def extract_outs(tar_path: Path, root: str | Path, outs: list[str]) -> None:
+    """持ち帰った tar を worktree に展開する。
+
+    --out の親が手元の symlink（worktree の runs が別の場所を指すなど）なら、その実体を展開先にする。
+    たどる symlink は手元にあるものだけで、tar の中身はどの展開先でもその外に出られない（filter="data"）。
+    """
+    root = Path(root).resolve()
+    groups: dict[Path, list[tarfile.TarInfo]] = {}
+    with tarfile.open(tar_path) as tar:
+        for member in tar.getmembers():
+            dest = root
+            out = next((o for o in outs if member.name == o or member.name.startswith(f"{o}/")), None)
+            if out is not None:
+                parent = PurePosixPath(out).parent
+                real = (root / parent).resolve()
+                if real != root / parent:
+                    prefix = f"{parent}/"
+                    name, linkname = member.name.removeprefix(prefix), member.linkname
+                    if member.islnk():  # hard link の指す先は tar の中の名前なので、同じだけ縮める
+                        if not linkname.startswith(prefix):
+                            raise tarfile.TarError(f"--out の外を指す hard link: {member.name} -> {linkname}")
+                        linkname = linkname.removeprefix(prefix)
+                    if ".." in PurePosixPath(name).parts or (member.islnk() and ".." in PurePosixPath(linkname).parts):
+                        raise tarfile.TarError(f"展開先の外に出る path: {member.name}")
+                    dest, member = real, member.replace(name=name, linkname=linkname, deep=False)
+            groups.setdefault(dest, []).append(member)
+        for dest, members in groups.items():
+            dest.mkdir(parents=True, exist_ok=True)
+            tar.extractall(dest, members=members, filter="data")
+
+
 def finish(ctx: Ctx, record: dict[str, Any], poll: Poll, *, fetch: bool) -> int:
     backend = ctx.backend(record["backend"])
     result = poll.result or {}
@@ -1646,8 +1677,7 @@ def finish(ctx: Ctx, record: dict[str, Any], poll: Poll, *, fetch: bool) -> int:
         tmp.parent.mkdir(parents=True, exist_ok=True)
         if backend.fetch_outputs(record, tmp):
             try:
-                with tarfile.open(tmp) as tar:
-                    tar.extractall(record["root"], filter="data")
+                extract_outs(tmp, record["root"], record["outs"])
             except (tarfile.TarError, OSError) as exc:
                 event["error"] = f"--out を展開できない（{tmp} に残した）: {exc}"
                 ctx.say(event["error"])
