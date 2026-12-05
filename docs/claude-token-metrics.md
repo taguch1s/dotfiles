@@ -8,6 +8,7 @@ claude-token-metrics report --since 2026-11-14          # 記録済みセッシ�
 claude-token-metrics report --json                      # 同じ内容を JSON の配列で
 claude-token-metrics waste <transcript.jsonl>           # 無駄の検出結果をルール別の表で（下の「無駄の検出」）
 claude-token-metrics report --by task --since 2026-11-22 # タスク（Issue）ごとの表（下の「タスク単位の集計」）
+claude-token-metrics report --by effort --since 2026-12-05 # ワーカーの effort ごとの比べる表（下の「effort ごとの比べる表」）
 claude-token-metrics rescan --since 2026-11-14          # transcript を集計し直して記録に追記する
 ```
 
@@ -39,7 +40,11 @@ claude-token-metrics rescan --since 2026-11-14          # transcript を集計�
   - `L1`：`requests`、`context`（`mean`、`max`、`last`、`deciles`）、`rent_rate`（家賃率 = cache 読み込みの重み付きコスト ÷ 総コスト）、`reread_ratio`（再読倍率 = cache 読み込み ÷ (input + cache 作成)）、`drops`（文脈が半分未満かつ 1000 トークン以上減った位置）、`compact_boundaries`
   - `L2`：`window_bytes`、`min_bytes`、`low_threshold`、`tool_results`、`raw_bytes`、`novel_bytes`、`new_info_rate`、`by_tool`、`low_new_info`（新情報率 5% 未満の呼び出しを `Bash:<先頭語>` またはツール名でまとめた一覧）
   - `by_model`：モデルごとの `requests`、`tokens`、`weighted_cost`
+  - `by_effort`：effort（`low`〜`max`）ごとの `requests`、`tokens`、`weighted_cost`（`by_model` と同じ形。#53）。effort の取れないリクエストは入れないので、取れない transcript では `{}`
 - `total`：3 つの scope を合わせた `requests`、`tokens`、`weighted_cost`、`rent_rate`、`reread_ratio`、`tool_results`、`raw_bytes`、`novel_bytes`、`new_info_rate`、`low_new_info`
+- `effort`：`{"value": <本体の値>, "counts": {<値>: <件数>}, "missing": <件数>}`。`value` は本体（main）のリクエストで最も多い値（同数なら先に出た値。本体に値が無ければ `null`）。`counts` と `missing` は 3 つの scope のすべてのリクエスト。
+
+リクエストごとの effort は、assistant 行の最上位の `effort`、無ければ同じファイルで直前に出た `api-request` 行の `params.output_config.effort` から取る（どちらも Claude Code の公開されていない項目。Claude Code 2.1.337 で確認）。版で消えると `missing` が増え、`versions` で版が分かる。
 
 文脈サイズは 1 リクエストの `input + cache 作成 + cache 読み込み`。assistant 行は `requestId` で重複を除き、同じリクエストは後の行の usage を使う。
 
@@ -231,6 +236,7 @@ claude-token-metrics waste --waste-config ./waste.json --weights cache_read=0.1 
 | `git.branch_source` | `git` / `transcript` / `null` |
 | `hc.terminal` | `HC_TERMINAL_ID` |
 | `hc.role` | `HC_CLAUDE_ROLE`（`hc-claude` が `supervisor` / `worker` を export する） |
+| `hc.labels` | `hc get <hc.terminal> --json` の `labels`（`role`・`model`・`effort`・`route`・`handoffs` など、監督役が起動時に付けた物。#53）。transcript の集計より先に 5 秒の時間制限で問い合わせる（`resume-worker` が前のワーカーの terminal を消すため）。hc が無い・失敗・時間切れなら `null`。テストでは `CLAUDE_TOKEN_METRICS_HC` で偽の `hc` を指す |
 | `ctx_budget` | `CLAUDE_CTX_GUARD_TOKENS`（`context_bloat` の予算にも使う） |
 
 `cwd` は hook の入力、無ければ transcript の本体の行で最も多い `cwd`。git が無い、`cwd` が無い（worktree を消した後など）ときは `null` にして記録は続ける。
@@ -264,11 +270,26 @@ claude-token-metrics report --by task [--since 2026-11-22] [--json]
 | `waste_share` | `waste.total.weighted_cost` の合計 ÷ タスクの `weighted_cost`。`waste` の無い記録だけなら `-` |
 | `waste_top` | ルール別の重み付きコストの合計が大きい順に 3 件（0 は出さない） |
 | `context_max`、`models` | 本体の文脈の最大、使ったモデルの一覧 |
+| `effort` | セッションの `effort.value` を重複なく `,` で結んだ物（#53）。`effort` の無い古い記録だけなら `-`（`null`） |
+| `efforts`、`output`、`thinking`、`tokens`、`labels` | JSON だけ: `effort.value` ごとのセッション数、全 scope の出力・thinking・トークンの種類ごとの合計、`hc.labels` のキーごとの値の一覧 |
 | `config_hashes` | 記録に含まれる `waste.config_hash` の一覧。2 つ以上なら表の `waste` 列に `*` を付け、stderr に注意を出す（閾値が違う記録を比べている） |
 | `sessions_without_waste` | `waste` の無い（#46 より前の）記録の数。`waste_share` の分母には入るので、0 でなければ低めに出る |
 | `started_at`、`session_ids` | 最初のセッションの開始時刻、セッションの一覧（JSON だけ） |
 
 比較は割合（`waste_share`、`restart_ratio`、`subagent_cost_share`）と、Issue 1 件あたりの `weighted_cost` で行う。
+
+### effort ごとの比べる表（report --by effort、#53）
+
+```bash
+claude-token-metrics report --by effort [--since 2026-12-05] [--weights cache_read=0.025] [--label KEY]... [--json]
+```
+
+ワーカーの effort を変える試行（手順は [effort-trial.md](effort-trial.md)）のための表。
+
+- ワーカーのセッション（`hc.role` = `worker`）だけを `report --by task` と同じ規則でタスクにまとめ、Issue の行（`<repo>#<番号>`）だけを出す。同じタスクのワーカー以外のセッション（手で開いたものなど）は数に入れず、`other_sess`（`other_sessions`）に件数だけ出す。
+- 「Issue ごと」: `effort`、`models`、ラベル（既定 `route`。`--label` を付けるとその一覧に替わる）、`sess`、`resumed`、`req`、`cost`、`output`、`thinking`、`subagent`、`other_sess`。
+- `cost` は記録の時の重みではなく、タスクのトークンの合計に 1 組の重み（既定値 < `weights.json` < `--weights`）を掛けて出し直す。どの行・組にも同じ重み。
+- 「組ごと」: effort・モデル・ラベルの値の組ごとに、Issue 数と Issue 1 件あたりの平均 / 中央値。合計は `--json` の `sum`。effort が混ざった（`efforts` が 2 つ以上の）Issue と effort が分からない Issue は組に入れず、行の task に `*` を付ける（`--json` では `grouped: false`、一覧は `excluded`）。
 
 ### `rescan`
 

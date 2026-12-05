@@ -81,7 +81,7 @@ supervisor（dev、role=supervisor、親なし）
 
 | ファイル | 内容 |
 | --- | --- |
-| [hc-claude](../.local/bin/hc-claude) | 監督役・ワーカーの起動ラッパー。`/etc/dotfiles-role` が `dev` のときだけ `claude --model <fable|opus|sonnet> --effort <high|medium> --permission-mode bypassPermissions --settings session-settings.json --append-system-prompt-file <role>-prompt.md` を exec し（effort は監督役 high・ワーカー medium。モデルは、監督役の既定が fable で `hc-claude supervisor --model opus` で opus、ワーカーの既定が opus で `hc-claude worker --model sonnet` で sonnet を選べる。下記「監督役のモデル」「ワーカーのモデル」）、それ以外（admin）では起動を拒否する。文脈予算の閾値 `CLAUDE_CTX_GUARD_TOKENS` を役割ごとに渡す（下記「文脈予算とトークン記録」） |
+| [hc-claude](../.local/bin/hc-claude) | 監督役・ワーカーの起動ラッパー。`/etc/dotfiles-role` が `dev` のときだけ `claude --model <fable|opus|sonnet> --effort <high|medium> --permission-mode bypassPermissions --settings session-settings.json --append-system-prompt-file <role>-prompt.md` を exec し（effort は監督役 high・ワーカー medium。ワーカーは `hc-claude worker --effort <low|medium|high|xhigh|max>` で替えられる。下記「ワーカーの effort」。モデルは、監督役の既定が fable で `hc-claude supervisor --model opus` で opus、ワーカーの既定が opus で `hc-claude worker --model sonnet` で sonnet を選べる。下記「監督役のモデル」「ワーカーのモデル」）、それ以外（admin）では起動を拒否する。文脈予算の閾値 `CLAUDE_CTX_GUARD_TOKENS` を役割ごとに渡す（下記「文脈予算とトークン記録」） |
 | [hc-supervisor](../.local/bin/hc-supervisor) | 監督役の起動・状態表示・停止と、引き継いだワーカーの起動し直し（`resume-worker`）。dev でだけ起動する |
 | [hc-permission](../.local/bin/hc-permission) | 事故よけの deny リスト（`hook` / `check`） |
 | [templates/claude-supervisor.md](../.config/herdr-core/templates/claude-supervisor.md) / [claude-worker.md](../.config/herdr-core/templates/claude-worker.md) / [claude-worker-sonnet.md](../.config/herdr-core/templates/claude-worker-sonnet.md) | `hc run` のテンプレート（`command: hc-claude supervisor|worker`、Sonnet のワーカーは `hc-claude worker --model sonnet`） |
@@ -249,6 +249,15 @@ hc run --bg --outlive-parent --label role=worker --name small-issue --cwd <workt
 - `hc-claude worker --model <名前>`: 役割の直後に置きます。許可は `opus` と `sonnet` だけで（Claude Code の `--model` が受け付ける別名。`claude --help` で確認）、それ以外は警告して opus で起動します（起動は止めない）。`--model` を付けなければ opus で、従来の挙動と同じです。監督役（`hc-claude supervisor`）への `--model` は警告して無視します。
 - 引き継ぎ（`resume-worker`）は、前のワーカーのラベル `model` と同じモデルで起動します（ラベルが無い・不正なら opus）。`--model <opus|sonnet>` で明示もできますが、監督役のプロンプトでは、ラベルの無いワーカーのモデルを補うときだけ使い、引き継ぎでモデルを変えません（途中でのモデル切り替えは #33 の対象外）。許可しない `--model` は、前のワーカーを止めずに拒否します。
 - 比べ方: 動いているワーカーのモデル・経路はボードがラベルから出し、監督役は「完了」に `[<モデル> / <経路>、差し戻し <回数>]` を書き、ワーカーは PR 本文に `ワーカー: <モデル>（監督役の見立て: <経路>）` を書きます。Issue 1 件あたりのコストは `claude-token-metrics report` の `by_model` で、完了率と差し戻しの回数は PR とボードで、Opus の作業と比べます。単価・使用率の換算は推測で決めず、#20 の calibrate（`by_model`）の実データで確かめます。
+
+### ワーカーの effort
+
+ワーカーの effort は既定で medium です（`hc-claude` が `--effort medium` を渡す）。effort を変えた方がよいかを数字で確かめるため（Issue #53）、ワーカーだけ起動時に effort を指定できます。試行のやり方と比べ方は [effort-trial.md](effort-trial.md) にあり、起動時には読みません。
+
+- `hc-claude worker --effort <値>`: 役割の直後に置きます（`--model` とはどちらの順でもよく、`--effort=<値>` も可）。許可は `claude --effort` が受け付ける `low` `medium` `high` `xhigh` `max` で、それ以外は警告して medium で起動します。付けなければ medium で、今までと同じです。監督役（`hc-claude supervisor`）への `--effort` は警告して無視します（high のまま）。
+- 起動: effort ごとのテンプレートは作りません。指定するときは `hc run` の `--` の後に `hc-claude worker --model <opus|sonnet> --effort <値>` を書き、ラベル `effort=<値>` を付け、依頼文の先頭にテンプレートの本文の一文を入れます（例は effort-trial.md）。
+- 引き継ぎ（`resume-worker`）は、前のワーカーのラベル `effort` を引き継ぎ、上と同じ形で起動します。`--effort <値>` で明示もできます（許可しない値は前のワーカーを止めずに拒否）。ラベルが無い・不正なら、今までどおりテンプレートで起動します（medium）。
+- 記録: `claude-token-metrics` が、リクエストごとの effort（`by_effort`）、セッションの `effort`、hc のラベル（`hc.labels`）を残します。比べる表は `claude-token-metrics report --by effort`（[claude-token-metrics.md](claude-token-metrics.md)）。
 
 ### ワーカーの同時数
 
@@ -426,7 +435,7 @@ Windows 版 Herdr app から見る場合は、dev をマシンとして追加し
 
 ## 確認状況
 
-- テスト（`make check` で実行）: 事故よけのルールと hook の入出力は `tests/test_hc_permission.py`、起動ラッパーの role 判定・引数・ワーカーのモデル（`--model` の検査とテンプレート）・役割ごとの閾値と、`session-settings.json` の hook・読める範囲（`additionalDirectories`）は `tests/test_hc_claude.sh`、`hc-supervisor`（`resume-worker` の引数検査・止める順序・引き継ぎ回数・モデルの引き継ぎ、`capacity` の各制約と値が読めない場合、作り直しの `handoff-auto.md` を合成した transcript で書く場合と読めない場合を含む）は `tests/test_hc_supervisor.sh`（偽の `hc` を使用）。
+- テスト（`make check` で実行）: 事故よけのルールと hook の入出力は `tests/test_hc_permission.py`、起動ラッパーの role 判定・引数・ワーカーのモデル（`--model` の検査とテンプレート）・ワーカーの effort（`--effort` の検査）・役割ごとの閾値と、`session-settings.json` の hook・読める範囲（`additionalDirectories`）は `tests/test_hc_claude.sh`、`hc-supervisor`（`resume-worker` の引数検査・止める順序・引き継ぎ回数・モデルと effort の引き継ぎ、`capacity` の各制約と値が読めない場合、作り直しの `handoff-auto.md` を合成した transcript で書く場合と読めない場合を含む）は `tests/test_hc_supervisor.sh`（偽の `hc` を使用）。
 - 実機で確認済み（hc 0.1.21、2026-11-14、旧構成で確認したもの）: `hc get --json` の形、Herdr app のラベル `herdr.space` / `herdr.tab` による配置、trust ダイアログ中は `hc run` の最初の依頼文が届かない（`first_message.sent: false`）こと。
 - dev の境界（sbx-test、2026-11-14）: [wsl-dev-distro.md](wsl-dev-distro.md) の「確認済みのこと」。
 - dev での実機確認が必要なもの（#26 の最後の受け入れ条件）:
