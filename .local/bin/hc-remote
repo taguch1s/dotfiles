@@ -1559,6 +1559,11 @@ def _sigterm_as_interrupt(signum: int, frame: Any) -> None:
     raise KeyboardInterrupt
 
 
+def wait_poll(seconds: float) -> None:
+    """follow の次の問い合わせまで待つ。テストはこれだけを差し替えて中断を起こす。"""
+    time.sleep(seconds)
+
+
 def follow(ctx: Ctx, record: dict[str, Any]) -> int:
     backend = ctx.backend(record["backend"])
     offset = 0
@@ -1572,7 +1577,7 @@ def follow(ctx: Ctx, record: dict[str, Any]) -> int:
             poll = backend.poll(record)
             if poll.done:
                 break
-            time.sleep(backend.poll_interval)
+            wait_poll(backend.poll_interval)
     except KeyboardInterrupt:
         if backend.detached:
             ctx.say(
