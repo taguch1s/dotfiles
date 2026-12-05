@@ -122,6 +122,7 @@ hc のセッションでの扱い:
 
 - 止めるもの: `sudo` / `su`（パスワード待ちで止まるため）、force push、リモートのブランチ・tag の削除と mirror push、`git reset --hard`、`git clean -f`、`git branch -D`、`git stash drop|clear`、`filter-branch` などの履歴書き換え、`git config --global|--system`、`gh repo delete|archive|rename|edit`、`gh release delete`、`gh secret|variable|ssh-key|gpg-key`、`gh auth logout|refresh|switch|token|setup-git`、`gh api` の DELETE と ruleset・ブランチ保護の変更、パッケージ・イメージの公開、`rm` での `/`・`~`・`$HOME`・`.`・`..`・`*`、`curl … | sh`、システム操作、`dd of=/dev`、`crontab -r`、`chmod 777`。
 - 止めないもの: main への直接 push（dotfiles は main へ push する規約）、`gh pr merge`（ruleset で守る）、秘密情報のパターン（境界の外の話）、`hc keys` / `hc send --force`（同じ境界の中の干渉は許容）。
+- 照合しない文字（2026-12-06）: 実行されない文字の中の語には反応しない。空白を含む引用符の中、heredoc の本文、コメント、`echo`・`printf`・`grep`・`rg` の引数、`hc send` の文面です。ただし、コマンドの中に文字を実行しうる物（シェル・インタープリタ・`uv run`・`hc run`/`keys` などの一覧にないコマンド、パスで呼ぶコマンド、引用符の中や区切りが引用符なしの heredoc の中のコマンド置換、`git -c`・`--upload-pack`・`rg --pre` など）が 1 つでもあれば、今までどおり文字列全体で照合します。例外として、`hc send` の文面は相手がシェルの terminal でも照合しません（相手がエージェントのときだけに絞るには hook から相手を調べる必要がある）。
 
 拒否されたセッションにはエラーが返るだけで、止まりません。ワーカーは別の方法を取るか、監督役に相談します。
 
