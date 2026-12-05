@@ -8,7 +8,7 @@ Issue #88 の作業 3 です。ユーザーの発言（2026-12-05）: 「3mo sus
 
 - 始め方: 監督役に引き継ぎ（`handoff.md`）を書かせてから、`hc-supervisor restart --compact-trial` を実行する（監督役自身が実行してもよい。いつもの作り直しと同じく、先に引き継ぎを書く）。監督役がいないときは `hc-supervisor start --compact-trial`。
 - 何が変わるか: 新しい監督役のセッション 1 回だけ。最初の依頼文が `【自動要約の試行】` で始まり、試行であることと、作り直す条件のうち文脈の閾値・上限・文脈窓の 50% とワーカー 10 件の受理では作り直さないことを伝える。プロンプトに決まりは足さない。
-- `claude-context-guard` は、監督役（`HC_CLAUDE_ROLE=supervisor`）で、transcript の最初の人の発言が `【自動要約の試行】` で始まるセッションだけ、閾値・上限の知らせを「作り直さず、handoff も書かずに続ける」知らせに替える。自動要約が起きると（`SessionStart`、source が `compact`）回数を数え、試行中であることを知らせ直す（自動要約で最初の依頼文が要約に埋もれても、試行中だと分かるように）。
+- `claude-context-guard` は、監督役（`HC_CLAUDE_ROLE=supervisor`）で、transcript の最初の人の発言が `【自動要約の試行】` で始まるセッションだけ（`start` や terminal を作り直す `restart` はテンプレート `claude-supervisor` から起動するので、テンプレートの 1 文が空行を挟んで前に付く。その次の段落の頭も見る）、閾値・上限の知らせを「作り直さず、handoff も書かずに続ける」知らせに替える。自動要約が起きると（`SessionStart`、source が `compact`）回数を数え、試行中であることを知らせ直す（自動要約で最初の依頼文が要約に埋もれても、試行中だと分かるように）。
 - 見分けを環境変数でなく transcript で行うのは、動いている監督役の `hc-claude`（起動し直しのループ）が古い版のまま動いていても、試行の claude を見分けられるようにするため。
 - 変わらないもの: ほかのセッション（通常の監督役、ワーカー、対話）の hook の知らせと作り直しの手順。`--compact-trial` を付けない start・restart は今までどおり。
 
@@ -27,7 +27,7 @@ python3 /home/issei/dotfiles-main/.bin/compact-trial-compare.py
 python3 /home/issei/dotfiles-main/.bin/compact-trial-compare.py --weights cache_read=0.025
 ```
 
-- 試行のセッションは、監督役の transcript（`~/.claude/projects/-home-issei--local-share-hc-supervisor/`）のうち、最初の発言が `【自動要約の試行】` で始まる最新の物。`--trial <path>` で指定もできる。
+- 試行のセッションは、監督役の transcript（`~/.claude/projects/-home-issei--local-share-hc-supervisor/`）のうち、最初の発言が `【自動要約の試行】` で始まる（テンプレートの 1 文の後でもよい）最新の物。`--trial <path>` で指定もできる。
 - 2 行目は、料金表の重み（Fable 5.2 の cache 読み込み 0.025。Issue #87 の「測った事実」と同じ）で出し直す物。どちらの行も、試行と基準に同じ重みを使う。
 - 出力の順番: 生の数字（要求の数、トークンの種類ごとの合計、自動要約の回数と前後の文脈）→ セッションごとの数字 → 同じ重みでの費用 → ユーザーの行の一覧。報告も、この順番で生の数字を先に書き、読み方はその後に書く。
 

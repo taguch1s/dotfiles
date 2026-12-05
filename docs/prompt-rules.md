@@ -43,7 +43,7 @@
 ## プロンプトの指紋
 
 ```
-supervisor-prompt.md sha256=736fa1ca06f30bbe59bcabfe480e80ff4317550d3c82de9e2416f98c8014ecda
+supervisor-prompt.md sha256=e6e834aa4b958ea23fefe89cba0edbc8e0e35e87fd864a8ac072e7fd9f0f9de7
 worker-prompt.md sha256=5ffb28179bade403077878fd21d159cae5a589156b462471711ab884a6d5e89d
 ```
 
@@ -208,7 +208,7 @@ worker-prompt.md sha256=5ffb28179bade403077878fd21d159cae5a589156b462471711ab884
 | 「作り直しの手順」1. 引き継ぎのひな形 | 048d3fd 2026-11-17、5ef5161 2026-12-03、abc0abb 2026-12-03、c2fd3a9 2026-12-05 | 引き継ぎ書が 38 KB から 3.5 KB になり会話の流れが消えた（Issue #88 作業 2、#87）。 | 道具の使い方 | Issue #87 で扱う（この台帳の見直しでは触らない） |
 | 「作り直しの手順」2. hc-supervisor restart | 048d3fd 2026-11-17、777779f 2026-11-21 | 手で stop → 起動していた。 | 道具の使い方 | 外さない |
 | 「【再起動の準備】で始まるメッセージ」 | 048d3fd 2026-11-17 | スクリプトが送る合図（`.local/bin/hc-supervisor` の restart_request）。 | 道具の使い方 | 合図の語が無くなったとき。`grep -n 再起動の準備 .local/bin/hc-supervisor` |
-| 「最初の依頼が【上限で作り直し】で始まるときは」 | 2b605a5 2026-12-03 | Fable の使用上限で止まった（Refs #82）。 | 道具の使い方 | 同上。`grep -n 上限で作り直し .local/bin/hc-supervisor` |
+| 「最初の依頼に【上限で作り直し】があるとき」 | 2b605a5 2026-12-03（2026-12-06 に「で始まる」から直した。terminal を作り直す経路ではテンプレートの 1 文が前に付き、頭に来ない） | Fable の使用上限で止まった（Refs #82）。 | 道具の使い方 | 同上。`grep -n 上限で作り直し .local/bin/hc-supervisor` |
 | 「起動したら最初に次を行います」1.〜4. | 048d3fd 2026-11-17、777779f 2026-11-21、5ef5161 2026-12-03、c2fd3a9 2026-12-05、744404e 2026-12-05（4. の board check） | 引き継いだ質問をそのままユーザーに出した（ea7ee6c）。入れ替わりの間の報告の取りこぼし。 | 道具の使い方＋事故の対策 | 3. の「入れ替えられずに terminal が作り直されたとき」は、`hc-supervisor` に作り直しの道が残る間は外さない（`grep -n 入れ替えられ .local/bin/hc-supervisor`） |
 | 「起動時に読まない物」「効いたかの測り方」 | 5ef5161 2026-12-03 | 起動の重さ（目安 70k）。 | 道具の使い方 | 外さない |
 | 「ワーカーは --outlive-parent なので」 | 048d3fd 2026-11-17 | 説明。 | 道具の使い方 | 候補: 「2. ワーカーの起動」の --outlive-parent の括弧書きと重なる |

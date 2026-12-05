@@ -16,6 +16,7 @@ input + cache 作成 + cache 読み込み とする。
 - 失敗しても exit 0 で何も出さない（hook がセッションを止めないように）
 - 自動要約の試行（監督役〔HC_CLAUDE_ROLE=supervisor〕で、transcript の最初の人の発言が試行の印
   TRIAL_MARKER で始まるセッション。hc-supervisor start/restart --compact-trial がその依頼文で起動する。
+  テンプレートから起動したときは、テンプレートの本文の段落の次の段落が印で始まる。
   Issue #88 作業 3、docs/compact-trial.md）: 閾値・上限の知らせは作り直し・
   handoff を促さず、そのまま続けるよう知らせる。SessionStart（source が compact）で自動要約の回数を
   状態に数え（<session_id>.compactions）、TRIAL_COMPACTIONS 回目からは試行の終わり（いつもの作り直し）を知らせる。
@@ -172,7 +173,7 @@ TRIAL_KEEP_GOING = (
 
 
 def is_trial(env, transcript):
-    """試行のセッションか: 監督役で、transcript の最初の人の発言が試行の印で始まる。"""
+    """試行のセッションか: 監督役で、transcript の最初の人の発言が試行の印で始まる（テンプレートの本文の後でもよい）。"""
     if env.get("HC_CLAUDE_ROLE") != "supervisor" or not isinstance(transcript, str) or not transcript:
         return False
     with open(transcript, encoding="utf-8", errors="replace") as stream:
@@ -188,8 +189,15 @@ def is_trial(env, transcript):
             content = (entry.get("message") or {}).get("content")
             if isinstance(content, list):
                 content = "".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
-            return isinstance(content, str) and content.lstrip().startswith(TRIAL_MARKER)
+            return isinstance(content, str) and starts_request(content, TRIAL_MARKER)
     return False
+
+
+def starts_request(text, marker):
+    """依頼文が印で始まるか。hc run でテンプレート（claude-supervisor）から起動すると、テンプレートの本文
+    （1 段落）が空行を挟んで依頼文の前に付くので、2 段落目の頭も見る（hc-supervisor の script_request と同じ）。"""
+    text = text.strip()
+    return text.startswith(marker) or text.partition("\n\n")[2].lstrip().startswith(marker)
 
 
 def trial_end_text(compactions):

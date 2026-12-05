@@ -70,6 +70,13 @@ def human_text(line: dict) -> str | None:
     return content.strip() if isinstance(content, str) else None
 
 
+def is_trial_first(first: str) -> bool:
+    """最初の発言が試行の印で始まるか。テンプレートから起動したときは、テンプレートの本文（1 段落）が空行を
+    挟んで前に付くので、2 段落目の頭も見る（claude-context-guard の starts_request と同じ）。"""
+    body = re.sub(r"^<hc[^>]*>", "", first.strip()).strip()
+    return body.startswith(TRIAL_MARKER) or body.partition("\n\n")[2].lstrip().startswith(TRIAL_MARKER)
+
+
 def classify(text: str, first: bool) -> str:
     body = re.sub(r"^<hc[^>]*>", "", text).lstrip()
     if first or body.startswith(STARTUP_PREFIXES):
@@ -175,8 +182,7 @@ def main(argv: list[str] | None = None) -> int:
         trial = read(args.trial, ctm, weights)
     else:
         candidates = [read(path, ctm, weights) for path in sorted(projects.glob("*.jsonl"))]
-        trials = [s for s in candidates if s["first"].lstrip().startswith(TRIAL_MARKER)
-                  or re.sub(r"^<hc[^>]*>", "", s["first"]).lstrip().startswith(TRIAL_MARKER)]
+        trials = [s for s in candidates if is_trial_first(s["first"])]
         if not trials:
             print(f"試行のセッションが見つかりません（{projects} に、最初の発言が {TRIAL_MARKER} で始まる transcript が無い）。",
                   file=sys.stderr)
@@ -192,7 +198,7 @@ def main(argv: list[str] | None = None) -> int:
         since = trial["start"] - dt.timedelta(days=args.baseline_days)
         pool = candidates if not args.trial else [read(path, ctm, weights) for path in sorted(projects.glob("*.jsonl"))]
         baseline = [s for s in pool if s["path"] != trial["path"] and s["start"] and since <= s["start"] < trial["start"]
-                    and not s["first"].lstrip().startswith(TRIAL_MARKER) and s["requests"]
+                    and not is_trial_first(s["first"]) and s["requests"]
                     and (args.any_model or s["model"] == trial["model"])]
         rule = (f"試行の始まりより前の {args.baseline_days:g} 日に始まった作り直しの形のセッション"
                 + ("" if args.any_model else f"、モデル {trial['model']}"))

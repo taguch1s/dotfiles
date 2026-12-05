@@ -10,6 +10,7 @@ trap 'rm -rf "$fixture"' EXIT
 
 mkdir -p "$fixture/bin" "$fixture/live" "$fixture/labels" "$fixture/alias" "$fixture/home"
 export MOCK_HC_DIR="$fixture" PATH="$fixture/bin:$PATH" HOME="$fixture/home"
+export MOCK_HC_TEMPLATES="$repository_root/.config/herdr-core/templates"
 export HC_CLAUDE_ROLE_FILE="$fixture/dotfiles-role"
 echo dev >"$HC_CLAUDE_ROLE_FILE"
 unset XDG_DATA_HOME HC_TERMINAL_ID HC_CLAUDE_STATE_DIR HC_CLAUDE_BIN HC_SUPERVISOR_NAME
@@ -45,6 +46,12 @@ case "$1" in
       [[ "$1" == --label && "$2" == handoffs=* ]] && printf '%s\n' "${2#handoffs=}" >"$MOCK_HC_DIR/run-handoffs"
       case "$1" in --) break ;; --bg|--no-parent|--keep|--no-notify|--outlive-parent|--rm) shift ;; *) shift 2 ;; esac
     done
+    # テンプレートで起動したときに Claude Code に届く最初の発言を prompt に残す。hc はテンプレートの本文を
+    # 空行を挟んで依頼文の前に付ける（実機の監督役の transcript、2026-12-05 で確かめた形）。
+    if [[ "$1" != -- && -f "$MOCK_HC_TEMPLATES/$1.md" ]]; then
+      body="$(awk 'n >= 2 { print } /^---$/ { n++ }' "$MOCK_HC_TEMPLATES/$1.md")"
+      printf '%s\n\n%s' "$body" "${2:-}" >"$MOCK_HC_DIR/prompt"
+    fi
     ;;
   kill)
     target="$2"
@@ -103,6 +110,27 @@ reset
 "$launcher" start --compact-trial >/dev/null 2>"$fixture/err"
 [[ "$(runs)" == "${expected_supervisor% *} 【自動要約の試行】監督を開始してください。"* ]] \
   && ok 'start --compact-trial: 試行の印で始まる最初の依頼文で起動する（claude-context-guard がその印で試行と見分ける）' || ng "start --compact-trial の hc run が違う: $(runs)"
+# Claude Code に届く文（テンプレートの本文が前に付いた物）で、claude-context-guard が試行と見分けるか。
+# 引数 1 は最初の人の発言のファイル。試行の知らせ（作り直さず）を出せば 0。
+guard_sees_trial() {
+  python3 - "$1" "$fixture/guard" "$repository_root/.local/bin/claude-context-guard" <<'PY'
+import json, os, subprocess, sys
+first, work, guard = open(sys.argv[1], encoding="utf-8").read(), sys.argv[2], sys.argv[3]
+os.makedirs(work, exist_ok=True)
+transcript = os.path.join(work, "t.jsonl")
+usage = {"input_tokens": 1, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 210_000}
+with open(transcript, "w", encoding="utf-8") as f:
+    f.write(json.dumps({"type": "user", "message": {"role": "user", "content": first}}, ensure_ascii=False) + "\n")
+    f.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "usage": usage, "content": []}}) + "\n")
+payload = {"session_id": "s1", "transcript_path": transcript, "hook_event_name": "UserPromptSubmit"}
+env = dict(os.environ, HC_CLAUDE_ROLE="supervisor", CLAUDE_CTX_GUARD_STATE_DIR=os.path.join(work, "state"))
+out = subprocess.run([guard], input=json.dumps(payload), capture_output=True, text=True, env=env).stdout
+sys.exit(0 if "自動要約の試行中" in out else 1)
+PY
+}
+[[ "$(head -n 1 "$fixture/prompt")" == 'システムプロンプトの監督役の役割で動いてください。' ]] && guard_sees_trial "$fixture/prompt" \
+  && ok 'start --compact-trial: テンプレートの本文が前に付いた、Claude Code に届く文でも、claude-context-guard が試行と見分ける' \
+  || ng "start --compact-trial で届く文を試行と見分けない: $(cat "$fixture/prompt" 2>/dev/null)"
 
 reset
 "$launcher" >/dev/null 2>&1
@@ -262,8 +290,11 @@ text = lambda t: {"type": "text", "text": t}
 tool = {"type": "tool_use", "id": "x", "name": "Bash", "input": {"command": "true"}}
 queued = lambda prompt, kind: {"type": "attachment", "timestamp": "2026-12-04T15:40:00.000Z", "attachment": {
     "type": "queued_command", "prompt": prompt, "commandMode": "prompt" if kind == "human" else "task-notification", "origin": {"kind": kind}}}
+# terminal を作り直して起動した監督役の最初の発言は、テンプレートの本文が前に付く（Claude Code に届く形）。
+preamble = "システムプロンプトの監督役の役割で動いてください。\n\n"
 rows = [
-    user("監督を開始してください。"), reply(text("SCRIPT_REPLY 起動しました")),
+    user(preamble + "【自動要約の試行】監督を開始してください。このセッションは試行です。"), reply(text("SCRIPT_REPLY 起動しました")),
+    user(preamble + "監督を開始してください。"), reply(text("SCRIPT_REPLY 2")),
     user("古い発言 1"), reply(text("返答 1")),
     user("古い発言 2"), reply(text("返答 2")),
     user("古い発言 3"), reply(text("返答 3")),
@@ -283,8 +314,14 @@ with open(os.path.join(folder, "new.jsonl"), "w", encoding="utf-8") as f:
     for row in rows:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
 with open(os.path.join(folder, "old.jsonl"), "w", encoding="utf-8") as f:
-    f.write(json.dumps(user("OLD_SESSION_TEXT"), ensure_ascii=False) + "\n")
+    for row in (user(preamble + "【上限で作り直し】監督を開始してください。"), user("OLD_SESSION_TEXT")):
+        f.write(json.dumps(row, ensure_ascii=False) + "\n")
 os.utime(os.path.join(folder, "old.jsonl"), (1, 1))
+# 同じ起動フォルダで手動で開いたセッション（いちばん新しい）。監督役の transcript ではない（12-05 の事例）。
+with open(os.path.join(folder, "manual.jsonl"), "w", encoding="utf-8") as f:
+    for row in (user("kantoku yaku no saikai"), user("MANUAL_SESSION_TEXT")):
+        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+os.utime(os.path.join(folder, "new.jsonl"), (2, 2))
 PY
 printf '%s\n' '' "## D-$(date +%Y%m%d-%H%M) 要確認: なし" '- 日時: now / 判断者: 監督役' '- 相手: w1（t5）' \
   '- 決定: 待ちの行を上に出す。理由: DECISION_REASON_TEXT' '' '## D-20000101-0000 要確認: なし' '- 決定: OLD_DECISION_TEXT' >"$home/decisions.md"
@@ -310,10 +347,11 @@ grep -qxF '色は変えないでください' "$auto" && grep -qxF '案どおり
   && ok 'handoff-auto.md: 監督役が動いている間に打った発言と、それへの監督役の最後のテキストの返答を書く' || ng "会話の発言・返答が違う: $(cat "$auto")"
 noise_found=""
 for noise in HC_BARE_TEXT HC_REPLY_TEXT HC_PASTED_TEXT HC_PASTED_REPLY pasted_content HOOK_REMINDER_TEXT HOOK_CONTEXT_TEXT \
-  TOOL_RESULT_TEXT TASK_NOTIFICATION_TEXT META_TEXT SCRIPT_REPLY 監督を開始してください 再起動の準備 RESTART_PREP_REPLY OLD_SESSION_TEXT 途中の文; do
+  TOOL_RESULT_TEXT TASK_NOTIFICATION_TEXT META_TEXT SCRIPT_REPLY 監督を開始してください 再起動の準備 RESTART_PREP_REPLY OLD_SESSION_TEXT 途中の文 \
+  システムプロンプトの監督役 自動要約の試行 上限で作り直し kantoku MANUAL_SESSION_TEXT; do
   ! grep -q "$noise" "$auto" || noise_found+=" $noise"
 done
-[[ -z "$noise_found" ]] && ok 'handoff-auto.md: <hc …> で届いた文と返答、hook・system-reminder の文、tool の結果、スクリプトの依頼文、古い session は入らない' \
+[[ -z "$noise_found" ]] && ok 'handoff-auto.md: <hc …> で届いた文と返答、hook・system-reminder の文、tool の結果、スクリプトの依頼文（テンプレートの本文が前に付いた物も）、古い session、同じフォルダの手動のセッションは入らない' \
   || ng "handoff-auto.md にユーザーの発言でない物が入った:$noise_found"
 ! grep -q '古い発言 1' "$auto" && grep -qxF '古い発言 2' "$auto" && [[ "$(grep -c '^### user (' "$auto")" == 5 ]] \
   && ok 'handoff-auto.md: ユーザーの発言は直近 5 件だけ' || ng "件数が違う: $(cat "$auto")"
@@ -322,12 +360,21 @@ done
 echo live >"$fixture/live/supervisor"
 HC_SUPERVISOR_HANDOFF_AUTO_MESSAGES=8 MOCK_CWD="$fixture/supcwd" "$launcher" restart --handoff-ready >/dev/null 2>&1
 [[ "$(grep -A1 -m1 '^### user (' "$auto" | tail -n 1)" == OLD_SESSION_TEXT && "$(grep -c '^### user (' "$auto")" == 7 ]] \
-  && ok 'handoff-auto.md: いまの監督役の発言が件数に足りなければ、前の監督役の transcript から古い順に足す' || ng "前の transcript からの補いが違う: $(cat "$auto")"
+  && ! grep -q 'MANUAL_SESSION_TEXT\|manual.jsonl' "$auto" \
+  && ok 'handoff-auto.md: いまの監督役の発言が件数に足りなければ、前の監督役の transcript から古い順に足す（手動のセッションは足さない）' || ng "前の transcript からの補いが違う: $(cat "$auto")"
 python3 -c 'import json, sys; print(json.dumps({"type": "user", "message": {"content": "長い" + "あ" * 3000}}, ensure_ascii=False))' >>"$transcripts/new.jsonl"
 echo live >"$fixture/live/supervisor"
 MOCK_CWD="$fixture/supcwd" "$launcher" restart --handoff-ready >/dev/null 2>&1
 grep -q 'bytes omitted; full text in the transcript' "$auto" && [[ "$(wc -c <"$auto")" -lt 20000 ]] \
   && ok 'handoff-auto.md: 長すぎる発言は中ほどを省き、省いたと書く' || ng "長い発言の扱いが違う: $(wc -c <"$auto")"
+# 監督役が /clear した後の transcript は /clear の行で始まる。監督役の物として選ぶ。
+printf '%s\n' '{"type":"user","message":{"content":"<command-name>/clear</command-name>"}}' \
+  '{"type":"user","message":{"content":"CLEARED_SESSION_TEXT"}}' >"$transcripts/cleared.jsonl"
+echo live >"$fixture/live/supervisor"
+MOCK_CWD="$fixture/supcwd" "$launcher" restart --handoff-ready >/dev/null 2>&1
+grep -qxF CLEARED_SESSION_TEXT "$auto" && ! grep -q 'MANUAL_SESSION_TEXT' "$auto" \
+  && ok 'handoff-auto.md: 監督役が /clear した後の transcript も監督役の物として選ぶ' || ng "/clear の後の transcript を選ばない: $(cat "$auto")"
+rm -f "$transcripts/cleared.jsonl"
 
 # transcript が無い・hc ls が失敗する・decisions.md が無い: 書ける部分だけ書き、作り直しは止めない。
 rm -rf "$fixture/home/.claude" "$fixture/ls.json" "$home/decisions.md"
@@ -435,6 +482,13 @@ reset
 "$launcher" restart --after-limit >"$fixture/out" 2>&1
 [[ "$(cmds)" == 'ls kill wait rm run label ' && "$(runs)" == *'--label model=opus '*'claude-supervisor-opus 【上限で作り直し】'* ]] \
   && ok 'restart --after-limit: 入れ替えられなければ、引き継ぎなしで opus の監督役を作り直す' || ng "--after-limit の作り直しが違う: $(cmds) / $(runs) / $(<"$fixture/out")"
+# terminal を作り直すと、Claude Code に届く文はテンプレートの本文で始まる。監督役のプロンプトは、上限の印を
+# 「最初の依頼の頭」ではなく「最初の依頼の中」で探す決まりにしている。
+supervisor_prompt="$repository_root/.config/herdr-core/claude/supervisor-prompt.md"
+[[ "$(head -n 1 "$fixture/prompt")" == 'システムプロンプトの監督役の役割で動いてください。' ]] && grep -q '^【上限で作り直し】' "$fixture/prompt" \
+  && grep -q '最初の依頼に `【上限で作り直し】` があるとき' "$supervisor_prompt" && ! grep -q '【上限で作り直し】` で始まる' "$supervisor_prompt" \
+  && ok 'restart --after-limit: テンプレートの本文が前に付いて届いても、監督役のプロンプトの決まりが上限の印に当たる' \
+  || ng "terminal を作り直したときの上限の印が決まりに当たらない: $(cat "$fixture/prompt" 2>/dev/null)"
 
 # on-limit: StopFailure hook の入力（偽物）で、fable の監督役だけを opus で作り直す。
 limit_input='{"session_id":"s","hook_event_name":"StopFailure","error":"rate_limit","last_assistant_message":"API Error: Rate limit reached"}'
