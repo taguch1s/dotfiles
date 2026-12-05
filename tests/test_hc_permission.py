@@ -86,6 +86,9 @@ DENIED_THROUGH_STRINGS = [
     "git -c alias.x='!sudo halt' x",
     "git fetch --upload-pack='sudo halt' origin",
     "rg --pre 'sudo halt' x",
+    # rg --help で COMMAND を取るオプション（渡したプログラムを実行する）。
+    "rg --hostname-bin poweroff pattern .",
+    "rg --pre halt pattern .",
     "GIT_SSH_COMMAND='sudo halt' git fetch",
     "nohup sh -c 'sudo halt'",
     "timeout 5 bash -c 'git push -f'",

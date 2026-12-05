@@ -86,6 +86,8 @@ _GIT_SUBCOMMANDS = frozenset({
     "ls-files", "merge", "pull", "push", "reset", "restore", "rev-parse", "revert", "rm", "show",
     "stash", "status", "switch", "tag", "worktree"})
 _GIT_EXEC_OPTIONS = ("--upload-pack", "--receive-pack", "--exec")
+# rg のうち、渡したプログラムを実行するオプション（rg --help の COMMAND を取るもの）。
+_RG_EXEC_OPTIONS = ("--pre", "--hostname-bin")
 _GH_SUBCOMMANDS = frozenset({"api", "auth", "issue", "label", "pr", "release", "repo", "run", "search"})
 # hc send の文面は、相手がシェルの terminal なら実行される。相手は慣習としてエージェントなので
 # 外す（意図して広げた例外。テストにも記録してある）。run・keys・exec などは文字を実行に回すので外さない。
@@ -307,7 +309,7 @@ class _DataSpans:
         # 名前の前の代入（GIT_SSH_COMMAND=… など）は実行に回りうるので外さない。
         quoted = [span for span in quoted if span[0] >= name_start]
         if name in _DATA_ARG_COMMANDS:
-            if name == "rg" and any(a.startswith("--pre") for a in args):
+            if name == "rg" and any(a.startswith(_RG_EXEC_OPTIONS) for a in args):
                 raise _KeepAll
             return quoted + ([(words[k + 1][1], words[-1][2])] if args else [])
         if name in _INERT_COMMANDS:
