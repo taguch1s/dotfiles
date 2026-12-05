@@ -132,7 +132,7 @@ hc 上の監督役・ワーカーでは、`session-settings.json` の hook で�
 | 文脈予算の警告 | `UserPromptSubmit`・`PostToolUse` → [claude-context-guard](../.local/bin/claude-context-guard) | 直近リクエストの文脈（input + cache 作成 + cache 読み込み）が閾値を超えると「進行中の作業単位を終え、関連作業が続くときだけ handoff」、上限を超えると「残りの作業量にかかわらず安全な区切りで handoff」の警告が `additionalContext` としてセッションに入る。以後は前回の警告から `CLAUDE_CTX_GUARD_INTERVAL`（既定 50000）増えるたびに再警告し、上限を初めて超えたときは間隔に関係なく上限の警告を出す |
 | トークン記録 | `SessionEnd` → [claude-token-metrics](../.local/bin/claude-token-metrics) `record` | セッションの終了時に `~/.local/share/claude-token-metrics/sessions.jsonl` へ 1 行追記する（`cwd` はそのセッションの作業ディレクトリ。`git.repo`・`git.branch`・`hc.terminal`・`hc.role`（`hc-claude` が export する `HC_CLAUDE_ROLE`）も入る）。`claude-token-metrics report` で一覧、`report --by task` で Issue ごとにまとめて見られる。詳しくは [claude-token-metrics.md](claude-token-metrics.md) |
 
-閾値と上限は `hc-claude` が役割ごとに `CLAUDE_CTX_GUARD_TOKENS`（閾値）と `CLAUDE_CTX_GUARD_LIMIT_TOKENS`（上限）として渡します。hc の外（対話）では hook の既定（閾値 200000、上限 225000）が効きます。
+閾値と上限は `hc-claude` が役割ごとに `CLAUDE_CTX_GUARD_TOKENS`（閾値）と `CLAUDE_CTX_GUARD_LIMIT_TOKENS`（上限）として渡します。値は `hc-claude` が terminal の中で起動したときに決まり、`hc-supervisor restart`（同じ terminal で Claude Code だけを入れ替える）では変わりません。既定を変えた後は `hc-supervisor stop` → `hc-supervisor start` で terminal ごと起動し直します。hc の外（対話）では hook の既定（閾値 200000、上限 225000）が効きます。
 
 | 役割 | 閾値 | 上限 | 上書きする環境変数 | 警告を受けたら |
 | --- | --- | --- | --- | --- |
@@ -284,7 +284,7 @@ hc run --bg --outlive-parent --label role=worker --name small-issue --cwd <workt
 監督役は、メッセージが届くたびに自分の文脈（実測で平均 80k〜109k）を読み直します。監督役のコストは、ほぼ「リクエスト数 × 平均文脈」なので、ワーカーからのメッセージの数と長さ、受理での確認の回数を減らします（Issue #34）。相談の禁止や回数の上限は設けません（判断の質を下げないため）。
 
 - ワーカー（[worker-prompt.md](../.config/herdr-core/claude/worker-prompt.md) の「報告と相談の形」）: 監督役に送るのは `【相談】`・`【完了】`・`【中断】`・`【引き継ぎ】` だけで、途中経過は送りません。相談は同じ Unit の論点を番号付きで 1 通にまとめ、回答に左右されない作業は待たずに進めます。完了・中断の報告は `PR:`・`checks:`・`open:`・`decisions:`・`details:` の各 1 行で、長い内容はファイルに書いて `details:` に path を書きます。相談・報告・依頼文・引き継ぎ書は人が読まないので、英語の `key: value` で書きます（合図の語 `【…】` は日本語のまま。Issue #83）。`【引き継ぎ】<path>` の 1 行（#31）は変えていません。
-- 監督役（[supervisor-prompt.md](../.config/herdr-core/claude/supervisor-prompt.md) の「待ち方」「受理時の確認の型」）: 待つのは `hc wait --children any` だけで、`reason: timeout` では何も読まずに待ち直します。受理では、`gh pr view --json state,isDraft,mergeable,headRefOid,body,statusCheckRollup` と `git -C <worktree> status`・`log` を 1 回の Bash 呼び出しで出し、要る値だけを確かめます（実測は省きません）。`hc read` で画面を読むのは、報告が欠けたときだけです。複数の論点がある相談には、論点ごとに判断記録を残して 1 通で返します。
+- 監督役（[supervisor-prompt.md](../.config/herdr-core/claude/supervisor-prompt.md) の「待ち方」「受理時の確認の型」）: 待つのは `hc wait --children any --timeout 580`（Bash の timeout 600000）だけで、`reason: timeout` では何も読まずに待ち直します。既定の 180 秒では何も起きずに戻る回が多かった（11-28〜12-05 の監督役の `hc wait` 507 回のうち 371 回）ため、Bash の上限 10 分の手前まで延ばしました。報告・相談と `blocked`・`error`・終了の知らせは待たなくても入力として届きますが、報告なしでターンが終わったことは `hc wait` でしか分からないので、ターンを終えて待つ形にはしていません（Issue #87）。受理では、`gh pr view --json state,isDraft,mergeable,headRefOid,body,statusCheckRollup` と `git -C <worktree> status`・`log` を 1 回の Bash 呼び出しで出し、要る値だけを確かめます（実測は省きません）。`hc read` で画面を読むのは、報告が欠けたときだけです。複数の論点がある相談には、論点ごとに判断記録を残して 1 通で返します。
 
 ### フォルダ信頼（trust）
 
