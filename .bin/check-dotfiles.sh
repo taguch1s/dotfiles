@@ -3,11 +3,33 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# sandbox の中では unix ソケットを作れない（PermissionError）。そのときだけ、ソケットが要る検査を SKIP にする。
+# PermissionError 以外の失敗は traceback を出して検査全体を止める。dev ディストリでは空になり、全部実行する。
+unix_socket_denied="$(python3 -c '
+import socket
+try:
+    socket.socket(socket.AF_UNIX).close()
+except PermissionError as error:
+    print(error)
+')"
+socket_test() {  # socket_test <tests の下の bash の検査>
+  if [[ -n "$unix_socket_denied" ]]; then
+    printf 'SKIP  %s: unix ソケットを作れない（PermissionError: %s）。sandbox の外で実行してください\n' "$1" "$unix_socket_denied"
+    return
+  fi
+  bash "$root/tests/$1"
+}
+# commit 前の hook から呼ばれると GIT_DIR・GIT_INDEX_FILE などが入っている。fixture の git に引き継がない。
+without_git_env() { (unset $(compgen -e | grep '^GIT_' || true); "$@"); }
+
 "$root/.bin/doctor-agent-terminal.sh" --worktree-safe
 bash "$root/tests/test_herdr_codex_orchestrate.sh"
 bash "$root/tests/test_hc_claude.sh"
-bash "$root/tests/test_hc_supervisor.sh"
-bash "$root/tests/test_awake_keeper.sh"
+socket_test test_hc_supervisor.sh
+socket_test test_awake_keeper.sh
+without_git_env bash "$root/tests/test_workflow_pre_push.sh"
+without_git_env bash "$root/tests/test_codex_worktree.sh"
+PYTHONDONTWRITEBYTECODE=1 python3 "$root/tests/test_workflow_progress_validator.py"
 bash "$root/tests/test_setup_hc_remote_gcp.sh"
 bash "$root/tests/test_setup_dev_infra_viewer_gcp.sh"
 bash "$root/tests/test_setup_dev_deployer_gcp.sh"
