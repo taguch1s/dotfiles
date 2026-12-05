@@ -24,8 +24,8 @@ assistant 行は 1 リクエストが複数行に分かれるので requestId �
   claude-token-metrics waste [--json] [--waste-config <path>] <transcript.jsonl>
       無駄検出の結果をルール別の表で出す。設定は ${XDG_CONFIG_HOME:-~/.config}/claude-token-metrics/waste.json
   claude-token-metrics record [--foreground]   SessionEnd hook 用（stdin の JSON を読む）
-  claude-token-metrics report [--by session|task] [--since YYYY-MM-DD] [--json]
-      記録の表。--by task はタスク（Issue）ごとにまとめる
+  claude-token-metrics report [--by session|task] [--since YYYY-MM-DD] [--role R] [--weights k=v,...] [--json]
+      記録の表。--by task はタスク（Issue）ごとにまとめる（--weights は本体・サブエージェント別の費用の重み）
   claude-token-metrics report --by effort [--since YYYY-MM-DD] [--weights k=v,...] [--label KEY]... [--json]
       ワーカーの Issue を effort・モデル・hc のラベル（既定 route）の組で比べる（docs/effort-trial.md）
   claude-token-metrics rescan --since YYYY-MM-DD [--projects <dir>]
@@ -480,6 +480,19 @@ WASTE_RULES = ("oversized_output", "duplicate_result", "reread_file", "repeated_
                "cache_rewrite", "context_bloat", "over_delegation")
 OVER_DELEGATION_KINDS = ("trivial", "duplicate")
 AGENT_TOOLS = ("Agent", "Task")
+# Unit 委譲の試行（#35、docs/unit-delegation-trial.md）の印と、実装サブエージェントへの依頼の行
+# 行頭から書いた行だけを印とみなす（字下げ・`…` で引用した行は数えない）
+UNIT_SUBAGENT_LINE = re.compile(r"^unit-subagent: on[ \t]*(?:</hc>)?\r?$", re.MULTILINE)
+UNIT_LINE = re.compile(r"^unit:[ \t]*(\S.*?)[ \t]*$", re.MULTILINE)
+ATTEMPT_LINE = re.compile(r"^attempt:[ \t]*(\d+)[ \t]*$", re.MULTILINE)
+
+
+def unit_request(prompt: object) -> tuple[str, int] | None:
+    """実装サブエージェントへの Unit 委譲の依頼なら (unit, attempt)。印・unit・attempt の 3 行がそろう物だけ。"""
+    if not isinstance(prompt, str) or not UNIT_SUBAGENT_LINE.search(prompt):
+        return None
+    unit, attempt = UNIT_LINE.search(prompt), ATTEMPT_LINE.search(prompt)
+    return (unit.group(1), int(attempt.group(1))) if unit and attempt else None
 CACHE_CAUSES = ("idle", "tool_wait", "break")
 EDIT_TOOLS = ("Edit", "MultiEdit", "Write", "NotebookEdit")
 TTL_5M, TTL_1H = 300, 3600
@@ -905,6 +918,7 @@ def delegation_metrics(path: Path, streams: list[tuple[str, str, Stream]], weigh
         if not isinstance(agent_type, str):
             agent_type = call.get("subagent_type") if isinstance(call, dict) and isinstance(
                 call.get("subagent_type"), str) else None
+        request = unit_request(call.get("prompt")) if isinstance(call, dict) else None
         base = l0(stream.requests, weights)
         tokens = base["tokens"]
         first = stream.requests[0] if stream.requests else None
@@ -920,6 +934,10 @@ def delegation_metrics(path: Path, streams: list[tuple[str, str, Stream]], weigh
             "cold_start_cost": round(sum(weights[key] * value for key, value in cold.items()), 4) if cold else 0,
             "result_bytes": result_size.get(tool_id) if tool_id else None,
             "duplicate_of": duplicate_of.get(tool_id) if tool_id else None,
+            "unit": request[0] if request else None,
+            "attempt": request[1] if request else None,
+            "call_order": calls.index(tool_id) if tool_id in calls else None,
+            "call_error": tool_id in errors if tool_id else None,
         })
     agents.sort(key=lambda item: (item["tool_use_id"] is None, item["file"]))
 
@@ -936,6 +954,17 @@ def delegation_metrics(path: Path, streams: list[tuple[str, str, Stream]], weigh
         "unlinked": unlinked,
         "agents": agents,
     }
+
+
+def unit_subagent_mode(main: Stream) -> str | None:
+    """Unit 委譲の試行の印（#35）。最初の人の発言にあれば request、Agent の依頼文にだけあれば agent。"""
+    if main.first_human and UNIT_SUBAGENT_LINE.search(main.first_human):
+        return "request"
+    for tool_id in main.tool_order:
+        name, tool_input = main.tools.get(tool_id, ("", None))
+        if name in AGENT_TOOLS and isinstance(tool_input, dict) and unit_request(tool_input.get("prompt")):
+            return "agent"
+    return None
 
 
 def restart_metrics(main: Stream, weights: dict, config: dict) -> dict:
@@ -1132,6 +1161,7 @@ def _session_metrics(transcript_path: str | Path, weights: dict, weights_source:
     total = total_metrics(list(scopes.values()), all_requests, weights)
     delegation = delegation_metrics(path, streams, weights, total["weighted_cost"])
     return {
+        "unit_subagent": unit_subagent_mode(main),
         "schema": SCHEMA,
         "session_id": transcript.session_id or path.stem,
         "transcript_path": str(path),
@@ -1412,14 +1442,25 @@ def command_report(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
     records = load_records(sessions_path())
     if args.since:
         records = [record for record in records if _started(record)[:10] >= args.since]
+    if args.role:
+        kept = [record for record in records
+                if isinstance(record.get("hc"), dict) and record["hc"].get("role") == args.role]
+        print(f"claude-token-metrics: --role {args.role} で {len(records) - len(kept)} 件の記録を除いた"
+              "（hc.role の無い記録を含む）", file=sys.stderr)
+        records = kept
     if args.by == "task":
         try:
             config, _, warnings = load_waste_config()
+            weights, _ = load_weights(args.weights)
         except (ValueError, OSError) as error:
             parser.error(str(error))
         for warning in warnings:
             print(f"claude-token-metrics: {warning}", file=sys.stderr)
-        return print_task_report(task_rows(records, config["task_branch_pattern"]), args.json)
+        no_tokens = sum(1 for record in records if not isinstance(_scope_value(record, "main", "L0", "tokens"), dict))
+        if no_tokens:
+            print(f"claude-token-metrics: {no_tokens} 件の記録にトークン数（main.L0.tokens）が無く、"
+                  "main_cost・side_cost・sub_cost を 0 として足した", file=sys.stderr)
+        return print_task_report(task_rows(records, config["task_branch_pattern"], weights), args.json)
     if args.by == "effort":
         try:
             config, _, warnings = load_waste_config()
@@ -1431,6 +1472,8 @@ def command_report(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
         result = effort_report(records, config["task_branch_pattern"], weights, args.label or ["route"])
         result["weights_source"] = source
         return print_effort_report(result, args.json)
+    if args.weights:
+        parser.error("--weights は --by task・--by effort でだけ使える")
     rows = [report_row(record) for record in records]
     rows.sort(key=lambda row: row["started_at"] or row["recorded_at"] or "")
     if args.json:
@@ -1492,8 +1535,36 @@ def task_tokens(items: list[dict]) -> dict:
     return {key: int(value) for key, value in tokens.items()}
 
 
-def task_rows(records: list[dict], pattern: str) -> list[dict]:
-    """セッションの記録をタスクごとに 1 行にまとめる。始まりの早いタスクから並べる。"""
+def _scope_value(record: dict, scope: str, level: str, key: str) -> object:
+    return (((record.get(scope) or {}).get(level) or {}).get(key))
+
+
+def _scope_cost(record: dict, scope: str, weights: dict) -> float:
+    """記録のトークン数から、与えた重みで scope の費用を計算し直す（試行と基準に同じ重みを使うため。#35）。"""
+    tokens = _scope_value(record, scope, "L0", "tokens")
+    tokens = tokens if isinstance(tokens, dict) else {}
+    return sum(weight * _cost(tokens.get(key)) for key, weight in weights.items())
+
+
+def _unit_retries(items: list[dict]) -> int:
+    """同じタスクの前の呼び出しと同じ unit の、実装サブエージェントの数（差し戻し。#35）。"""
+    # items は始まりの順。セッションの中は本体の呼び出しの順。失敗した呼び出しは前の呼び出しに数えない。
+    seen: set[str] = set()
+    retries = 0
+    for item in items:
+        agents = [agent for agent in (item.get("delegation") or {}).get("agents") or []
+                  if isinstance(agent, dict) and isinstance(agent.get("unit"), str) and not agent.get("call_error")]
+        for agent in sorted(agents, key=lambda agent: _cost(agent.get("call_order"))):
+            retries += agent["unit"] in seen
+            seen.add(agent["unit"])
+    return retries
+
+
+def task_rows(records: list[dict], pattern: str, weights: dict | None = None) -> list[dict]:
+    """セッションの記録をタスクごとに 1 行にまとめる。始まりの早いタスクから並べる。
+
+    main_cost・side_cost・sub_cost は記録のトークン数から weights（無ければ既定の重み）で計算し直す。"""
+    weights = weights or DEFAULT_WEIGHTS
     groups: dict[str, list[dict]] = {}
     for record in sorted(records, key=_started):
         groups.setdefault(task_key(record, pattern), []).append(record)
@@ -1540,6 +1611,14 @@ def task_rows(records: list[dict], pattern: str) -> list[dict]:
             "waste_top": [rule for rule, value in sorted(rules.items(), key=lambda pair: (-pair[1], pair[0]))
                           if value > 0][:3],
             "context_max": max(contexts, default=None),
+            "main_req": int(sum(_cost(_scope_value(item, "main", "L1", "requests")) for item in items)),
+            "sub_req": int(sum(_cost(_scope_value(item, "subagents", "L1", "requests")) for item in items)),
+            "main_cost": round(sum(_scope_cost(item, "main", weights) for item in items), 4),
+            "side_cost": round(sum(_scope_cost(item, "sidechain", weights) for item in items), 4),
+            "sub_cost": round(sum(_scope_cost(item, "subagents", weights) for item in items), 4),
+            "unit_sessions": sum(1 for item in items if item.get("unit_subagent")),
+            "unit_retry": _unit_retries(items),
+            "unlinked": int(sum(_cost((item.get("delegation") or {}).get("unlinked")) for item in items)),
             "models": sorted(models - {SYNTHETIC_MODEL}),
             "effort": ",".join(sorted(efforts)) or None,
             "efforts": dict(sorted(efforts.items())),
@@ -1560,7 +1639,7 @@ def print_task_report(rows: list[dict], as_json: bool) -> int:
         print(json.dumps(rows, ensure_ascii=False))
         return 0
     header = ("task", "sess", "resumed", "req", "cost", "restart", "subagent", "waste", "no_waste", "ctx_max",
-              "models", "effort", "waste_top")
+              "main_req", "main_cost", "sub_req", "sub_cost", "unit", "unit_retry", "models", "effort", "waste_top")
     lines = [header]
     for row in rows:
         lines.append((row["task"], str(row["sessions"]), _short(row["resumed"], 7), _count(row["requests"]),
@@ -1568,6 +1647,8 @@ def print_task_report(rows: list[dict], as_json: bool) -> int:
                       _percent(row["subagent_cost_share"]),
                       _percent(row["waste_share"]) + ("*" if len(row["config_hashes"]) > 1 else ""),
                       str(row["sessions_without_waste"]), _count(row["context_max"]),
+                      _count(row["main_req"]), _count(row["main_cost"]), _count(row["sub_req"]),
+                      _count(row["sub_cost"]), f"{row['unit_sessions']}/{row['sessions']}", str(row["unit_retry"]),
                       ",".join(row["models"]) or "-", row["effort"] or "-", ", ".join(row["waste_top"]) or "-"))
     widths = [max(len(line[column]) for line in lines) for column in range(len(header) - 1)]
     for line in lines:
@@ -2077,7 +2158,9 @@ def main(argv: list[str] | None = None) -> int:
     report = commands.add_parser("report", help="記録したセッションの一覧を出す")
     report.add_argument("--since", type=since_date, help="この日（UTC）以降に始まったセッションだけ出す")
     report.add_argument("--json", action="store_true", help="表ではなく JSON の配列で出す")
-    report.add_argument("--weights", help="--by effort の cost を出し直す重みの上書き（例: cache_read=0.025）")
+    report.add_argument("--weights", help="--by effort の cost、--by task の main_cost・side_cost・sub_cost を"
+                                          "計算し直す重みの上書き（例: cache_read=0.025）")
+    report.add_argument("--role", help="hc.role がこの値の記録だけ使う（例: worker）")
     report.add_argument("--label", action="append",
                         help="--by effort の組の分け方に足す hc のラベル（繰り返し可。既定: route）")
     report.add_argument("--by", choices=("session", "task", "effort"), default="session",

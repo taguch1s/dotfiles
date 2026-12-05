@@ -202,7 +202,16 @@ claude-token-metrics waste --waste-config ./waste.json --weights cache_read=0.1 
 - `compression`：`agent_result_bytes ÷ subagent_tool_bytes`（小さいほど、委譲で本体の文脈を守れている。分母が 0 なら null）。
 - `main_tool_bytes`：本体（`Agent` の結果を除く）のツール結果のバイト数。`sidechain` は含めない。
 - `unlinked`：meta.json と対応づけられなかったファイルの数。
-- `agents`：サブエージェントごとに `file`、`tool_use_id`、`agent_type`、`model`、`requests`、`tool_calls`、`weighted_cost`、`tokens`（input + cache 作成 + cache 読み込み + output）、`cold_start_tokens`（最初のリクエストの input + cache 作成）、`cold_start_cost`、`result_bytes`（本体に返った結果）、`duplicate_of`（下の `duplicate` の相手の tool_use_id。なければ null）。
+- `agents`：サブエージェントごとに `file`、`tool_use_id`、`agent_type`、`model`、`requests`、`tool_calls`、`weighted_cost`、`tokens`（input + cache 作成 + cache 読み込み + output）、`cold_start_tokens`（最初のリクエストの input + cache 作成）、`cold_start_cost`、`result_bytes`（本体に返った結果）、`duplicate_of`（下の `duplicate` の相手の tool_use_id。なければ null）、`call_order`（本体の Agent 呼び出しの中で何番目か。0 から）、`call_error`（その呼び出しが `is_error` で終わったか）、`unit`・`attempt`（Unit 委譲の依頼文の `unit:`・`attempt:` の行。下の「Unit 委譲の印」）。
+
+### Unit 委譲の印（`unit_subagent`、#35）
+
+`session` と `record` の JSON の `unit_subagent` は、ワーカーが Unit の実装をサブエージェントへ渡す試行（`docs/unit-delegation-trial.md`）のセッションかを表す。
+
+- `request`：本体の最初の人の発言に、行頭から書いた `unit-subagent: on` の行がある（監督役の依頼文の 1 行。hc の `<hc …>` の包みの中でも、行頭から書いてあれば当たる）。
+- `agent`：最初の発言には無いが、本体の Agent の依頼文のどれかが Unit 委譲の依頼（行頭から書いた `unit-subagent: on`・`unit: <ID>`・`attempt: <数>` の 3 行がそろう）である。再開の依頼に行が無いワーカーを見分けるため。
+- `null`：どちらでもない。字下げした行やバッククォートで引いた行は数えない。
+- `agents[].unit`・`attempt` は、Unit 委譲の依頼の依頼文からだけ読む（3 行がそろわない依頼文では null）。
 
 ### `over_delegation`
 
@@ -255,10 +264,10 @@ claude-token-metrics waste --waste-config ./waste.json --weights cache_read=0.1 
 ### `report --by task`
 
 ```bash
-claude-token-metrics report --by task [--since 2026-11-22] [--json]
+claude-token-metrics report --by task [--since 2026-11-22] [--role worker] [--weights cache_read=0.025] [--json]
 ```
 
-`--since` はセッションの `started_at`（UTC）で絞る。タスクごとに 1 行、始まりの早い順。
+`--since` はセッションの `started_at`（UTC）で絞る。`--role` は `hc.role` で絞り、除いた記録の数を stderr に出す（`hc.role` の無い記録も除かれる）。タスクごとに 1 行、始まりの早い順。
 
 | 列（JSON のキー） | 定義 |
 |---|---|
@@ -272,6 +281,11 @@ claude-token-metrics report --by task [--since 2026-11-22] [--json]
 | `context_max`、`models` | 本体の文脈の最大、使ったモデルの一覧 |
 | `effort` | セッションの `effort.value` を重複なく `,` で結んだ物（#53）。`effort` の無い古い記録だけなら `-`（`null`） |
 | `efforts`、`output`、`thinking`、`tokens`、`labels` | JSON だけ: `effort.value` ごとのセッション数、全 scope の出力・thinking・トークンの種類ごとの合計、`hc.labels` のキーごとの値の一覧 |
+| `main_req`、`sub_req` | 本体・サブエージェントの要求の数の合計（`L1.requests`） |
+| `main_cost`、`side_cost`、`sub_cost` | 本体・sidechain・サブエージェントの費用。記録のトークン数（`L0.tokens`）から、そのときの重み（既定 < 設定ファイル < `--weights`）で計算し直す。記録した時の重みに左右されないので、別の時期の記録を同じ重みで比べられる。表には `main_cost` と `sub_cost` だけ出す |
+| `unit_sessions` | `unit_subagent` が null でないセッションの数。表の `unit` 列は `<unit_sessions>/<sessions>` |
+| `unit_retry` | 同じタスクの前の呼び出しと同じ `unit` の、Unit 委譲の依頼の数（差し戻し）。セッションの始まりの順、セッションの中は `call_order` の順に見る。`call_error` の呼び出しは数えない |
+| `unlinked` | `delegation.unlinked` の合計（JSON だけ）。0 でなければ `unit` を読めなかったサブエージェントがあり、`unit_retry` は少なめに出る |
 | `config_hashes` | 記録に含まれる `waste.config_hash` の一覧。2 つ以上なら表の `waste` 列に `*` を付け、stderr に注意を出す（閾値が違う記録を比べている） |
 | `sessions_without_waste` | `waste` の無い（#46 より前の）記録の数。`waste_share` の分母には入るので、0 でなければ低めに出る |
 | `started_at`、`session_ids` | 最初のセッションの開始時刻、セッションの一覧（JSON だけ） |

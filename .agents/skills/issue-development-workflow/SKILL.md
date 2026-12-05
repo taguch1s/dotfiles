@@ -36,6 +36,8 @@ git remote -v
 
 ## 通常モードの Unit
 
+依頼文か handoff に行頭から書いた `unit-subagent: on` の行があるときだけ、同じ directory の `unit-delegation.md` を読んで従う（試行。行が無ければ読まない）。
+
 1. Goal、Done、Non-goals、対象 Unit、focused check を Issue / planning artifact に対応付ける。
 2. `$issue-tdd-implement` と必要な `$issue-layer-implement` に従って、最小の変更を実装し focused check を実行する。
 3. `$adversarial-review` に、Goal / Done、Unit scope、diff、実行 command と結果を渡して light review する。中リスク以上は fresh reviewer を使う。低リスクで利用できない場合だけ `Independence: degraded` と理由を記録する。

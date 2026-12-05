@@ -1195,5 +1195,109 @@ class EffortReportTest(FixtureCase):
         self.assertEqual(self.run_cli("report", "--by", "effort", "--weights", "x=1").returncode, 2)
 
 
+# ---- Unit 委譲の試行（#35）: unit_subagent・agents[].unit・report --by task の列 -----------
+
+UNIT_PROMPT = "unit-subagent: on\nunit: U1\nattempt: {attempt}\nissue: https://example.invalid/1\n"
+
+
+def unit_case(first, prompts, errors=()):
+    """本体の最初の発言と、Agent の依頼文の一覧から case を作る（サブエージェントは各 1 リクエスト）。"""
+    events, subagents = [{"user": first}], {}
+    for number, prompt in enumerate(prompts, 1):
+        tool_id = f"ag{number}"
+        events.append({"req": f"M{number}", "u": [0, 100, 0, 1],
+                       "tools": [[tool_id, "Agent", {"description": "d", "prompt": prompt,
+                                                     "subagent_type": "general-purpose"}]]})
+        events.append({"res": tool_id, "text": "done", "err": tool_id in errors})
+        subagents[f"agent-z{number}"] = {"meta": {"toolUseId": tool_id, "agentType": "general-purpose",
+                                                  "model": "m1"},
+                                         "events": [{"req": "S1", "u": [10, 100, 0, 1]}]}
+    return {"name": "unit", "events": events, "subagents": subagents}
+
+
+class UnitSubagentTest(unittest.TestCase):
+    def metrics(self, case):
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_delegation_case(directory, case)
+            return METRICS.session_metrics(path, dict(METRICS.DEFAULT_WEIGHTS), "default", waste_options())
+
+    def test_request_marker_in_wrapped_first_message(self):
+        last = self.metrics(unit_case('<hc from="t1 supervisor">依頼です。\r\nunit-subagent: on</hc>', []))
+        self.assertEqual(last["unit_subagent"], "request")
+        first = '<hc from="t1 supervisor">依頼です。\nIssue: #9\nunit-subagent: on\nTask: x</hc>'
+        metrics = self.metrics(unit_case(first, [UNIT_PROMPT.format(attempt=1), "review this diff"]))
+        self.assertEqual(metrics["unit_subagent"], "request")
+        agents = metrics["delegation"]["agents"]
+        self.assertEqual([(agent["unit"], agent["attempt"], agent["call_order"]) for agent in agents],
+                         [("U1", 1, 0), (None, None, 1)])
+
+    def test_agent_marker_only_and_quoted_lines_do_not_count(self):
+        first = "【再開】/h.md\n  unit-subagent: on\n`unit-subagent: on`"
+        metrics = self.metrics(unit_case(first, [UNIT_PROMPT.format(attempt=2)]))
+        self.assertEqual(metrics["unit_subagent"], "agent")
+        # 印だけで unit・attempt の無い依頼文（設計を引いた Review など）は数えない
+        metrics = self.metrics(unit_case(first, ["unit-subagent: on\nreview the design"]))
+        self.assertIsNone(metrics["unit_subagent"])
+        self.assertEqual(metrics["delegation"]["agents"][0]["unit"], None)
+
+    def test_no_marker(self):
+        metrics = self.metrics(unit_case("go", ["unit: U1\nattempt: 1"]))
+        self.assertIsNone(metrics["unit_subagent"])
+        self.assertIsNone(metrics["delegation"]["agents"][0]["unit"])
+
+    def test_call_error_is_recorded(self):
+        metrics = self.metrics(unit_case("go", [UNIT_PROMPT.format(attempt=1)] * 2, errors=("ag1",)))
+        self.assertEqual([agent["call_error"] for agent in metrics["delegation"]["agents"]], [True, False])
+
+
+def unit_record(session_id, branch, started, *, unit=None, agents=(), role="worker", main_tokens=None):
+    record = task_record(session_id, branch, cost=1000.0, started=started, role=role)
+    record["main"]["L0"] = {"tokens": main_tokens or {"input": 10, "cache_read": 1000, "output": 2}}
+    record["main"]["L1"] = {"requests": 8, "context": {"max": 100}}
+    record["subagents"]["L0"]["tokens"] = {"cache_creation_1h": 50, "output": 4}
+    record["subagents"]["L1"] = {"requests": 3}
+    record["unit_subagent"] = unit
+    record["delegation"] = {"unlinked": 1, "agents": [
+        {"unit": name, "call_order": order, "call_error": error} for name, order, error in agents]}
+    return record
+
+
+class UnitTaskReportTest(TaskRecordTest):
+    def test_report_by_task_unit_columns(self):
+        branch = "feature/issue-60-x"
+        self.write_records([
+            # 呼び出しの順は call_order で決まる（agents の並びはファイル名の順）
+            unit_record("u1", branch, "2026-12-06T01:00:00Z", unit="request",
+                        agents=[("U2", 1, False), ("U1", 0, True), ("U1", 2, False), ("U1", 3, False)]),
+            unit_record("u2", branch, "2026-12-06T02:00:00Z", agents=[("U2", 0, False), (None, 1, False)]),
+            unit_record("b1", "feature/issue-61-y", "2026-12-05T01:00:00Z"),
+            unit_record("i1", "feature/issue-62-z", "2026-12-05T02:00:00Z", role=None),
+        ])
+        result = self.run_cli("report", "--by", "task", "--role", "worker", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("1 件", result.stderr)
+        rows = {row["task"]: row for row in json.loads(result.stdout)}
+        self.assertEqual(list(rows), ["dotfiles#61", "dotfiles#60"])
+        trial, base = rows["dotfiles#60"], rows["dotfiles#61"]
+        # U1 は失敗した 1 回目を数えず、2 回目以降の 1 件。U2 は次のセッションでもう一度で 1 件
+        self.assertEqual((trial["unit_sessions"], trial["unit_retry"], trial["unlinked"]), (1, 2, 2))
+        self.assertEqual((trial["main_req"], trial["sub_req"]), (16, 6))
+        self.assertEqual(trial["main_cost"], 2 * (10 + 100 + 10))  # 既定の重み
+        self.assertEqual(trial["sub_cost"], 2 * (100 + 20))
+        self.assertEqual((base["unit_sessions"], base["unit_retry"], base["weighted_cost"]), (0, 0, 1000.0))
+
+        heavy = json.loads(self.run_cli("report", "--by", "task", "--weights", "cache_read=0.025",
+                                        "--json").stdout)
+        cost = {row["task"]: row["main_cost"] for row in heavy}
+        self.assertEqual(cost["dotfiles#61"], 10 + 25 + 10)
+        self.assertEqual(cost["dotfiles#62"], 10 + 25 + 10)  # --role なしなら hc.role の無い記録も入る
+
+        table = self.run_cli("report", "--by", "task", "--role", "worker")
+        lines = {line.split()[0]: line.split() for line in table.stdout.splitlines()}
+        self.assertEqual(lines["dotfiles#60"][14:16], ["1/2", "2"])
+        self.assertEqual(lines["dotfiles#61"][7], "-")  # 既存の waste 列の位置は変わらない
+        self.assertEqual(self.run_cli("report", "--weights", "cache_read=0.025").returncode, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
