@@ -10,8 +10,8 @@ role_file="${HC_CLAUDE_ROLE_FILE:-/etc/dotfiles-role}"
 
 usage() {
   cat <<'EOF'
-Usage: hc-supervisor [start] [--cwd DIR] [--model fable|opus]
-       hc-supervisor restart [--cwd DIR] [--model fable|opus]
+Usage: hc-supervisor [start] [--cwd DIR] [--model fable|opus] [--compact-trial]
+       hc-supervisor restart [--cwd DIR] [--model fable|opus] [--compact-trial]
        hc-supervisor status | stop | board [--brief]
        hc-supervisor board set SECTION < LINES | board add SECTION LINE [--due DATE]
        hc-supervisor board line PREFIX [LINE] [--due DATE] | board check
@@ -40,6 +40,12 @@ restart  監督役を作り直す（プロンプトや設定の変更を反映�
          新しい監督役は引き継ぎを読んで続ける。ワーカーは止まらない（--outlive-parent）。
          引き継ぎが書かれなければ、何も止めずに終わる。監督役が自分で実行するときは、
          先に引き継ぎを書いておく（別の terminal に切り離して作り直す）。
+--compact-trial
+         start・restart で起動する監督役のセッション 1 回だけを、作り直さずに自動要約で続ける試行にする
+         （Issue #88 作業 3。決め方と比べ方は docs/compact-trial.md）。最初の依頼文が試行の印で始まり、
+         claude-context-guard はその transcript のセッションだけ、閾値・上限で作り直しを促さず、自動要約の
+         2 回目の後に試行の終わり（いつもの restart）を知らせる。
+         付けない restart で通常の形に戻る。監督役が既にいるときの start は何もしない。
 status   監督役の状態を表示する。
 stop     監督役を止める。監督役が起動したワーカーは止まらない（--outlive-parent）。
 board    監督役の進捗ボード（~/.local/share/hc-supervisor/board.md）を表示する。どのセッションからでも使える。
@@ -166,6 +172,12 @@ restart_request='【再起動の準備】hc-supervisor restart からの依頼�
 
 # 使用上限で opus に作り直した新しい監督役への最初の依頼（restart --after-limit）。前の監督役は引き継ぎを書けていない。
 limit_request='【上限で作り直し】監督を開始してください。前の監督役（fable）は使用上限で止まったので、opus で作り直しました。前の監督役は引き継ぎ（handoff.md）を書いていません。システムプロンプトの「作り直し」の起動時の手順の、上限で作り直したときの行のとおりに立て直してください。'
+
+# 自動要約の試行（start・restart --compact-trial、Issue #88 作業 3）の新しい監督役への最初の依頼。
+# 先頭の印は claude-context-guard の TRIAL_MARKER と同じ。guard は、監督役の transcript の最初の人の発言が
+# この印で始まるセッションだけ、試行の知らせ（作り直しを促さない）を出す。決まりはプロンプトに足さず、この依頼文で渡す。
+trial_marker='【自動要約の試行】'
+trial_request="${trial_marker}監督を開始してください。このセッションは、作り直さずに Claude Code の自動要約（auto compact）で続ける形の試行です（Issue #88 作業 3、docs/compact-trial.md）。このセッションでは、システムプロンプトの「コンテキストの予算と作り直し」の作り直す条件のうち、文脈の閾値・上限・文脈窓の 50% と、ワーカーを 10 件受理した、の 4 つでは作り直しません（claude-context-guard の知らせも作り直しを促しません）。作り直すのは、ユーザーに頼まれたときと、claude-context-guard が試行の終わり（自動要約の 2 回目の後）を知らせたときだけで、手順はいつもどおりです（--compact-trial を付けない hc-supervisor restart なので、通常の形に戻ります）。それ以外の起動時の手順と仕事は、いつもどおりです。"
 
 # 使用上限の知らせ（StopFailure hook）を受けて、監督役が fable なら opus で作り直す。hook の出力と終了コードは
 # Claude Code に無視されるので、何もしないときも黙って 0 で終わる。上限で止まった監督役はもうリクエストを
@@ -513,7 +525,7 @@ restart() {
 $problems"
     mkdir -p "$state_dir"
     hc run --bg --no-parent --rm --no-notify --name "$name-restart" -- \
-      env "${passthrough_env[@]}" bash -c '"$0" restart --handoff-ready --cwd "$1" ${3:+--model "$3"} >>"$2" 2>&1' "$self_path" "$cwd" "$restart_log" "$supervisor_model" >/dev/null
+      env "${passthrough_env[@]}" bash -c '"$0" restart --handoff-ready --cwd "$1" ${3:+--model "$3"} ${4:+--compact-trial} >>"$2" 2>&1' "$self_path" "$cwd" "$restart_log" "$supervisor_model" "${compact_trial#0}" >/dev/null
     printf '別の terminal で作り直します。この監督役はまもなく止まります。結果: %s\n' "$restart_log"
     return
   fi
@@ -1117,6 +1129,7 @@ self_path="$(readlink -f "${BASH_SOURCE[0]}")"
 cwd="$default_cwd"
 handoff_ready=0
 after_limit=0
+compact_trial=0
 board_brief=0
 # 監督役に選べるモデル（hc-claude supervisor の --model と同じ。先頭が既定で、それ以外は
 # claude-supervisor-<モデル> のテンプレートがある）。空なら --model の指定なし。
@@ -1163,6 +1176,11 @@ while (($#)); do
       after_limit=1
       shift
       ;;
+    --compact-trial)
+      [[ "$command" == start || "$command" == restart ]] || die '--compact-trial は start か restart にだけ付けられます'
+      compact_trial=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -1198,6 +1216,8 @@ fi
 if ((after_limit)); then
   supervisor_model=opus
   start_request="$limit_request"
+elif ((compact_trial)); then
+  start_request="$trial_request"
 fi
 
 # on-limit は hook から呼ばれる。hc が無いなどで動けなくても、hook として失敗を出さずに終わる。

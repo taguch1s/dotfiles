@@ -85,7 +85,7 @@ supervisor（dev、role=supervisor、親なし）
 | [hc-supervisor](../.local/bin/hc-supervisor) | 監督役の起動・状態表示・停止と、引き継いだワーカーの起動し直し（`resume-worker`）。dev でだけ起動する |
 | [hc-permission](../.local/bin/hc-permission) | 事故よけの deny リスト（`hook` / `check`） |
 | [templates/claude-supervisor.md](../.config/herdr-core/templates/claude-supervisor.md) / [claude-worker.md](../.config/herdr-core/templates/claude-worker.md) / [claude-worker-sonnet.md](../.config/herdr-core/templates/claude-worker-sonnet.md) | `hc run` のテンプレート（`command: hc-claude supervisor|worker`、Sonnet のワーカーは `hc-claude worker --model sonnet`） |
-| [claude/session-settings.json](../.config/herdr-core/claude/session-settings.json) | hc 上のセッションの設定（`defaultMode: bypassPermissions`、`additionalDirectories`（計測の記録。下記「作業ディレクトリの外の読み取り」）、`sandbox.enabled: false`、`PreToolUse` Bash → `hc-permission hook`、`UserPromptSubmit`・`PostToolUse` → `claude-context-guard`、`SessionEnd` → `claude-token-metrics record`） |
+| [claude/session-settings.json](../.config/herdr-core/claude/session-settings.json) | hc 上のセッションの設定（`defaultMode: bypassPermissions`、`additionalDirectories`（計測の記録。下記「作業ディレクトリの外の読み取り」）、`sandbox.enabled: false`、`PreToolUse` Bash → `hc-permission hook`、`UserPromptSubmit`・`PostToolUse`・`SessionStart`（compact）→ `claude-context-guard`、`SessionEnd` → `claude-token-metrics record`） |
 | [claude/supervisor-prompt.md](../.config/herdr-core/claude/supervisor-prompt.md) / [worker-prompt.md](../.config/herdr-core/claude/worker-prompt.md) | 役割のシステムプロンプト |
 | [herdr-app/mods/supervisor-board](../.config/herdr-app/mods/supervisor-board/main.js) / [layouts/board.json](../.config/herdr-app/layouts/board.json) | Herdr app の監督役ボード。`board` レイアウト（main の複製）で Changes パネルの中身をこの mod に替える |
 
@@ -132,6 +132,7 @@ hc 上の監督役・ワーカーでは、`session-settings.json` の hook で�
 | 何を | hook | 結果 |
 | --- | --- | --- |
 | 文脈予算の警告 | `UserPromptSubmit`・`PostToolUse` → [claude-context-guard](../.local/bin/claude-context-guard) | 直近リクエストの文脈（input + cache 作成 + cache 読み込み）が閾値を超えると「進行中の作業単位を終え、関連作業が続くときだけ handoff」、上限を超えると「残りの作業量にかかわらず安全な区切りで handoff」の警告が `additionalContext` としてセッションに入る。以後は前回の警告から `CLAUDE_CTX_GUARD_INTERVAL`（既定 50000）増えるたびに再警告し、上限を初めて超えたときは間隔に関係なく上限の警告を出す |
+| 自動要約の試行 | `SessionStart`（matcher `compact`）→ claude-context-guard | `hc-supervisor start/restart --compact-trial` で起動した監督役の 1 セッションだけ（transcript の最初の発言が `【自動要約の試行】` で始まる）、上の警告を「作り直さずに続ける」知らせに替え、自動要約の回数を数えて 2 回目の後に試行の終わりを知らせる。ほかのセッションでは何も出さない。決め方と比べ方は [compact-trial.md](compact-trial.md)（Issue #88 作業 3） |
 | トークン記録 | `SessionEnd` → [claude-token-metrics](../.local/bin/claude-token-metrics) `record` | セッションの終了時に `~/.local/share/claude-token-metrics/sessions.jsonl` へ 1 行追記する（`cwd` はそのセッションの作業ディレクトリ。`git.repo`・`git.branch`・`hc.terminal`・`hc.role`（`hc-claude` が export する `HC_CLAUDE_ROLE`）も入る）。`claude-token-metrics report` で一覧、`report --by task` で Issue ごとにまとめて見られる。詳しくは [claude-token-metrics.md](claude-token-metrics.md) |
 
 閾値と上限は `hc-claude` が役割ごとに `CLAUDE_CTX_GUARD_TOKENS`（閾値）と `CLAUDE_CTX_GUARD_LIMIT_TOKENS`（上限）として渡します。値は `hc-claude` が terminal の中で起動したときに決まり、`hc-supervisor restart`（同じ terminal で Claude Code だけを入れ替える）では変わりません。既定を変えた後は `hc-supervisor stop` → `hc-supervisor start` で terminal ごと起動し直します。hc の外（対話）では hook の既定（閾値 200000、上限 225000）が効きます。

@@ -261,6 +261,73 @@ class GuardProcessTest(unittest.TestCase):
         }
         self.assert_silent(self.run_hook(payload=payload))
 
+    # ---- 自動要約の試行（監督役で、最初の人の発言が試行の印で始まる transcript。Issue #88 作業 3） ----
+
+    SUPERVISOR = {"HC_CLAUDE_ROLE": "supervisor"}
+
+    def write_trial_context(self, tokens, first="【自動要約の試行】監督を開始してください。"):
+        self.write_transcript(
+            json.dumps({"type": "user", "isMeta": True, "message": {"role": "user", "content": "<meta>"}}),
+            json.dumps({"type": "user", "message": {"role": "user", "content": first}}),
+            assistant_line(1, tokens - 101, 100),
+        )
+
+    def compact_payload(self, source="compact", session_id="session-1"):
+        return {"session_id": session_id, "transcript_path": str(self.transcript),
+                "hook_event_name": "SessionStart", "source": source}
+
+    def trial_text(self, result, event):
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stderr, "")
+        specific = json.loads(result.stdout)["hookSpecificOutput"]
+        self.assertEqual(specific["hookEventName"], event)
+        text = specific["additionalContext"]
+        # 試行中の知らせは、作り直し・handoff を促す通常の文を含まない。
+        self.assertNotIn("/session-handoff", text)
+        self.assertNotIn("進行中の作業単位を終え", text)
+        return text
+
+    def test_trial_threshold_and_limit_do_not_ask_for_restart(self):
+        self.write_trial_context(210_000)
+        text = self.trial_text(self.run_hook(env=self.SUPERVISOR), "UserPromptSubmit")
+        self.assertIn("210,000", text)
+        self.assertIn("作り直さず", text)
+        self.write_trial_context(230_000)
+        text = self.trial_text(self.run_hook(event="PostToolUse", env=self.SUPERVISOR), "PostToolUse")
+        self.assertIn("230,000", text)
+        self.assertIn("作り直さず", text)
+
+    def test_trial_counts_compactions_and_ends_after_two(self):
+        self.write_trial_context(30_000)
+        first = self.trial_text(self.run_hook(payload=self.compact_payload(), env=self.SUPERVISOR), "SessionStart")
+        self.assertIn("1 回目", first)
+        self.assertIn("作り直さず", first)
+        second = self.trial_text(self.run_hook(payload=self.compact_payload(), env=self.SUPERVISOR), "SessionStart")
+        self.assertIn("2 回目", second)
+        self.assertIn("試行は終わり", second)
+        self.assertIn("--compact-trial を付けない hc-supervisor restart", second)
+        # 終わった後の閾値の知らせも、試行の終わりを知らせ続ける。
+        self.write_trial_context(210_000)
+        after = self.trial_text(self.run_hook(env=self.SUPERVISOR), "UserPromptSubmit")
+        self.assertIn("試行は終わり", after)
+
+    def test_trial_ignores_other_session_starts(self):
+        self.write_trial_context(30_000)
+        self.assert_silent(self.run_hook(payload=self.compact_payload(source="startup"), env=self.SUPERVISOR))
+        self.assertFalse((self.state_dir / "session-1.compactions").exists())
+
+    def test_not_trial_without_marker_or_outside_supervisor(self):
+        # 通常の監督役（印の無い依頼文）と、印があってもワーカーは試行にしない: 通常の警告、SessionStart は黙る。
+        cases = [("監督を開始してください。", self.SUPERVISOR),
+                 ("【自動要約の試行】監督を開始してください。", {"HC_CLAUDE_ROLE": "worker"})]
+        for first, env in cases:
+            with self.subTest(first=first, env=env):
+                self.state_dir.joinpath("session-1").unlink(missing_ok=True)
+                self.write_trial_context(210_000, first=first)
+                self.assert_warning(self.run_hook(env=env), "UserPromptSubmit", 210_000)
+                self.assert_silent(self.run_hook(payload=self.compact_payload(), env=env))
+                self.assertFalse((self.state_dir / "session-1.compactions").exists())
+
     def test_unsafe_session_id_is_silent(self):
         self.write_context(210_000)
         self.assert_silent(self.run_hook(session_id="../escape"))

@@ -98,6 +98,11 @@ if [[ "$(runs)" == "$expected_supervisor" ]]; then
 else
   ng "start の hc run が違う: $(runs)"
 fi
+rm -f "$fixture/live/supervisor"
+reset
+"$launcher" start --compact-trial >/dev/null 2>"$fixture/err"
+[[ "$(runs)" == "${expected_supervisor% *} 【自動要約の試行】監督を開始してください。"* ]] \
+  && ok 'start --compact-trial: 試行の印で始まる最初の依頼文で起動する（claude-context-guard がその印で試行と見分ける）' || ng "start --compact-trial の hc run が違う: $(runs)"
 
 reset
 "$launcher" >/dev/null 2>&1
@@ -223,6 +228,17 @@ run_line="$(runs)"
 [[ "$run_line" == "run --bg --no-parent --rm --no-notify --name supervisor-restart -- env bash -c "*'restart --handoff-ready'*" $home $home/restart.log"* ]] \
   && [[ "$(cmds)" == 'run ' ]] \
   && ok 'restart（監督役自身）: 親のない別の terminal に切り離し、自分では止めない' || ng "監督役自身の restart が違う: $(cmds) / $run_line"
+
+reset
+HC_TERMINAL_ID=t9 "$launcher" restart --compact-trial >/dev/null 2>&1
+[[ "$(runs)" == *'${4:+--compact-trial}'*" $home/restart.log  1" ]] \
+  && ok 'restart --compact-trial（監督役自身）: 切り離した terminal の restart に --compact-trial を渡す' || ng "監督役自身の試行の restart が違う: $(runs)"
+reset
+HC_TERMINAL_ID=t9 "$launcher" restart >/dev/null 2>&1
+[[ "$(runs)" == *" $home/restart.log  " ]] \
+  && ok 'restart（監督役自身、--compact-trial なし）: 試行の印を渡さない' || ng "監督役自身の通常の restart が違う: $(runs)"
+if "$launcher" status --compact-trial >/dev/null 2>"$fixture/err"; then ng 'status に --compact-trial が付いた'; fi
+grep -q 'start か restart にだけ' "$fixture/err" && ok '--compact-trial は start・restart にだけ付けられる' || ng "--compact-trial の拒否が違う: $(<"$fixture/err")"
 
 echo live >"$fixture/live/supervisor"
 reset
@@ -389,6 +405,24 @@ new_claude="$(pgrep -P "$hc_claude_pid" || true)"
   && ok 'restart --model opus: 同じ terminal のまま opus で起動し直し、ラベル model を直す' \
   || ng "restart --model の入れ替えが違う: $(cat "$fixture/claude-model.log") / $(<"$fixture/out") / $(cat "$fixture/hc.log")"
 [[ ! -e "$fixture/home/.local/state/hc-claude/t9.model" ]] && ok 'restart --model: モデルの印は使い終わると消える' || ng 'モデルの印が残った'
+# restart --compact-trial（Issue #88 作業 3）: 同じ terminal のまま、試行の印で始まる依頼文で起動し直す
+# （claude-context-guard はこの依頼文で試行を見分ける）。付けない restart で通常の依頼文に戻る。
+old_claude="$new_claude"
+reset
+"$launcher" restart --handoff-ready --compact-trial >"$fixture/out" 2>&1
+new_claude="$(pgrep -P "$hc_claude_pid" || true)"
+[[ -n "$new_claude" && "$new_claude" != "$old_claude" ]] \
+  && [[ "$(tail -n 1 "$fixture/claude.log")" == 'claude 【自動要約の試行】監督を開始してください。'* ]] \
+  && ok 'restart --compact-trial: 同じ terminal のまま、試行の印で始まる依頼文で起動し直す' \
+  || ng "restart --compact-trial が違う: $(tail -n 1 "$fixture/claude.log") / $(<"$fixture/out")"
+old_claude="$new_claude"
+reset
+"$launcher" restart --handoff-ready >"$fixture/out" 2>&1
+new_claude="$(pgrep -P "$hc_claude_pid" || true)"
+[[ -n "$new_claude" && "$new_claude" != "$old_claude" ]] \
+  && [[ "$(tail -n 1 "$fixture/claude.log")" == 'claude 監督を開始してください。' ]] \
+  && ok 'restart（--compact-trial なし）: 試行の後は通常の依頼文に戻る' \
+  || ng "試行の後の restart が違う: $(tail -n 1 "$fixture/claude.log")"
 kill "$new_claude" 2>/dev/null || true
 wait "$hc_claude_pid" 2>/dev/null || true
 [[ ! -e "$fixture/home/.local/state/hc-claude/t9.pid" ]] && ok 'hc-claude: claude が自分で終われば終わり、pid の印を消す' || ng 'pid の印が残った'

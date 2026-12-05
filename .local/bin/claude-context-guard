@@ -14,6 +14,12 @@ input + cache 作成 + cache 読み込み とする。
 - 状態: CLAUDE_CTX_GUARD_STATE_DIR（既定 ${XDG_STATE_HOME:-~/.local/state}/claude-context-guard）
   にセッションごとのファイルで最後に警告した値を置く
 - 失敗しても exit 0 で何も出さない（hook がセッションを止めないように）
+- 自動要約の試行（監督役〔HC_CLAUDE_ROLE=supervisor〕で、transcript の最初の人の発言が試行の印
+  TRIAL_MARKER で始まるセッション。hc-supervisor start/restart --compact-trial がその依頼文で起動する。
+  Issue #88 作業 3、docs/compact-trial.md）: 閾値・上限の知らせは作り直し・
+  handoff を促さず、そのまま続けるよう知らせる。SessionStart（source が compact）で自動要約の回数を
+  状態に数え（<session_id>.compactions）、TRIAL_COMPACTIONS 回目からは試行の終わり（いつもの作り直し）を知らせる。
+  試行でないときの SessionStart は何も出さない
 """
 
 import json
@@ -29,6 +35,12 @@ DEFAULT_INTERVAL = 50_000
 # 「関連作業が続く」の目安（Issue #61 の試算）。数える義務はない。
 CONTINUE_REQUESTS = 25
 SUPPORTED_EVENTS = {"UserPromptSubmit", "PostToolUse"}
+# hc-supervisor の trial_marker と同じ。環境変数ではなく transcript で見分けるのは、動いている監督役の
+# hc-claude（起動し直しのループ）が古い版のままでも、試行の claude を見分けられるようにするため。
+TRIAL_MARKER = "【自動要約の試行】"
+HEAD_LINES = 200
+# 試行の長さ: 自動要約がこの回数に達したら試行を終える（docs/compact-trial.md の「試行の長さ」）。
+TRIAL_COMPACTIONS = 2
 USAGE_KEYS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 CHUNK_SIZE = 256 * 1024
@@ -153,6 +165,65 @@ def warning_text(current, threshold, limit=DEFAULT_LIMIT, level="threshold"):
     )
 
 
+TRIAL_KEEP_GOING = (
+    "自動要約の試行中（このセッションだけ。Issue #88 作業 3）なので、文脈の大きさでは作り直さず、"
+    "handoff も書かずに、そのまま続けてください。"
+)
+
+
+def is_trial(env, transcript):
+    """試行のセッションか: 監督役で、transcript の最初の人の発言が試行の印で始まる。"""
+    if env.get("HC_CLAUDE_ROLE") != "supervisor" or not isinstance(transcript, str) or not transcript:
+        return False
+    with open(transcript, encoding="utf-8", errors="replace") as stream:
+        for number, raw in enumerate(stream):
+            if number >= HEAD_LINES:
+                return False
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict) or entry.get("type") != "user" or entry.get("isMeta"):
+                continue
+            content = (entry.get("message") or {}).get("content")
+            if isinstance(content, list):
+                content = "".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+            return isinstance(content, str) and content.lstrip().startswith(TRIAL_MARKER)
+    return False
+
+
+def trial_end_text(compactions):
+    return (
+        f"[claude-context-guard] 自動要約が {compactions} 回目になったので、自動要約の試行は終わりです。"
+        "いま処理している報告・相談・依頼を終えたら、いつもの作り直しの手順で作り直してください"
+        "（handoff.md を書き、--compact-trial を付けない hc-supervisor restart。通常の形に戻ります）。"
+    )
+
+
+def trial_warning_text(current, compactions):
+    if compactions >= TRIAL_COMPACTIONS:
+        return trial_end_text(compactions)
+    return f"[claude-context-guard] 直近リクエストの文脈が {current:,} トークンです。" + TRIAL_KEEP_GOING
+
+
+def trial_compaction(payload, env, session_id):
+    """試行のセッションで自動要約が起きた（SessionStart、source が compact）ときの知らせ。"""
+    if payload.get("source") != "compact":
+        return ""
+    path = state_dir(env) / f"{session_id}.compactions"
+    compactions = (read_state(path) or 0) + 1
+    write_state(path, compactions)
+    if compactions >= TRIAL_COMPACTIONS:
+        text = trial_end_text(compactions)
+    else:
+        text = (
+            f"[claude-context-guard] 自動要約しました（{compactions} 回目）。" + TRIAL_KEEP_GOING
+            + f"試行は自動要約の {TRIAL_COMPACTIONS} 回目の後に終わり、そのときに知らせます。"
+        )
+    output = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}
+    return json.dumps(output, ensure_ascii=False)
+
+
 def run(stdin_text, env):
     """hook の出力（JSON 文字列）を返す。何も出さないときは空文字列。"""
     payload = json.loads(stdin_text)
@@ -161,10 +232,13 @@ def run(stdin_text, env):
     event = payload.get("hook_event_name")
     session_id = payload.get("session_id")
     transcript = payload.get("transcript_path")
-    if event not in SUPPORTED_EVENTS or payload.get("agent_id"):
+    if payload.get("agent_id") or event not in SUPPORTED_EVENTS | {"SessionStart"}:
         return ""
     if not isinstance(session_id, str) or not SESSION_ID.fullmatch(session_id):
         return ""
+    trial = is_trial(env, transcript)
+    if event == "SessionStart":
+        return trial_compaction(payload, env, session_id) if trial else ""
     if not isinstance(transcript, str) or not transcript:
         return ""
 
@@ -186,7 +260,10 @@ def run(stdin_text, env):
         write_state(path, new_state)
     if level is None:
         return ""
-    text = warning_text(current, threshold, limit, level)
+    if trial:
+        text = trial_warning_text(current, read_state(state_dir(env) / f"{session_id}.compactions") or 0)
+    else:
+        text = warning_text(current, threshold, limit, level)
     output = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
     return json.dumps(output, ensure_ascii=False)
 
