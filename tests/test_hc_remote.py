@@ -1164,7 +1164,8 @@ class GcpTest(Base):
         self.assertGreater(record["est_usd"], 0)
 
     def test_vm_is_deleted_when_the_run_is_interrupted(self):
-        with mock.patch.object(HC.time, "sleep", side_effect=KeyboardInterrupt):
+        # time.sleep 全体を差し替えると subprocess の内部の待ちでも中断が起きるので、ポーリングの待ちだけを差し替える
+        with mock.patch.object(HC, "wait_poll", side_effect=KeyboardInterrupt):
             code, _, err = self.run_cli("run", "--backend", "gcp", "--", "sleep 3")
         self.assertEqual(code, 130, err)
         self.assertIn("後始末", err)
