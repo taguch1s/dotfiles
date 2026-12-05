@@ -232,9 +232,10 @@ SA の作成・IAM の付与・API の有効化・Secret の作成と更新は�
 
 どの回でも同じ使い方と注意です。引き継ぎに書き写しません。
 
-- hc: `hc send <tN か名前> "<本文>"`（長い本文は Write tool でファイルに書き、`"$(cat <ファイル>)"` で渡す）、`hc wait --children any --timeout 580`、`hc wait <tN> --timeout 60`（ターンが終わっていれば `done` で戻る。【完了】の後、片付けの前に 1 回）、`hc read <tN> --lines 40`、`hc get <名前>`（許可の確認で止まったら `status.msg` にコマンドが出る）、`hc ls --json`（形は `{"terminals":[…]}`。jq は無いので python3 で `address`・`name`・`status`・`parent`・`labels` だけを出す）、`hc kill tN`・`hc rm tN`、`hc keys <名前> enter`。ワーカーの起動は上の「2. ワーカーの起動」、引き継ぎは `hc-supervisor resume-worker`。
+- hc（`--help` は引かず、ここと「2. ワーカーの起動」の形で使う）: `hc send <tN か名前> "<本文>"`（貼って Enter。相手が `blocked` なら打たない。長い本文は Write tool でファイルに書き、`"$(cat <ファイル>)"` で渡す）、`hc wait --children any --timeout 580`（子の次の知らせか自分宛てのメッセージで戻る。秒）、`hc wait <tN> --timeout 60`（ターンが終わっていれば `done` で戻る。【完了】の後、片付けの前に 1 回）、`hc read <tN> --lines 40`（画面とその上の 40 行）、`hc run` は `--bg`（すぐ戻る）・`--outlive-parent`・`--label k=v`（繰り返す）・`--name`（a-z 0-9 - _ の 1〜32 字）・`--cwd` の後にテンプレート名と依頼文、`hc get <名前>`（許可の確認で止まったら `status.msg` にコマンドが出る）、`hc ls --json`（形は `{"terminals":[…]}`。jq は無いので python3 で `address`・`name`・`status`・`parent`・`labels` だけを出す）、`hc kill tN`・`hc rm tN`、`hc keys <名前> enter`。ワーカーの起動は上の「2. ワーカーの起動」、引き継ぎは `hc-supervisor resume-worker`。
 - 届き方: 相談・報告は、ユーザーの入力の形（`pasted_content` の中の `<hc from=…>`）か、そのままの `<hc from=…>` で届きます。ワーカーからの物として処理し、ユーザーの文字が付いていればそれを先に読みます。`hc wait` が `reason: message` で戻ったのに本文が届かなければ、そのワーカーを `hc read` で確かめます。
 - 許可の確認で `blocked` になったワーカーは、`hc get` の `status.msg` でコマンドを読み、無害で依頼の範囲内なら `hc keys <名前> enter` で通し、「path を shell の変数に入れず絶対パスで書く」など止まらない書き方を伝えます。
+- 互いに依存しない読み取り・確認（ファイル、`git`、`gh`、`hc read`）は、1 回の応答にまとめて呼びます（リクエストのたびに文脈全体を読み直すため）。
 - 長い依頼文・Issue 本文は Write tool で scratchpad に書いてから短いコマンドで使います。
 - worktree は `git -C <リポジトリ> worktree add -q -b <ブランチ> <リポジトリ>-worktrees/<名前> origin/main` で作り、リポジトリの準備（mlbot-dev なら `.agents/worktree-setup.sh`）はワーカーに最初にさせます。依頼文の例は `~/.local/share/hc-supervisor/*-request.txt` にあります（要るときに 1 つだけ読む）。
 - 事故よけ hook の誤検知: Bash のコマンドの文字列に、システムを止めるコマンドの名前（英字 4 文字の h…t）が単独の語で入っていると止まります。hc の片付けのコマンド（r…m）と同じコマンドの中にホームの path（チルダで始まるもの）があると止まります。`hc kill`・`hc rm` は、ほかの path を含まない単独のコマンドで 1 つずつ実行します。
