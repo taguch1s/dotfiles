@@ -29,14 +29,30 @@ ng() { printf 'NG   %s\n' "$*" >&2; failures=1; }
 ok() { printf 'OK   %s\n' "$*"; }
 args() { tr '\037' ' ' <"$fixture/bin/args"; }
 
+# 役割が使わない道具（2026-12-06）。--disallowed-tools は値を複数取るので、別のオプションの前に置く。
+worker_deny="AskUserQuestion,SendFeedback,ScheduleWakeup,Artifact,ListAgents,CronCreate,CronDelete,CronList,DesignSync,EnterWorktree,ExitWorktree,RemoteTrigger,PushNotification,SendToProject,SendToProjectContext,McpTaskCheck,EnterPlanMode,ExitPlanMode,mcp__claude-artifacts,mcp__claude_ai_Claude_Docs"
+supervisor_deny="SendFeedback,ScheduleWakeup,Artifact,DesignSync,mcp__claude-artifacts,mcp__claude_ai_Claude_Docs"
+
 echo dev >"$HC_CLAUDE_ROLE_FILE"
 "$launcher" worker '依頼文'
-expected="--model opus --effort medium --permission-mode bypassPermissions --settings $config/session-settings.json --append-system-prompt-file $config/worker-prompt.md 依頼文"
+expected="--model opus --effort medium --permission-mode bypassPermissions --settings $config/session-settings.json --disallowed-tools $worker_deny --append-system-prompt-file $config/worker-prompt.md 依頼文"
 [[ "$(args)" == "$expected" ]] && ok 'dev: ワーカーを effort medium・bypassPermissions・hc 用 settings・役割のプロンプトで起動する' \
   || ng "ワーカーの引数が違う: $(args)"
 "$launcher" supervisor
 [[ "$(args)" == "--model fable --effort high "*"--append-system-prompt-file $config/supervisor-prompt.md --fallback-model opus" ]] && ok 'dev: 監督役は fable・effort high・監督役のプロンプトで起動する' \
   || ng "監督役の引数が違う: $(args)"
+[[ "$(args)" == *"--settings $config/session-settings.json --disallowed-tools $supervisor_deny --append-system-prompt-file "* ]] \
+  && ok '道具: 監督役は使わない道具だけを外す' || ng "監督役の外す道具が違う: $(args)"
+# 外す一覧に、役割が使う道具が入っていないこと（ワーカー: Bash・Read・Edit・Write・Skill・Agent など、監督役は加えて
+# AskUserQuestion・Cron*・ListAgents）。
+python3 - "$worker_deny" "$supervisor_deny" <<'EOF' && ok '道具: 役割が使う道具は外さない' || ng '役割が使う道具を外している'
+import sys
+worker, supervisor = (set(a.split(",")) for a in sys.argv[1:3])
+worker_keep = {"Bash", "Read", "Edit", "Write", "Skill", "Agent", "Task", "ToolSearch", "Monitor", "TaskStop", "SendMessage", "WebSearch", "ReportFindings"}
+supervisor_keep = worker_keep | {"AskUserQuestion", "CronCreate", "CronDelete", "CronList", "ListAgents"}
+assert not worker & worker_keep, worker & worker_keep
+assert not supervisor & supervisor_keep, supervisor & supervisor_keep
+EOF
 
 # 監督役が fable のときだけ --fallback-model opus を足す（opus の監督役とワーカーには足さない）。
 fallback=" --fallback-model opus"
@@ -53,7 +69,7 @@ done
 [[ "$worker_bad" == 0 ]] && ok '切り替え先: ワーカーには足さない'
 
 # モデル: 既定は opus。ワーカーだけ役割の直後の --model で opus / sonnet を選べる（#33）。
-worker_tail="--effort medium --permission-mode bypassPermissions --settings $config/session-settings.json --append-system-prompt-file $config/worker-prompt.md"
+worker_tail="--effort medium --permission-mode bypassPermissions --settings $config/session-settings.json --disallowed-tools $worker_deny --append-system-prompt-file $config/worker-prompt.md"
 "$launcher" worker --model sonnet '依頼文'
 [[ "$(args)" == "--model sonnet $worker_tail 依頼文" ]] \
   && ok 'モデル: ワーカーは --model sonnet で sonnet を使い、--model を claude に二重に渡さない' || ng "--model sonnet の引数が違う: $(args)"
@@ -79,7 +95,7 @@ done
   && ok 'モデル: 監督役に許可しないモデルは、警告して既定の fable で起動する' || ng "監督役の --model の扱いが違う: $(args) / $(cat "$fixture/err")"
 
 # effort: ワーカーだけ役割の直後の --effort で替えられる（#53）。既定は medium、値は claude --effort が受け付ける全部。
-effort_tail() { printf '%s' "--effort $1 --permission-mode bypassPermissions --settings $config/session-settings.json --append-system-prompt-file $config/worker-prompt.md"; }
+effort_tail() { printf '%s' "--effort $1 --permission-mode bypassPermissions --settings $config/session-settings.json --disallowed-tools $worker_deny --append-system-prompt-file $config/worker-prompt.md"; }
 effort_ok=1
 for value in low medium high xhigh max; do
   "$launcher" worker --effort "$value" '依頼文' 2>"$fixture/err"
@@ -102,7 +118,7 @@ for bad in High extreme 'high max' 'medium high' ''; do
 done
 [[ "$bad_ok" == 1 ]] && ok 'effort: 許可しない値は警告して medium で起動する（起動は止めない）'
 "$launcher" supervisor --effort low --model opus 2>"$fixture/err"
-[[ "$(args)" == "--model opus --effort high "*"/supervisor-prompt.md" && "$(args)" != *low* ]] && grep -q '監督役の effort は high のまま' "$fixture/err" \
+[[ "$(args)" == "--model opus --effort high "*"/supervisor-prompt.md" && "$(args)" != *"--effort low"* ]] && grep -q '監督役の effort は high のまま' "$fixture/err" \
   && ok 'effort: 監督役への --effort は警告して無視する（high のまま）' || ng "監督役の --effort の扱いが違う: $(args) / $(cat "$fixture/err")"
 python3 - "$repository_root/.config/herdr-core/templates/claude-supervisor.md" "$repository_root/.config/herdr-core/templates/claude-supervisor-opus.md" \
   "$repository_root/dotfiles.toml" <<'PY' && ok 'テンプレート: claude-supervisor は fable（--model なし）、claude-supervisor-opus は --model opus、どちらも link する' \
@@ -239,6 +255,16 @@ assert s["sandbox"]["enabled"] is False
 commands = [h["command"] for g in s["hooks"]["PreToolUse"] for h in g["hooks"]]
 assert any("hc-permission" in c and c.endswith(" hook") for c in commands)
 assert "PermissionRequest" not in s["hooks"]
+EOF
+
+# 使わない skill を外す（2026-12-06）。監督役・ワーカーのプロンプトと規約が使う skill は外さない。
+python3 - "$repository_root/.config/herdr-core/claude/session-settings.json" <<'EOF' && ok 'session-settings: 使わない skill だけを skillOverrides で外す' || ng 'session-settings の skillOverrides が違う'
+import json, sys
+overrides = json.load(open(sys.argv[1]))["skillOverrides"]
+assert set(overrides.values()) == {"off"}, overrides
+used = {"git-commit", "pr-description", "session-handoff", "issue-development-workflow", "adversarial-review",
+        "implementation-cycle", "code-review", "simplify", "verify", "debug"}
+assert not used & set(overrides), used & set(overrides)
 EOF
 
 # 作業ディレクトリの外の記録（#44）。~/.claude/settings.json の blockReadsOutsideWorkingDirectories: true は
