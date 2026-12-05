@@ -60,12 +60,20 @@ function parseBoard(text) {
 
 const bullet = (line) => line.replace(/^(?:[-*]|\d+[.)])\s+/, "");
 
-// 進行中: 「- <名前>（tN）<リポジトリ> Issue #<番号> [<モデル> / <経路>]: <段階>（HH:MM 時点）」。
+// 進行中: 「- <名前>（tN）<リポジトリ> Issue #<番号>: <段階>（HH:MM 時点）」。モデル・経路・引き継ぎ回数は
+// hc のラベルから出す（前の形の「[<モデル> / <経路>]」が行にあればそれを使う）。
 // 形が崩れた行は null を返し、普通の文として出す。
 function parseActive(line) {
-  const m = /^-\s+(.+?)（(t\w+)）\s*(.*?)\s*\[([^\]]+)\]:\s*(.+?)(?:（(\d{1,2}:\d{2})\s*時点）)?$/.exec(line);
+  const m = /^-\s+(.+?)（(t\w+)）\s*(.*?)(?:\s*\[([^\]]+)\])?:\s+(.+?)(?:（(\d{1,2}:\d{2})\s*時点）)?$/.exec(line);
   if (!m) return null;
-  return { name: m[1], terminal: m[2], sub: m[3], model: m[4], text: m[5], time: m[6] ?? "" };
+  return { name: m[1], terminal: m[2], sub: m[3], model: m[4] ?? "", text: m[5], time: m[6] ?? "" };
+}
+
+// ワーカーの terminal のラベルから「opus / Full・引き継ぎ 2」を作る（resume-worker と起動時に付く）。
+function workerLabel(labels) {
+  const l = labels ?? {};
+  const model = [l.model, l.route].filter(Boolean).join(" / ");
+  return [model, +l.handoffs ? `引き継ぎ ${l.handoffs}` : ""].filter(Boolean).join("・");
 }
 
 // 完了: 「- Issue #<番号> <PR URL> [<モデル> / <経路>、差し戻し N]: <結果> HH:MM」。
@@ -212,9 +220,11 @@ export default class SupervisorBoard extends View {
 
   activeTable(lines, t) {
     const head = this.tableHead([["名前 / Issue", null], ["モデル / 経路", 92], ["時刻", 38]], t);
+    const byAddress = new Map(terminals().map((w) => [w.address, w]));
     return v_flex().child(head).children(lines.map((line, i) => {
       const x = parseActive(line);
       if (!x) return this.plainRow(`active-${i}`, line, t);
+      x.model = x.model || workerLabel(byAddress.get(x.terminal)?.labels);
       return this.tableRow(`active-${i}`, [
         v_flex().flex_1().min_w(0)
           .child(h_flex().gap(4).min_w(0).child(div().font_semibold().truncate().child(x.name))
@@ -304,7 +314,10 @@ export default class SupervisorBoard extends View {
         : [div().px(8).py(2).text_size(12).text_color(t.dim).child("止まっているセッションはありません")]))
       .child(this.section("ワーカー", workers.length, null, t))
       .child(v_flex().px(6).children(workers.length
-        ? workers.map((w, i) => this.row(`worker-${i}`, { address: w.address, name: w.name || w.address, status: w.status }, t))
+        ? workers.map((w, i) => this.row(`worker-${i}`, {
+          address: w.address, name: w.name || w.address, status: w.status,
+          detail: [w.address, workerLabel(w.labels)].filter(Boolean).join("・"),
+        }, t))
         : [div().px(8).py(2).text_size(12).text_color(t.dim).child("動いているワーカーはいません")]));
 
     let body;

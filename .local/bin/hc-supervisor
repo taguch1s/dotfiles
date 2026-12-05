@@ -13,6 +13,7 @@ usage() {
 Usage: hc-supervisor [start] [--cwd DIR] [--model fable|opus]
        hc-supervisor restart [--cwd DIR] [--model fable|opus]
        hc-supervisor status | stop | board [--brief]
+       hc-supervisor board set SECTION < LINES | board add SECTION LINE | board line PREFIX [LINE]
        hc-supervisor check-handoff [PATH]
        hc-supervisor capacity [--json]
        hc-supervisor resume-worker --from WORKER --cwd WORKTREE --handoff PATH [--name NAME] [--model opus|sonnet] REQUEST
@@ -40,6 +41,13 @@ stop     監督役を止める。監督役が起動したワーカーは止ま�
 board    監督役の進捗ボード（~/.local/share/hc-supervisor/board.md）を表示する。どのセッションからでも使える。
          --brief なら、先頭（題と「更新:」）と「あなたの対応待ち」「次にやること」「進行中」の節だけを出す
          （監督役が起動時に読む物）。
+         set・add・line は監督役が 1 か所だけを書き換える物。SECTION は節の名前（の一部。対応待ち・
+         次にやること・進行中・完了）。
+         set は節の中身を標準入力の行で置き換え、add は節の先頭に 1 行足し（「完了」は 5 行まで残す）、
+         line は PREFIX で始まる 1 行を LINE に置き換える（LINE が無ければ消す。当たる行が 0 か 2 行以上なら
+         書き換えずに終了コード 1）。どれも「更新:」を今の時刻にし、行の中の {hm} を今の HH:MM にする。
+         ボードが無ければ 4 つの節のひな形から作り、4 つの節の外の行・節は外す。上限
+         （HC_SUPERVISOR_BOARD_MAX_BYTES、既定 8192 バイト）を超えたら注意を出す。
 check-handoff
          監督役の引き継ぎ（既定 ~/.local/share/hc-supervisor/handoff.md）が、ひな形の題・見出し・順番を守り、
          上限（HC_SUPERVISOR_HANDOFF_MAX_BYTES、既定 6144 バイト）以下かを確かめる。崩れていれば理由を出して
@@ -61,6 +69,7 @@ resume-worker
          新しいワーカーの名前は --name、無ければ前のワーカーと同じ名前。
          モデルは --model、無ければ前のワーカーのラベル model（無い・不正なら opus）。opus は
          テンプレート claude-worker、sonnet は claude-worker-sonnet で起動し、ラベル model に残す。
+         前のワーカーのラベル route（経路の見立て）があれば、新しいワーカーにも付ける。
          監督役が実行する。
 on-limit Claude Code の StopFailure hook（session-settings.json、matcher rate_limit）から呼ぶ。標準入力の
          hook 入力の error が rate_limit（使用上限）で、呼んだのが監督役（HC_CLAUDE_ROLE=supervisor、
@@ -431,6 +440,10 @@ resume_worker() {
   fi
   local template=claude-worker
   [[ "$model" == opus ]] || template="claude-worker-$model"
+  # 経路の見立て（ラベル route。ボードの表示に使う）も前のワーカーから引き継ぐ。無ければ付けない。
+  local route route_label=()
+  route="$(json_value label "$json" route)"
+  [[ -z "$route" ]] || route_label=(--label "route=$route")
   [[ -n "$new_name" ]] || die "前のワーカーの名前が分かりません。--name で新しいワーカーの名前を指定してください。"
   # 前のワーカーと別の terminal の名前で起動するとき、その名前の terminal が既にあれば、
   # 起動の成否を見分けられないので止める（--from は名前でも tN でもよいので、両方と比べる）。
@@ -447,10 +460,107 @@ resume_worker() {
   # 待ち続けないよう、--timeout で切り上げる（terminal は動いたまま。結果の first_message.sent で分かる）。
   # 引き継ぎ回数のラベルは起動と同時に付ける（後から付けると、付け損ねたときに回数が 0 に戻る）。
   hc run --bg --timeout 60 --outlive-parent --label role=worker --label "handoffs=$count" --label "model=$model" \
-    --name "$new_name" --cwd "$worktree" \
+    "${route_label[@]}" --name "$new_name" --cwd "$worktree" \
     "$template" "$(resume_request "$real_handoff" "$count" "$request")" || true
   exists "$new_name" || die "新しいワーカーを起動できませんでした（hc ls で確認してください）。handoff は $real_handoff にあります（引き継ぎ $count 回目）。"
   printf '新しいワーカーを起動しました: %s（引き継ぎ %s 回目、モデル %s、handoff: %s）\n' "$new_name" "$count" "$model" "$real_handoff"
+}
+
+# 進捗ボードの 1 か所だけを書き換える（監督役が python で毎回ファイル全体を読み書きしないため）。
+# set <節>（標準入力で節の中身を置き換える）・add <節> <行>（節の先頭に足す）・line <先頭> [<行>]
+# （<先頭> で始まる 1 行を置き換える。<行> が無ければ消す）。どれも「更新:」を今の時刻にし、行の中の
+# {hm} を今の HH:MM にする。「完了」の節は 5 行まで残す。4 つの節の外の行（前の形の先頭の経緯の行や
+# 「要確認の判断」の節）は外す。書いた後のバイト数を出し、上限を超えたら注意を出す。
+board_edit() {
+  local action="${1:-}"
+  case "$action" in
+    set) (($# == 2)) || { usage >&2; exit 2; } ;;
+    add) (($# == 3)) || { usage >&2; exit 2; } ;;
+    line) (($# == 2 || $# == 3)) || { usage >&2; exit 2; } ;;
+    *) usage >&2; exit 2 ;;
+  esac
+  local stdin_file=""
+  if [[ "$action" == set ]]; then
+    stdin_file="$(mktemp)"
+    cat >"$stdin_file"
+  fi
+  mkdir -p "$(dirname "$board")"
+  local status=0
+  HC_BOARD="$board" HC_BOARD_STDIN="$stdin_file" HC_BOARD_MAX="$board_max_bytes" python3 - "$@" <<'PY' || status=$?
+import datetime, os, sys
+
+path, limit = os.environ["HC_BOARD"], int(os.environ["HC_BOARD_MAX"])
+action, args = sys.argv[1], sys.argv[2:]
+now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+fill = lambda s: s.replace("{hm}", now[-5:])
+# ボードの節（順番もこのとおり）。ほかの節と、題・「更新:」以外の先頭の行は書くときに外す（ボードは記録ではない）。
+names = ["あなたの対応待ち", "次にやること", "進行中", "完了（直近 5 件）"]
+keys = ["対応待ち", "次にやること", "進行中", "完了"]
+
+
+def fail(msg):
+    print(f"hc-supervisor: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def clean(rows, key):
+    # 空行と「なし」を除く。完了は 5 行まで。
+    rows = [r for r in rows if r.strip() and r.strip() != "なし"]
+    return rows[:5] if key == "完了" else rows
+
+
+body = {k: [] for k in keys}
+dropped = 0
+cur = None
+try:
+    text = open(path, encoding="utf-8").read()
+except FileNotFoundError:
+    text = ""
+for line in text.split("\n"):
+    if line.startswith("## "):
+        cur = next((k for k in keys if k in line), None)
+        dropped += cur is None
+    elif cur:
+        body[cur].append(line)
+    elif line.strip() and not line.startswith("# ") and not line.startswith("更新:"):
+        dropped += 1
+
+
+def pick(arg):
+    key = next((k for k, n in zip(keys, names) if arg and arg in n), None)
+    return key or fail(f"節「{arg}」はありません（{'・'.join(names)} のどれか）。書き換えていません。")
+
+
+if action == "set":
+    key = pick(args[0])
+    body[key] = [fill(l) for l in open(os.environ["HC_BOARD_STDIN"], encoding="utf-8").read().split("\n")]
+elif action == "add":
+    key = pick(args[0])
+    body[key] = [fill(args[1])] + clean(body[key], key)
+else:
+    hits = [(k, i) for k in keys for i, l in enumerate(body[k]) if args[0] and l.startswith(args[0])]
+    if not hits:
+        fail(f"「{args[0]}」で始まる行がボードの節にありません。書き換えていません。")
+    if len(hits) > 1:
+        fail(f"「{args[0]}」で始まる行が {len(hits)} 行あります。先頭を長くしてください。書き換えていません。")
+    k, i = hits[0]
+    body[k][i:i + 1] = [fill(args[1])] if len(args) > 1 and args[1] else []
+out = ["# 監督役ボード", "更新: " + now, ""]
+for k, n in zip(keys, names):
+    out += ["## " + n] + (clean(body[k], k) or ["なし"])
+text = "\n".join(out) + "\n"
+tmp = path + ".tmp"
+open(tmp, "w", encoding="utf-8").write(text)
+os.replace(tmp, path)
+size = len(text.encode("utf-8"))
+print(f"ボードを書きました（{now}、{size} バイト）")
+if dropped:
+    print(f"4 つの節の外にあった {dropped} 行・節を外しました（経緯は decisions.md と監督役の会話に残っています）")
+if size > limit:
+    print(f"注意: ボードが上限 {limit} バイトを超えています。済んだ行を消し、長い行を 1 行に縮めてください")
+PY
+  [[ -z "$stdin_file" ]] || rm -f "$stdin_file"
+  return "$status"
 }
 
 # 今あと何個ワーカーを起動してよいかを、ホストの資源から決めて出す（読み取りだけ。終了コードは常に 0）。
@@ -624,6 +734,8 @@ state_dir="${XDG_DATA_HOME:-$HOME/.local/share}/hc-supervisor"
 default_cwd="$state_dir"
 handoff="$state_dir/handoff.md"
 board="$state_dir/board.md"
+# ボードの上限。4 つの節に今の状態だけを書けば収まる大きさ（記録ではないので、超えたら古い行を消す）。
+board_max_bytes="${HC_SUPERVISOR_BOARD_MAX_BYTES:-8192}"
 restart_log="$state_dir/restart.log"
 # hc-claude が監督役の claude の pid と入れ替えの印を置く場所（hc-claude と同じ既定値）。
 claude_state_dir="${HC_CLAUDE_STATE_DIR:-$HOME/.local/state/hc-claude}"
@@ -648,7 +760,8 @@ is_supervisor_model() {
 }
 # resume-worker・capacity は自分の引数を持つので、ここでは読まずに後で渡す。
 resume_args=()
-if [[ "$command" == resume-worker || "$command" == capacity || "$command" == check-handoff ]]; then
+if [[ "$command" == resume-worker || "$command" == capacity || "$command" == check-handoff \
+  || ("$command" == board && $# -gt 0 && "$1" != --brief) ]]; then
   resume_args=("$@")
   set --
 fi
@@ -696,6 +809,11 @@ done
 if [[ "$command" == capacity ]]; then
   capacity "${resume_args[@]}"
   exit 0
+fi
+# board の書き換えは hc を使わない（admin でも使える）。
+if [[ "$command" == board && ${#resume_args[@]} -gt 0 ]]; then
+  board_edit "${resume_args[@]}"
+  exit $?
 fi
 # check-handoff も読み取りだけ。
 if [[ "$command" == check-handoff ]]; then

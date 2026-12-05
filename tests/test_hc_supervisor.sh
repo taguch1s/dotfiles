@@ -353,6 +353,51 @@ out="$("$launcher" board --brief 2>&1)" \
   && [[ "$out" == $'# 監督役ボード\n更新: 2026-11-21 21:40\n\n## あなたの対応待ち\n- 確認 A\n## 次にやること\n1. B\n## 進行中\n- C' ]] \
   && ok 'board --brief: 先頭と「あなたの対応待ち」「次にやること」「進行中」だけを出す' || ng "board --brief の表示が違う: $out"
 if "$launcher" status --brief >/dev/null 2>&1; then ng 'board 以外の --brief を受け付けた'; else ok '--brief は board にだけ付けられる'; fi
+
+# board set・add・line: 1 か所だけを書き換え、「更新:」を今の時刻にし、4 つの節だけを残す（hc は使わない）。
+section_of() { awk -v h="## $1" 'index($0, h) == 1 { on = 1; next } /^## / { on = 0 } on' "$board_file"; }
+stamp_re='^更新: [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}$'
+rm -f "$board_file"
+reset
+"$launcher" board add 進行中 '- w1（t5）repo Issue #1: 実装中（{hm} 時点）' >"$fixture/out" 2>&1 \
+  && [[ "$(sed -n 1p "$board_file")" == '# 監督役ボード' && "$(sed -n 2p "$board_file")" =~ $stamp_re ]] \
+  && [[ "$(grep '^## ' "$board_file" | tr '\n' '|')" == '## あなたの対応待ち|## 次にやること|## 進行中|## 完了（直近 5 件）|' ]] \
+  && [[ "$(section_of 進行中)" =~ ^'- w1（t5）repo Issue #1: 実装中（'[0-9]{2}:[0-9]{2}' 時点）'$ ]] \
+  && [[ "$(section_of あなたの対応待ち)" == なし && -z "$(cmds)" ]] \
+  && ok 'board add: ボードが無ければ 4 つの節のひな形から作り、節の先頭に足して {hm} を今の時刻にする（hc を使わない）' \
+  || ng "board add が違う: $(<"$fixture/out") / $(cat "$board_file")"
+"$launcher" board line '- w1（' '- w1（t5）repo Issue #1: PR を作った' >/dev/null \
+  && [[ "$(section_of 進行中)" == '- w1（t5）repo Issue #1: PR を作った' ]] \
+  && ok 'board line: 先頭で探した 1 行を置き換える' || ng "board line の置き換えが違う: $(cat "$board_file")"
+"$launcher" board line '- w1（' >/dev/null && [[ "$(section_of 進行中)" == なし ]] \
+  && ok 'board line: 新しい行が無ければ消し、空の節は「なし」にする' || ng "board line の削除が違う: $(cat "$board_file")"
+for n in 1 2 3 4 5 6; do "$launcher" board add 完了 "- 作業 $n" >/dev/null; done
+[[ "$(section_of 完了 | tr '\n' '|')" == '- 作業 6|- 作業 5|- 作業 4|- 作業 3|- 作業 2|' ]] \
+  && ok 'board add: 「完了」は新しい順に 5 行まで残す' || ng "完了の上限が違う: $(section_of 完了)"
+printf '1. A\n\n2. B\n' | "$launcher" board set 次に >/dev/null && [[ "$(section_of 次にやること)" == $'1. A\n2. B' ]] \
+  && ok 'board set: 節の中身を標準入力の行で置き換える（空行は外す）' || ng "board set が違う: $(cat "$board_file")"
+"$launcher" board add 次にやること '0. X' >/dev/null
+"$launcher" board add 進行中 '1. Y' >/dev/null
+before="$(cat "$board_file")"
+if "$launcher" board line '1. ' x >"$fixture/out" 2>&1; then ng 'board line: 2 行に当たる先頭で書き換えた'
+else [[ "$(cat "$board_file")" == "$before" ]] && grep -q '2 行あります' "$fixture/out" \
+  && ok 'board line: 当たる行が 2 行以上なら書き換えずに失敗する' || ng "複数一致の扱いが違う: $(<"$fixture/out")"; fi
+if "$launcher" board line '- 無い行' >"$fixture/out" 2>&1; then ng 'board line: 無い行で成功した'
+else [[ "$(cat "$board_file")" == "$before" ]] && ok 'board line: 当たる行が無ければ書き換えずに失敗する' || ng '無い行で書き換えた'; fi
+if "$launcher" board add 要確認の判断 '- x' >/dev/null 2>&1; then ng 'board add: 4 つ以外の節に書いた'
+else ok 'board add: 4 つの節以外には書かない'; fi
+# 前の形のボード（先頭の経緯の行、「要確認の判断」の節）は、最初に書いたときに 4 つの節だけにする。
+printf '%s\n' '# 監督役ボード' '更新: 2026-11-21 21:40' '（21:00: 作り直した）' '' '## あなたの対応待ち' '- 【確認】A' \
+  '## 次にやること' '1. B' '## 進行中' '- w2（t6）repo [opus / Full]: C（21:00 時点）' '## 完了（直近 5 件）' '- D' \
+  '## 要確認の判断' '- D-20261121-2100: E' >"$board_file"
+"$launcher" board line '- 【確認】A' >"$fixture/out" \
+  && [[ "$(sed 2d "$board_file")" == "$(printf '%s\n' '# 監督役ボード' '' '## あなたの対応待ち' 'なし' '## 次にやること' '1. B' \
+    '## 進行中' '- w2（t6）repo [opus / Full]: C（21:00 時点）' '## 完了（直近 5 件）' '- D')" ]] \
+  && grep -q '3 行・節を外しました' "$fixture/out" \
+  && ok 'board: 前の形のボードも書き換えられ、経緯の行と 4 つ以外の節を外したことを知らせる' \
+  || ng "前の形のボードの扱いが違う: $(<"$fixture/out") / $(cat "$board_file")"
+HC_SUPERVISOR_BOARD_MAX_BYTES=100 "$launcher" board add 完了 '- F' >"$fixture/out" && grep -q '上限 100 バイトを超えています' "$fixture/out" \
+  && ok 'board: 上限（HC_SUPERVISOR_BOARD_MAX_BYTES）を超えたら注意を出す（書くのは止めない）' || ng "上限の注意が無い: $(<"$fixture/out")"
 echo dev >"$HC_CLAUDE_ROLE_FILE"
 
 # resume-worker: 引き継ぎを送ったワーカーを片付け、同じ worktree で新しいワーカーを handoff 付きで起動する。
@@ -391,6 +436,10 @@ resume --from w1 --cwd "$repo" --handoff "$worker_handoff" '依頼' || true
   && ok 'resume-worker: 前のワーカーのラベル model=sonnet を引き継ぎ、claude-worker-sonnet で起動してラベルに残す' \
   || ng "モデルの引き継ぎが違う: $(runs) / $(<"$fixture/err")"
 grep -q 'モデル sonnet' "$fixture/out" && ok 'resume-worker: 起動したモデルを表示する' || ng "モデルの表示がない: $(<"$fixture/out")"
+worker_ready '{"role":"worker","model":"sonnet","route":"Compact"}'
+resume --from w1 --cwd "$repo" --handoff "$worker_handoff" '依頼' || true
+[[ "$(runs)" == *' --label model=sonnet --label route=Compact --name w1 '* ]] \
+  && ok 'resume-worker: 前のワーカーのラベル route（経路の見立て）を新しいワーカーにも付ける' || ng "route の引き継ぎが違う: $(runs)"
 worker_ready '{"role":"worker","model":"sonnet"}'
 resume --from w1 --cwd "$repo" --handoff "$worker_handoff" --model opus '依頼' || true
 [[ "$(run_model)" == 'opus claude-worker' ]] && ok 'resume-worker: --model opus で前のワーカーのモデルより明示指定を優先する' \

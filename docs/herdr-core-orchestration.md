@@ -28,7 +28,8 @@ TUI 版 `herdr` と herdr-core は別の実行基盤です。TUI で起動した
 権限確認がなくなったので、作業が止まるのは判断待ちのときだけです。そこでユーザーに事前承認を求めず、監督役が決めて進めさせ、決めたことを記録してユーザーが後から確かめて直す形にしています。
 
 - ワーカーは仕様・設計の判断もユーザーに聞かず、`hc send supervisor` で相談します（skill の「ユーザーに確認する」も監督役への相談に読み替える）。
-- 監督役は 1 つに決め、`~/.local/share/hc-supervisor/decisions.md` に `D-YYYYMMDD-HHMM` の ID で記録してから返します。記録には相談・決定・理由・退けた案・影響と直し方を書きます。
+- 監督役は 1 つに決め、`~/.local/share/hc-supervisor/decisions.md` に `D-YYYYMMDD-HHMM` の ID で記録してから返します。記録は、普通の判断なら相手と「決定。理由」の 2 行です（ID・日時・判断者は `rec.py` が付ける）。取り消しにくい判断と、Issue の要求・Non-goals から外れる判断だけ、退けた案と影響と直し方を足します。
+  - こうした理由: 2026-11-28〜12-05 の監督役の出力 2.79M トークンのうち、判断記録の追記が 23%・ボードの書き換えが 14% だった。直近 3 日の実測で、1 件 834 字の記録のうち相談・退けた案・影響と直し方が 37%。ユーザーの訂正は 616 件に 16 行。調査の提案「記録をモデルに書かせない。…判断記録は 1〜2 行にします」を、ユーザーが 2026-12-05 に「1-4 を subagent opus で進めてください」と承認した。
 - 監督役が決めるのは作り方（設計、実装、データ形式、PR の分け方、頼まれた作業の中の順番）です。方針（何を目指すか、採否の基準、金や 1 回しか読めないデータの使い方）の根拠にできるのはユーザーが言ったことだけで、監督役やワーカーが Issue・docs に書いた方針は、ユーザーの発言と明記されていなければ根拠にしません。前の Issue・実験でエージェントが置いた条件も、次の Issue の根拠にしません。条件を守るための新しい仕組み・資源・手順も足さず、今ある物に足すいちばん単純な形を先に選びます。
 - 監督役は、1 日の終わりかユーザーが区切りを言ったときに、3 行で報告します（地図の出口の条件に近づいたこと、近づかなかった作業とその理由、次の 1 手）。
 - 方針がユーザーの発言から決まらないときも、監督役は止まらず、方針を仮定しません。候補・データ・先の長さ・執行の形・読む日・試す数を減らす条件は、ユーザーの発言（日付つき）を引けるものだけ書き、引けなければ書かずに広いほうで進めます。ユーザーへの質問は増やしません。
@@ -210,7 +211,7 @@ claude-token-metrics report --by task --since "$(date +%F)"   # <repo>#<n> の�
 - handoff は `issue-development-workflow` / `session-handoff` の形式（`workflow-progress/v1`）のまま、worktree の `git rev-parse --git-path codex-handoffs` の下（Git 管理外）に置きます。引き継ぐたびに同じファイルを更新します。
 - 同じ worktree を 2 つのワーカーが同時に編集しないよう、`resume-worker` は前のワーカーを止めて消えたことを確かめてから起動します。前のワーカーがまだ `working`、`role=worker` でない、見つからない（回数が分からない）ときは、何も止めず起動もしません。
 - `resume-worker` は handoff が `--cwd` の `codex-handoffs` の下にある既存ファイルの絶対 path であることを確かめます。中身（branch・HEAD・next safe action）が今の worktree と合うかは、新しいワーカーが確かめ、合わなければ推測で再開せず監督役に相談します。
-- 引き継ぎ回数は新しいワーカーのラベル `handoffs` に残り、監督役が進捗ボードの「進行中」にも書きます。3 回を超える（4 回目の）引き継ぎは起動せず、監督役がユーザーに報告します。上限は `HC_SUPERVISOR_MAX_WORKER_HANDOFFS`（監督役の環境）で変えられます。
+- 引き継ぎ回数は新しいワーカーのラベル `handoffs` に残り、Herdr app の監督役ボードがワーカーの行に出します（`resume-worker` は前のワーカーのラベル `model`・`route` も引き継ぐ）。3 回を超える（4 回目の）引き継ぎは起動せず、監督役がユーザーに報告します。上限は `HC_SUPERVISOR_MAX_WORKER_HANDOFFS`（監督役の環境）で変えられます。
 - 起動し直したワーカーの閾値は、テンプレート（`claude-worker` / `claude-worker-sonnet`）どおり既定（閾値 180000、上限 225000）です。
 - 起動し直したワーカーのモデルは、前のワーカーのラベル `model` と同じです（下記「ワーカーのモデル」）。
 
@@ -242,10 +243,10 @@ hc run --bg --outlive-parent --label role=worker --name small-issue --cwd <workt
 監督役は、ワーカーを起動するたびにモデル（Opus / Sonnet）を選びます（Issue #33）。既知パターンの局所変更を単価の安い Sonnet に回し、1 セッションあたりの使用量を下げるためです。監督役自身は判断の質を優先して Opus のままです。
 
 - 選び方の正本は [supervisor-prompt.md](../.config/herdr-core/claude/supervisor-prompt.md) の「モデルの選び方」です。`issue-development-workflow` の経路の見立てで、Full → Opus、Compact / Fast → Sonnet、迷ったら Opus。Sonnet で同じ作業が 2 回うまくいかなければ（失敗・ブロック・差し戻し）、Sonnet で続けずユーザーに報告し、Opus で起動し直すことを推奨します。
-- 起動: Opus は従来どおり `claude-worker`、Sonnet は `claude-worker-sonnet` テンプレート（`command: hc-claude worker --model sonnet`）で起動し、どちらもラベル `model=<opus|sonnet>` を付けます。`hc run` は呼び出し元の環境変数を terminal に渡さないので、モデルは環境変数ではなくテンプレート（= `hc-claude` の引数）で渡します。
+- 起動: Opus は従来どおり `claude-worker`、Sonnet は `claude-worker-sonnet` テンプレート（`command: hc-claude worker --model sonnet`）で起動し、どちらもラベル `model=<opus|sonnet>` と、経路の見立ての `route=<Fast|Compact|Full|->` を付けます。`hc run` は呼び出し元の環境変数を terminal に渡さないので、モデルは環境変数ではなくテンプレート（= `hc-claude` の引数）で渡します。
 - `hc-claude worker --model <名前>`: 役割の直後に置きます。許可は `opus` と `sonnet` だけで（Claude Code の `--model` が受け付ける別名。`claude --help` で確認）、それ以外は警告して opus で起動します（起動は止めない）。`--model` を付けなければ opus で、従来の挙動と同じです。監督役（`hc-claude supervisor`）への `--model` は警告して無視します。
 - 引き継ぎ（`resume-worker`）は、前のワーカーのラベル `model` と同じモデルで起動します（ラベルが無い・不正なら opus）。`--model <opus|sonnet>` で明示もできますが、監督役のプロンプトでは、ラベルの無いワーカーのモデルを補うときだけ使い、引き継ぎでモデルを変えません（途中でのモデル切り替えは #33 の対象外）。許可しない `--model` は、前のワーカーを止めずに拒否します。
-- 比べ方: 監督役は進捗ボードの「進行中」「完了」に `[<モデル> / <経路>]` と差し戻しの回数を書き、ワーカーは PR 本文に `ワーカー: <モデル>（監督役の見立て: <経路>）` を書きます。Issue 1 件あたりのコストは `claude-token-metrics report` の `by_model` で、完了率と差し戻しの回数は PR とボードで、Opus の作業と比べます。単価・使用率の換算は推測で決めず、#20 の calibrate（`by_model`）の実データで確かめます。
+- 比べ方: 動いているワーカーのモデル・経路はボードがラベルから出し、監督役は「完了」に `[<モデル> / <経路>、差し戻し <回数>]` を書き、ワーカーは PR 本文に `ワーカー: <モデル>（監督役の見立て: <経路>）` を書きます。Issue 1 件あたりのコストは `claude-token-metrics report` の `by_model` で、完了率と差し戻しの回数は PR とボードで、Opus の作業と比べます。単価・使用率の換算は推測で決めず、#20 の calibrate（`by_model`）の実データで確かめます。
 
 ### ワーカーの同時数
 
@@ -300,6 +301,7 @@ hc templates       # claude-supervisor / claude-worker / claude-worker-sonnet �
 hc-supervisor      # 監督役を起動。Herdr app のタブから実行すると、そのスペースに「supervisor」タブが出る
 hc-supervisor status
 hc-supervisor board  # 進捗ボードを表示（どのセッションからでも）。--brief で「あなたの対応待ち」「次にやること」「進行中」だけ
+hc-supervisor board line '<先頭>' ['<行>'] | board add <節> '<行>' | board set <節> < 行  # 監督役がボードの 1 か所だけを書き換える
 hc-supervisor check-handoff  # 監督役の引き継ぎがひな形（見出し・順番・6 KB 以下）どおりか確かめる
 hc-supervisor stop # 止める（ワーカーは止まらない）
 hc-supervisor restart  # 引き継ぎを書かせてから、同じ terminal の中で Claude Code を起動し直す（プロンプトや設定の変更を反映する）
@@ -343,11 +345,13 @@ Herdr app の端末での貼り付けは **Ctrl+Shift+V**（または右クリ�
 
 ## 進捗ボード
 
-監督役の画面に出た質問は、その後の出力で流れて見えなくなります。そこで、監督役は今の状態を 1 つのファイルにまとめ直し続けます。
+監督役の画面に出た質問は、その後の出力で流れて見えなくなります。そこで、監督役は今の状態を 1 つのファイルにまとめ直し続けます。経緯の記録ではありません（経緯は判断記録と監督役の会話に残る）。
 
-- ファイル: `~/.local/share/hc-supervisor/board.md`（Git 管理外。書くのは監督役だけ）。節は「あなたの対応待ち」「次にやること」「進行中」「完了（直近 5 件）」。ユーザーに回した質問は、答えるまで「あなたの対応待ち」に残ります。書き方は [supervisor-prompt.md](../.config/herdr-core/claude/supervisor-prompt.md) の「進捗ボード」。
+- ファイル: `~/.local/share/hc-supervisor/board.md`（Git 管理外。書くのは監督役だけ）。節は「あなたの対応待ち」「次にやること」「進行中」「完了（直近 5 件）」の 4 つだけで、1 項目 1 行、8 KB 以下。ユーザーに回した質問は、答えるまで「あなたの対応待ち」に残ります。書き方は [supervisor-prompt.md](../.config/herdr-core/claude/supervisor-prompt.md) の「進捗ボード」。
+- 書く: 監督役は `hc-supervisor board line` / `add` / `set` で 1 か所だけを書き換えます（「更新:」の時刻と、行の中の `{hm}` はコマンドが入れる。「完了」は 5 行まで）。書くたびに 4 つの節だけの形に整え、前の形の先頭の経緯の行や「要確認の判断」の節は外します。上限（`HC_SUPERVISOR_BOARD_MAX_BYTES`、既定 8192）を超えると注意を出します。書くのは、ユーザーがすることか次に起きることが変わったとき（質問・回答、ワーカーの起動・受理・失敗、次の予定の変更）だけです。
+  - こうした理由: 直近 3 日（2026-12-02〜05、19 セッション）の実測で、ボードの書き換え 146 回の出力のうち 33% が毎回書く python（ファイルの読み書きと時刻）、44% が行の本文。相談への回答・ワーカーの引き継ぎ・監督役の作り直しのときの書き換えが 63 回あり、先頭に作り直しの経緯の行がたまって 38 KB になっていた。
 - 読む: どのセッションからでも `hc-supervisor board`（または `cat` で直接）。
-- Herdr app: `board` レイアウトに切り替えると、タブバーの **Changes** ボタンが監督役ボードを開きます。上に hc の状態から自動で出す「あなたの対応待ち」（権限の確認などで止まっているセッション。手動セッションも含む）と「ワーカー」の一覧、下に `board.md` を表示します。行を押すとそのセッションへ移ります（ペインがなければ覗き窓で開く）。ワーカーが作業中なのに `board.md` が 30 分以上更新されていなければ、更新時刻を警告色で出します。
+- Herdr app: `board` レイアウトに切り替えると、タブバーの **Changes** ボタンが監督役ボードを開きます。上に hc の状態から自動で出す「あなたの対応待ち」（権限の確認などで止まっているセッション。手動セッションも含む）と「ワーカー」の一覧（ラベルの `model`・`route`・`handoffs` も出す）、下に `board.md` を表示します。「進行中」の表のモデル・経路も、行に無ければラベルから出します。行を押すとそのセッションへ移ります（ペインがなければ覗き窓で開く）。ワーカーが作業中なのに `board.md` が 30 分以上更新されていなければ、更新時刻を警告色で出します。
 
 導入（`make link` の後、Herdr app を開いた状態で）:
 
