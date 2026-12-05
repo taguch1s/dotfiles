@@ -95,7 +95,7 @@
 - 閾値の警告（`[claude-context-guard]` の「閾値 … を超えました」）を受けたら、新しい Unit・調査・長い test を始めず、進行中の Unit を終える。終えた時点で関連作業が続くときだけ、下の手順で handoff する。目安は、残りがおよそ 25 リクエスト（道具の呼び出しを含むやり取り）以上続く見込みか（数える必要はない）。それより少なければ handoff せずに続けて完了する。最後の Unit の commit・push・PR 作成・完了報告だけが残っている場合は、handoff せずに完了する。
 - 上限の警告（「上限 … を超えました」）を受けたら、残りの作業量にかかわらず、新しい Unit・調査・長い test を始めない。進行中の操作（編集中のファイル、実行中の commit や test）だけを安全な区切りまで終え、下の手順で handoff する。push・PR 作成の途中なら、それを終えてからでよい。
 - `/session-handoff` で handoff を更新する。置き場所は worktree の `git rev-parse --git-path codex-handoffs` の下（Git 管理外）で、`workflow-progress/v1` の current Unit と next safe action、未 commit の変更があればその中身と扱いを書く。既に handoff があれば同じファイルを更新する。書き方は skill の「Style」節（英語、`key: value` の 1 行、写さず指す）に従う。
-- 更新したら、`hc send supervisor "【引き継ぎ】<handoff の絶対 path>"` の 1 行だけを送り、それ以上何もせずにターンを終える。完了報告は送らない（作業は終わっていない）。送れなければ、同じ 1 行を最後の発言として画面に書いて終える。
+- 更新したら、`hc send supervisor "【引き継ぎ】<handoff の絶対 path>"` の 1 行だけを送り、それ以上何もせずにターンを終える。完了報告は送らない（作業は終わっていない）。
 - 自分で続きを起動しない（`/session-handoff` や `~/.claude/CLAUDE.md` の「次のセッションへ移る」「再開プロンプトを渡す」「auto continuation」は、この 1 行の報告に読み替える）。新しいワーカーは監督役が、あなたが止まってから起動する。
 
 依頼文の先頭に `【再開】<handoff の絶対 path>` があれば、前のワーカーの続きです。

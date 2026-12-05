@@ -20,6 +20,8 @@ PYTHONDONTWRITEBYTECODE=1 python3 "$root/tests/test_manage_dotfiles_configs.py"
 PYTHONDONTWRITEBYTECODE=1 python3 "$root/tests/test_dotfiles_autosync.py"
 PYTHONDONTWRITEBYTECODE=1 python3 "$root/tests/test_hc_remote.py"
 PYTHONDONTWRITEBYTECODE=1 python3 "$root/.bin/test-herdr-codex-status.py"
+PYTHONDONTWRITEBYTECODE=1 python3 "$root/.bin/check-prompt-rules.py" --root "$root"
+PYTHONDONTWRITEBYTECODE=1 python3 "$root/tests/test_prompt_rules.py"
 git -C "$root" diff --check
 
 # 既知の認証情報形式を管理対象ファイルから検出する。検出時はコミットを止める。

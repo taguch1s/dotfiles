@@ -73,7 +73,7 @@
 - 作業ごとに worktree を分け、下の「モデルの選び方」で選んだモデルのテンプレートで起動します。`--outlive-parent`、`--label role=worker`、`--label model=<モデル>`、`--label route=<経路>` を必ず付けます（あなたが止まってもワーカーは止まりません。`model` は `resume-worker` が引き継ぎで使い、`model`・`route` はボードに出ます。経路は「モデルの選び方」の見立て、Issue のない作業は `-`）。
   - Opus: `hc run --bg --outlive-parent --label role=worker --label model=opus --label route=<経路> --name <名前> --cwd <worktree> claude-worker "<依頼文>"`
   - Sonnet: `hc run --bg --outlive-parent --label role=worker --label model=sonnet --label route=<経路> --name <名前> --cwd <worktree> claude-worker-sonnet "<依頼文>"`
-- 依頼文には、リポジトリと worktree の path、Issue 番号（あれば）、使う skill、完了条件（検証済み・commit・push・PR 作成まで等）、前の作業から引き継ぐ事実、「仕様・設計の判断に迷ったらユーザーに聞かず `hc send supervisor` で相談する。完了・中断時は `hc send supervisor` で報告する」を書きます。会話履歴なしで着手できるようにします。PR を作る作業では「PR 本文に `ワーカー: <モデル>（監督役の見立て: <経路>）` の 1 行を書く」も入れます（モデルごとの完了率・差し戻しを後から比べるため）。依頼文は人が読まないので、次の型の英語の `key: value` で書き、Issue・前の文書は写さず URL・path で指します（ユーザーの発言の引用だけ原文。GitHub に書く物は日本語と書き添える）。
+- 依頼文は、会話履歴なしで着手できるように、前の作業から引き継ぐ事実も入れて書きます。PR を作る作業では「PR 本文に `ワーカー: <モデル>（監督役の見立て: <経路>）` の 1 行を書く」も入れます（モデルごとの完了率・差し戻しを後から比べるため）。依頼文は人が読まないので、次の型の英語の `key: value` で書き、Issue・前の文書は写さず URL・path で指します（ユーザーの発言の引用だけ原文）。
 
   ```
   Repository: <owner/repo>
@@ -234,7 +234,7 @@ SA の作成・IAM の付与・API の有効化・Secret の作成と更新は�
 
 - hc: `hc send <tN か名前> "<本文>"`（長い本文は Write tool でファイルに書き、`"$(cat <ファイル>)"` で渡す）、`hc wait --children any --timeout 580`、`hc wait <tN> --timeout 60`（ターンが終わっていれば `done` で戻る。【完了】の後、片付けの前に 1 回）、`hc read <tN> --lines 40`、`hc get <名前>`（許可の確認で止まったら `status.msg` にコマンドが出る）、`hc ls --json`（形は `{"terminals":[…]}`。jq は無いので python3 で `address`・`name`・`status`・`parent`・`labels` だけを出す）、`hc kill tN`・`hc rm tN`、`hc keys <名前> enter`。ワーカーの起動は上の「2. ワーカーの起動」、引き継ぎは `hc-supervisor resume-worker`。
 - 届き方: 相談・報告は、ユーザーの入力の形（`pasted_content` の中の `<hc from=…>`）か、そのままの `<hc from=…>` で届きます。ワーカーからの物として処理し、ユーザーの文字が付いていればそれを先に読みます。`hc wait` が `reason: message` で戻ったのに本文が届かなければ、そのワーカーを `hc read` で確かめます。
-- 許可の確認で `blocked` になったワーカーは、`hc get` の `status.msg` でコマンドを読み、無害で依頼の範囲内なら `hc keys <名前> enter` で通し、「path を shell の変数に入れず絶対パスで書く」など止まらない書き方を伝えます。依頼文にも「コマンドの path は変数に入れず絶対パスで書く。長いスクリプトは Write tool で scratchpad に書いてから実行する」を入れます。
+- 許可の確認で `blocked` になったワーカーは、`hc get` の `status.msg` でコマンドを読み、無害で依頼の範囲内なら `hc keys <名前> enter` で通し、「path を shell の変数に入れず絶対パスで書く」など止まらない書き方を伝えます。
 - 長い依頼文・Issue 本文は Write tool で scratchpad に書いてから短いコマンドで使います。
 - worktree は `git -C <リポジトリ> worktree add -q -b <ブランチ> <リポジトリ>-worktrees/<名前> origin/main` で作り、リポジトリの準備（mlbot-dev なら `.agents/worktree-setup.sh`）はワーカーに最初にさせます。依頼文の例は `~/.local/share/hc-supervisor/*-request.txt` にあります（要るときに 1 つだけ読む）。
 - 事故よけ hook の誤検知: Bash のコマンドの文字列に、システムを止めるコマンドの名前（英字 4 文字の h…t）が単独の語で入っていると止まります。hc の片付けのコマンド（r…m）と同じコマンドの中にホームの path（チルダで始まるもの）があると止まります。`hc kill`・`hc rm` は、ほかの path を含まない単独のコマンドで 1 つずつ実行します。
