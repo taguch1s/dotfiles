@@ -80,7 +80,7 @@ function parseDone(line) {
   };
 }
 
-// 要確認の判断: 「- D-YYYYMMDD-HHMM(-N): 決定」。
+// 見出しに「判断」を含む節の行（前の形の「要確認の判断」の節）: 「- D-YYYYMMDD-HHMM(-N): 決定」。
 function parseDecision(line) {
   const m = /^-\s+(D-\d{8}-\d{4}(?:-\d+)?):\s*(.+)$/.exec(line);
   return m ? { id: m[1], text: m[2] } : null;
