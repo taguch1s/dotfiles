@@ -65,9 +65,313 @@ DENY_RULES: list[tuple[str, str]] = [
 ]
 
 
+# --- 照合から外す部分（文面・heredoc の本文・検索語） ---------------------------------
+#
+# 引用符の中・heredoc の本文・コメントと、echo・grep・hc send などの引数は「実行されない文字」なので、
+# 照合の前に空白へ置き換える。ただし、その文字が実行に回りうる形（シェル・インタープリタ・
+# 不明なコマンドがある、コマンド置換が引用符の中にある、など）が 1 つでもあれば何も外さず、
+# 今までどおり文字列全体で照合する。外してよいかの判断は、すべての単純コマンドの名前が
+# 下の「文字を実行しない」一覧に入っているときだけ成り立つ。
+
+# 引数がすべて文字（データ）のコマンド。引数をまるごと照合から外す。
+_DATA_ARG_COMMANDS = frozenset({"echo", "printf", "grep", "egrep", "fgrep", "rg"})
+# 文字列を実行しないコマンド。引用符の中（空白を含むもの）と heredoc の本文だけを外し、
+# 引用符の外の引数は今までどおり照合する（rm -rf ~ などを止めるため）。
+_INERT_COMMANDS = _DATA_ARG_COMMANDS | frozenset({
+    "cat", "tee", "head", "tail", "wc", "ls", "cut", "jq", "cd", "pwd", "mkdir", "touch", "test", "[",
+    "true", "false", "date", "sleep", "rm", "cp", "mv", "basename", "dirname", "realpath", "stat"})
+# git は、文字を実行するオプション（-c、--upload-pack、--exec、grep -O）が無いこれらのサブコマンドだけ。
+_GIT_SUBCOMMANDS = frozenset({
+    "add", "branch", "checkout", "cherry-pick", "clean", "commit", "diff", "fetch", "grep", "log",
+    "ls-files", "merge", "pull", "push", "reset", "restore", "rev-parse", "revert", "rm", "show",
+    "stash", "status", "switch", "tag", "worktree"})
+_GIT_EXEC_OPTIONS = ("--upload-pack", "--receive-pack", "--exec")
+# rg のうち、渡したプログラムを実行するオプション（rg --help の COMMAND を取るもの）。
+_RG_EXEC_OPTIONS = ("--pre", "--hostname-bin")
+_GH_SUBCOMMANDS = frozenset({"api", "auth", "issue", "label", "pr", "release", "repo", "run", "search"})
+# hc send の文面は、相手がシェルの terminal なら実行される。相手は慣習としてエージェントなので
+# 外す（意図して広げた例外。テストにも記録してある）。run・keys・exec などは文字を実行に回すので外さない。
+_HC_SUBCOMMANDS = frozenset({"send", "ls", "get", "read", "kill", "rm", "label", "wait", "interrupt"})
+_KEYWORDS = frozenset({"{", "}", "!", "if", "then", "else", "elif", "fi", "do", "done", "while", "until",
+                       "time", "[[", "]]"})
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
+_SED_PRINT = re.compile(r"[0-9$]+(,[0-9$]+)?p")
+
+
+class _KeepAll(Exception):
+    """文字が実行に回りうる形。何も外さず、文字列全体で照合する。"""
+
+
+class _DataSpans:
+    """コマンド文字列を簡単なシェルの字句規則で読み、照合から外してよい範囲を集める。"""
+
+    def __init__(self, text: str) -> None:
+        self.s, self.n, self.i = text, len(text), 0
+        self.spans: list[tuple[int, int]] = []
+        self.words: list[tuple[str, int, int]] = []
+        self.quoted: list[tuple[int, int]] = []
+        self.cur: list | None = None  # [文字の list, 開始位置]
+        self.heredocs: list[tuple[str, bool, bool]] = []
+        self.continued = False  # ) や ` の直後（外側のコマンドの続きで、名前が分からない）
+        self.in_backtick = False
+        self.writes = False  # ファイルへ書き込む（> や tee・cp・mv）
+        self.runs_git = False  # git・gh を実行する（hook や設定のコマンドを動かす）
+
+    def run(self) -> list[tuple[int, int]]:
+        s, n = self.s, self.n
+        while self.i < n:
+            c = s[self.i]
+            nxt = s[self.i + 1] if self.i + 1 < n else ""
+            if c in " \t":
+                self._end_word()
+                self.i += 1
+            elif c == "\n":
+                self._end_command()
+                self.i += 1
+                self._read_heredocs()
+            elif c == "\\":
+                if nxt == "\n":
+                    self.i += 2
+                else:
+                    self._add(s[self.i:self.i + 2])
+                    self.i += 2
+            elif c == "'":
+                end = s.find("'", self.i + 1)
+                if end < 0:
+                    raise _KeepAll
+                self._quoted(end + 1, s[self.i + 1:end])
+            elif c == '"':
+                end = self._double_quote_end()
+                self._quoted(end + 1, s[self.i + 1:end])
+            elif c == "$" and nxt == "'":
+                end = self._ansi_quote_end()
+                self._quoted(end + 1, s[self.i + 2:end])
+            elif c in "$(" and s.startswith("((", self.i + (c == "$")):
+                raise _KeepAll  # 算術式（<< を heredoc と読み違えないよう、外さない）
+            elif c == "$" and nxt == "(":
+                self._end_command()
+                self.i += 2
+            elif c == "(":
+                self._end_command()
+                self.i += 1
+            elif c == ")":
+                self._end_command()
+                self.continued = True
+                self.i += 1
+            elif c == "`":
+                self._end_command()
+                self.continued = self.in_backtick
+                self.in_backtick = not self.in_backtick
+                self.i += 1
+            elif c in ";|":
+                self._end_command()
+                self.i += 1
+            elif c == "&":
+                if (self.i > 0 and s[self.i - 1] in "<>") or nxt == ">":
+                    self._add(c)
+                else:
+                    self._end_command()
+                self.i += 1
+            elif c == "#" and self.cur is None:
+                # コメントは外さず照合する（# をコメントと読まないシェルでも、中の語を見落とさない）。
+                # 引用符があると、その読み方で引用符の範囲がずれるので外さない。
+                end = s.find("\n", self.i)
+                end = n if end < 0 else end
+                if any(q in s[self.i:end] for q in "'\"`"):
+                    raise _KeepAll
+                self.i = end
+            elif c == ">" and nxt != "&" and not re.match(r">>?\s*/dev/null\b", s[self.i:]):
+                self.writes = True  # ファイルへの書き込み（git の hook・設定に回りうる）
+                self._add(c)
+                self.i += 1
+            elif s.startswith("<<<", self.i):
+                self._add("<<<")
+                self.i += 3
+            elif s.startswith("<<", self.i):
+                self._end_word()
+                self._heredoc_start()
+            else:
+                self._add(c)
+                self.i += 1
+        self._end_command()
+        if self.writes and self.runs_git:
+            # 例: .git/hooks/pre-commit や .git/config に文面を書いてから git commit・git log する
+            raise _KeepAll
+        return self.spans
+
+    def _add(self, chars: str) -> None:
+        if self.cur is None:
+            self.cur = [[], self.i]
+        self.cur[0].append(chars)
+
+    def _quoted(self, end: int, content: str) -> None:
+        self._add(content)
+        if any(ch.isspace() for ch in content):
+            self.quoted.append((self.i, end))
+        self.i = end
+
+    def _double_quote_end(self) -> int:
+        j = self.i + 1
+        while j < self.n:
+            c = self.s[j]
+            if c == "\\":
+                j += 2
+                continue
+            if c == '"':
+                return j
+            if c == "`" or self.s.startswith("$(", j):
+                raise _KeepAll  # 引用符の中のコマンド置換は実行される
+            j += 1
+        raise _KeepAll
+
+    def _ansi_quote_end(self) -> int:
+        j = self.i + 2
+        while j < self.n:
+            if self.s[j] == "\\":
+                j += 2
+                continue
+            if self.s[j] == "'":
+                return j
+            j += 1
+        raise _KeepAll
+
+    def _heredoc_start(self) -> None:
+        s = self.s
+        self.i += 2
+        strip = s.startswith("-", self.i)
+        if strip:
+            self.i += 1
+        while self.i < self.n and s[self.i] in " \t":
+            self.i += 1
+        delim, quoted = [], False
+        while self.i < self.n and s[self.i] not in " \t\n;&|<>()":
+            c = s[self.i]
+            if c in "'\"":
+                end = s.find(c, self.i + 1)
+                if end < 0:
+                    raise _KeepAll
+                delim.append(s[self.i + 1:end])
+                quoted = True
+                self.i = end + 1
+            elif c == "\\":
+                delim.append(s[self.i + 1:self.i + 2])
+                quoted = True
+                self.i += 2
+            else:
+                delim.append(c)
+                self.i += 1
+        if not delim:
+            raise _KeepAll
+        self.heredocs.append(("".join(delim), strip, quoted))
+
+    def _read_heredocs(self) -> None:
+        s = self.s
+        for delim, strip, quoted in self.heredocs:
+            start = self.i
+            body_end = -1
+            while self.i < self.n:
+                newline = s.find("\n", self.i)
+                line_end = self.n if newline < 0 else newline
+                line = s[self.i:line_end]
+                self.i = self.n if newline < 0 else newline + 1
+                if (line.lstrip("\t") if strip else line) == delim:
+                    body_end = line_end
+                    break
+            if body_end < 0:
+                raise _KeepAll  # 終わりの行が無い（heredoc の読み違いで後ろの行を隠さない）
+            body = s[start:body_end]
+            if not quoted and ("$(" in body or "`" in body):
+                raise _KeepAll  # 区切りが引用符なしの heredoc では、本文のコマンド置換が実行される
+            self.spans.append((start, body_end))
+        self.heredocs.clear()
+
+    def _end_word(self) -> None:
+        if self.cur is not None:
+            self.words.append(("".join(self.cur[0]), self.cur[1], self.i))
+            self.cur = None
+
+    def _end_command(self) -> None:
+        self._end_word()
+        words, quoted, continued = self.words, self.quoted, self.continued
+        self.words, self.quoted, self.continued = [], [], False
+        self.spans.extend(self._classify(words, quoted, continued))
+
+    def _classify(self, words, quoted, continued) -> list[tuple[int, int]]:
+        k = 0
+        while k < len(words) and (_ASSIGNMENT.match(words[k][0]) or words[k][0] in _KEYWORDS):
+            k += 1
+        if k == len(words):
+            return quoted  # 変数の代入だけ（実行はしない）
+        if continued:
+            raise _KeepAll  # $( ) の後ろに続く語。コマンドの名前が分からない
+        name, name_start = words[k][0], words[k][1]
+        args = [w[0] for w in words[k + 1:]]
+        # 名前の前の代入（GIT_SSH_COMMAND=… など）は実行に回りうるので外さない。
+        quoted = [span for span in quoted if span[0] >= name_start]
+        if name in _DATA_ARG_COMMANDS:
+            if name == "rg" and any(a.startswith(_RG_EXEC_OPTIONS) for a in args):
+                raise _KeepAll
+            return quoted + ([(words[k + 1][1], words[-1][2])] if args else [])
+        if name in _INERT_COMMANDS:
+            if name in ("tee", "cp", "mv"):
+                self.writes = True
+            return quoted
+        if name == "sed":
+            # 行の範囲の表示（sed -n '26,32p' file）だけ。e コマンドなどは文字を実行する。
+            scripts = [a for a in args if not a.startswith("-")]
+            if not all(a in ("-n", "-E", "-r") for a in args if a.startswith("-")) or not scripts \
+                    or not _SED_PRINT.fullmatch(scripts[0]):
+                raise _KeepAll
+            return quoted
+        if name in ("git", "gh"):
+            self.runs_git = True
+        if name == "git":
+            j = 0
+            while j < len(args) and args[j] in ("-C", "--no-pager"):
+                j += 2 if args[j] == "-C" else 1
+            if j < len(args):
+                sub = args[j]
+                if sub not in _GIT_SUBCOMMANDS or any(a.startswith(_GIT_EXEC_OPTIONS) for a in args):
+                    raise _KeepAll
+                if sub == "grep" and any(re.match(r"-[^-]*O|--open-files-in-pager", a) for a in args):
+                    raise _KeepAll
+            return quoted
+        if name == "gh" and args and args[0] in _GH_SUBCOMMANDS:
+            # gh repo clone … -- --upload-pack=… のように、-- の後ろは git にそのまま渡る。
+            if "--" in args or any(a.startswith(_GIT_EXEC_OPTIONS) for a in args):
+                raise _KeepAll
+            return quoted
+        if name == "hc" and args and args[0] in _HC_SUBCOMMANDS:
+            if args[0] == "send" and len(args) > 1:
+                return quoted + [(words[k + 2][1], words[-1][2])]
+            return quoted
+        raise _KeepAll
+
+
+def checked_text(command: str) -> str:
+    """照合に使う文字列。実行されない文字を空白に置き換える（外せない形ならそのまま）。"""
+    try:
+        spans = _DataSpans(command).run()
+    except _KeepAll:
+        return command
+    out, pos = [], 0
+    for start, end in sorted(spans):
+        # $( ) や ` を含む文字は外さない。値が後で評価される形（test -v 'a[$(…)]'、zsh の ${(e)X}、
+        # bash の ${X@P}）では実行されるため。
+        if end <= pos or "$(" in command[start:end] or "`" in command[start:end]:
+            continue
+        start = max(start, pos)
+        out.append(command[pos:start])
+        out.append(" ")
+        pos = end
+    out.append(command[pos:])
+    return "".join(out)
+
+
 def deny_reason(command: str) -> str | None:
+    text = checked_text(command)
     for pattern, reason in DENY_RULES:
-        if re.search(pattern, command):
+        if re.search(pattern, text):
             return reason
     return None
 
