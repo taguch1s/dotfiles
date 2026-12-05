@@ -81,7 +81,7 @@ supervisor（dev、role=supervisor、親なし）
 
 | ファイル | 内容 |
 | --- | --- |
-| [hc-claude](../.local/bin/hc-claude) | 監督役・ワーカーの起動ラッパー。`/etc/dotfiles-role` が `dev` のときだけ `claude --model <fable|opus|sonnet> --effort <high|medium> --permission-mode bypassPermissions --settings session-settings.json --append-system-prompt-file <role>-prompt.md` を exec し（effort は監督役 high・ワーカー medium。ワーカーは `hc-claude worker --effort <low|medium|high|xhigh|max>` で替えられる。下記「ワーカーの effort」。モデルは、監督役の既定が fable で `hc-claude supervisor --model opus` で opus、ワーカーの既定が opus で `hc-claude worker --model sonnet` で sonnet を選べる。下記「監督役のモデル」「ワーカーのモデル」）、それ以外（admin）では起動を拒否する。文脈予算の閾値 `CLAUDE_CTX_GUARD_TOKENS` を役割ごとに渡す（下記「文脈予算とトークン記録」） |
+| [hc-claude](../.local/bin/hc-claude) | 監督役・ワーカーの起動ラッパー。`/etc/dotfiles-role` が `dev` のときだけ `claude --model <fable|opus|sonnet> --effort <high|medium> --permission-mode bypassPermissions --settings session-settings.json --disallowed-tools <役割が使わない道具> --append-system-prompt-file <role>-prompt.md` を exec し（外す道具は下記「使わない道具と skill を外す」）（effort は監督役 high・ワーカー medium。ワーカーは `hc-claude worker --effort <low|medium|high|xhigh|max>` で替えられる。下記「ワーカーの effort」。モデルは、監督役の既定が fable で `hc-claude supervisor --model opus` で opus、ワーカーの既定が opus で `hc-claude worker --model sonnet` で sonnet を選べる。下記「監督役のモデル」「ワーカーのモデル」）、それ以外（admin）では起動を拒否する。文脈予算の閾値 `CLAUDE_CTX_GUARD_TOKENS` を役割ごとに渡す（下記「文脈予算とトークン記録」） |
 | [hc-supervisor](../.local/bin/hc-supervisor) | 監督役の起動・状態表示・停止と、引き継いだワーカーの起動し直し（`resume-worker`）。dev でだけ起動する |
 | [hc-permission](../.local/bin/hc-permission) | 事故よけの deny リスト（`hook` / `check`） |
 | [templates/claude-supervisor.md](../.config/herdr-core/templates/claude-supervisor.md) / [claude-worker.md](../.config/herdr-core/templates/claude-worker.md) / [claude-worker-sonnet.md](../.config/herdr-core/templates/claude-worker-sonnet.md) | `hc run` のテンプレート（`command: hc-claude supervisor|worker`、Sonnet のワーカーは `hc-claude worker --model sonnet`） |
@@ -124,6 +124,22 @@ hc のセッションでの扱い:
 - 止めないもの: main への直接 push（dotfiles は main へ push する規約）、`gh pr merge`（ruleset で守る）、秘密情報のパターン（境界の外の話）、`hc keys` / `hc send --force`（同じ境界の中の干渉は許容）。
 
 拒否されたセッションにはエラーが返るだけで、止まりません。ワーカーは別の方法を取るか、監督役に相談します。
+
+### 使わない道具と skill を外す（開始時の固定部分）
+
+道具の定義と skill の一覧は、要求のたびに文脈の先頭に入ります。hc 上のセッションでは使わない物を外して、この固定部分を減らします（2026-12-06）。手動で開くセッション（`~/.claude/settings.json`）は変えません。
+
+- 道具: `hc-claude` が役割ごとに `--disallowed-tools` を渡します。ワーカーは `AskUserQuestion`（ユーザーに質問しない）、予約（`Cron*`・`ScheduleWakeup`・`RemoteTrigger`）、通知・フィードバック、plan mode、worktree の出入り、`ListAgents`、成果物・文書の MCP（`mcp__claude-artifacts`・`mcp__claude_ai_Claude_Docs`）などを外します。監督役は `SendFeedback`・`ScheduleWakeup`・`Artifact`・`DesignSync` と、成果物・文書の MCP だけを外します（`AskUserQuestion`・`CronCreate` などは使うので残す）。一覧は `hc-claude` と `tests/test_hc_claude.sh` にあります。`--disallowed-tools` は値を複数取り、後ろの依頼文まで道具名として読むので、別のオプションの前に置きます。
+- skill: `session-settings.json` の `skillOverrides` で、両方の役割から `anthropic-skills:*`、成果物・デザイン・設定変更・予約などの skill を `off` にします。`~/.claude/skills` の skill（`git-commit`・`pr-description`・`session-handoff` など）と `code-review`・`simplify`・`verify`・`debug` は残します。
+
+測った数字（新しい対話セッションの最初の要求の `input_tokens` + `cache_creation_input_tokens` + `cache_read_input_tokens`。`tmux` で `claude` を起動し「ok とだけ返す」依頼を 1 回送った値。前は main の設定、後はこの変更の `hc-claude`）:
+
+| 役割 | 前 | 後 |
+| --- | --- | --- |
+| ワーカー（opus） | 44,784・49,203 | 27,050・27,514 |
+| 監督役（fable） | 63,275・63,284 | 41,691・42,155 |
+
+`claude -p` では道具の一覧が対話と違う（`AskUserQuestion`・成果物の MCP などが無い）ので、対話セッションで測ります。
 
 ### 文脈予算とトークン記録
 

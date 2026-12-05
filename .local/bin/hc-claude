@@ -145,8 +145,26 @@ export CLAUDE_CTX_GUARD_TOKENS CLAUDE_CTX_GUARD_LIMIT_TOKENS
 # 役割: SessionEnd の claude-token-metrics record が hc.role に記録し、タスク単位の集計で監督役を分ける（#48）。
 export HC_CLAUDE_ROLE="$role"
 
+# 役割が使わない道具を外す。道具の定義は要求のたびに文脈に入るので、外すと開始時の固定部分が減る
+# （2026-12-06。測った数字は docs/herdr-core-orchestration.md）。使わない skill は session-settings.json の
+# skillOverrides で外す。手動で開くセッション（~/.claude/settings.json）は変えない。
+# ワーカーはユーザーに質問せず（AskUserQuestion）、予約・通知・文書・成果物の公開・plan mode も使わない。
+# 監督役は AskUserQuestion・CronCreate・ListAgents などを使うので、使わないと分かっている物だけを外す。
+case "$role" in
+  supervisor)
+    disallowed_tools=(SendFeedback ScheduleWakeup Artifact DesignSync
+      mcp__claude-artifacts mcp__claude_ai_Claude_Docs) ;;
+  worker)
+    disallowed_tools=(AskUserQuestion SendFeedback ScheduleWakeup Artifact ListAgents
+      CronCreate CronDelete CronList DesignSync EnterWorktree ExitWorktree RemoteTrigger PushNotification
+      SendToProject SendToProjectContext McpTaskCheck EnterPlanMode ExitPlanMode
+      mcp__claude-artifacts mcp__claude_ai_Claude_Docs) ;;
+esac
+disallowed_list="$(IFS=,; printf '%s' "${disallowed_tools[*]}")"
+# --disallowed-tools は値を複数取り、後ろの位置引数（最初の依頼文）まで道具名として読むので、
+# 必ず別のオプションの前に置く。claude_args[1] はモデル（監督役の起動し直しで書き換える）なので先頭は動かさない。
 claude_args=(--model "$model" --effort "$effort" --permission-mode bypassPermissions
-  --settings "$settings" --append-system-prompt-file "$prompt")
+  --settings "$settings" --disallowed-tools "$disallowed_list" --append-system-prompt-file "$prompt")
 # 監督役が fable のときだけ、過負荷・モデルが使えないときの切り替え先を opus にする。rate-limit・billing の
 # エラーでは切り替わらない（docs の Fallback model chains）。起動し直しでモデルが替わるので、起動のたびに決める。
 set_fallback_args() {
