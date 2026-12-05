@@ -21,6 +21,10 @@ Usage: hc-supervisor [start] [--cwd DIR] [--model fable|opus] [--compact-trial]
        hc-supervisor on-limit < <StopFailure の hook 入力>
 
 start    監督役（名前 supervisor、ラベル role=supervisor）を起動する。既に監督役がいれば起動しない。
+         監督役の terminal が Claude Code の終わったシェルだけ（エージェントの状態が無く、前面が引数なしの
+         シェル）なら、そう出してその terminal を止め、同じモデル・同じタブで起動し直す（シェルはワーカーの
+         hc send の文をコマンドとして実行するため）。状態が無くシェルでもない（起動の途中など）なら、何も
+         止めずに理由を出して終了コード 1。案内（フォルダ信頼など）は新しく起動したときだけ出す。
          モデルは --model で選ぶ（fable か opus。既定は fable）。fable はテンプレート claude-supervisor、
          opus は claude-supervisor-opus で起動し、ラベル model に残す。
          --cwd の既定は ~/.local/share/hc-supervisor（$HOME はフォルダ信頼が保存されず、
@@ -101,9 +105,11 @@ EOF
 }
 
 die() {
+  last_error="$*"
   printf 'hc-supervisor: %s\n' "$*" >&2
   exit 1
 }
+last_error=""
 
 # hc get --json の値を 1 つ出す。field <JSON> <キー> は最上位の項目、label <JSON> <キー> はラベル、
 # status <JSON> <キー> はエージェントの状態（status.state など。エージェントでなければ無い）。
@@ -137,6 +143,71 @@ exists() {
   [[ "$(json_value field "$json" state)" != finished ]]
 }
 
+# hc get --json の terminal が、エージェントの状態（status）が無く、前面のプログラムが引数なしのシェルか。
+# Claude Code が終わった（--keep の terminal で、herdr-core の再起動やシグナルで claude が失われた）ときの形
+# （実機 2026-12-06: argv ["/usr/bin/zsh"]、status null）。起動の途中など、それ以外の状態の無い terminal は当たらない。
+bare_shell() {
+  python3 -c '
+import json, os, sys
+try:
+    data = json.loads(sys.argv[1])
+except json.JSONDecodeError:
+    sys.exit(1)
+if isinstance(data, dict) and isinstance(data.get("terminal"), dict):
+    data = data["terminal"]
+if not isinstance(data, dict) or data.get("status"):
+    sys.exit(1)
+argv = (data.get("foreground") or {}).get("argv") or data.get("argv") or []
+shells = {"sh", "bash", "zsh", "fish", "dash", "ksh", "nu"}
+sys.exit(0 if len(argv) == 1 and os.path.basename(argv[0]).lstrip("-") in shells else 1)
+' "$1"
+}
+
+# 監督役の terminal を止めて消す（kill → wait → rm）。消えなければ die。
+remove_supervisor_terminal() {
+  hc kill "$name" >/dev/null
+  rebuild_stopped=1
+  hc wait "$name" --timeout 30 >/dev/null 2>&1 || true
+  hc rm "$name" >/dev/null 2>&1 || true
+  ! exists "$name" || die "古い監督役が止まりませんでした（hc ls で確認してください）。引き継ぎは $handoff にあります。"
+}
+
+# 作り直し（restart・on-limit）が失敗して監督役がいないときだけ、人が見るボードの「あなたの対応待ち」に書く。
+# restart.log は誰も見ないので（切り離した作り直しの出力の行き先）。監督役を止めた後（rebuild_stopped）か、
+# 監督役の terminal が無いときだけ書く（止める前の失敗では、監督役はそのまま動いている）。<force> が 1 なら、
+# terminal が残っていても書く（使用上限で止まった監督役は、terminal はあっても動けない）。
+alert_no_supervisor() {
+  local reason="$1" force="${2:-0}"
+  # 使用上限での作り直し（--after-limit）は、止める前に失敗しても監督役は動けない。
+  ((force || after_limit || rebuild_stopped)) || ! exists "$name" || return 0
+  reason="$(printf '%s' "$reason" | head -n 1)"
+  reason="${reason%。}"
+  local prefix='- 監督役がいません（' row
+  row="$prefix{hm}）: 作り直しが途中で失敗しました。${reason:-理由は restart.log}。hc read $name で確かめ、hc-supervisor stop → hc-supervisor で起動し直してください（記録: $restart_log）"
+  # 前の失敗の行が残っていれば置き換える（失敗が続いても 1 行にする）。
+  if (board_edit line "$prefix" "$row" || board_edit add 対応待ち "$row") >/dev/null 2>&1; then
+    printf 'hc-supervisor: ボードの「あなたの対応待ち」にも書きました: %s\n' "$board" >&2
+  fi
+}
+
+# restart の終わり（EXIT の trap）。失敗で終わったときだけ alert_no_supervisor。
+restart_exit() {
+  (($1 == 0)) || alert_no_supervisor "$last_error"
+}
+
+# 監督役を新しく起動したときだけ出す案内（restart.log に毎回同じ行が並ばないよう、入れ替えや起動済みでは出さない）。
+launch_guidance() {
+  printf '見る: Herdr app / スマホのサイドバーの %s、または hc attach %s（Ctrl+\\ で離れる）\n' "$name" "$name"
+  printf '初回はフォルダ信頼（trust）のダイアログが出ます。既定は「No, exit」なので、↓ で「Yes, I trust this folder」を選んでから Enter。\n'
+  printf '確認: hc read %s\n' "$name"
+}
+
+# 切り離した restart（別の terminal、hc run --rm）の中身。出力の各行に日時を付けて restart.log に足す。
+# 引数: $0 この hc-supervisor、$1 restart.log、$2... restart の引数。
+detached_restart='log="$1"; stamp() { while IFS= read -r line || [[ -n "$line" ]]; do printf "%s restart: %s\n" "$(date "+%F %T")" "$line"; done; }; '\
+'echo "開始（引数: ${*:2}）" | stamp >>"$log"; "$0" restart "${@:2}" 2>&1 | stamp >>"$log"; rc=${PIPESTATUS[0]}; '\
+'echo "終了（終了コード $rc）" | stamp >>"$log"'
+
 # Herdr app は terminal のラベル herdr.space / herdr.tab でスペースとタブに配置する（実機 2026-11-14、
 # 文書化されていない）。Herdr app のタブから起動したときは、そのスペースの新しいタブに監督役を出す。
 caller_space() {
@@ -165,6 +236,7 @@ launch() {
   fi
   exists "$name" || die "監督役を起動できませんでした（hc ls で確認してください）"
   printf '起動しました: %s（モデル %s）\n' "$name" "$model"
+  launched=1
   [[ -n "$space" ]] || return 0
   [[ -n "$tab" ]] || tab="tb$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
   hc label "$name" "herdr.space=$space" "herdr.tab=$tab" "where=supervisor" >/dev/null \
@@ -209,8 +281,13 @@ on_limit() {
   fi
   limit_log "fable の監督役が使用上限（rate_limit）で止まったので opus で作り直します。Fable に戻すとき: hc-supervisor restart --model fable"
   hc run --bg --no-parent --rm --no-notify --name "$name-restart" -- \
-    env "${passthrough_env[@]}" bash -c '"$0" restart --after-limit --cwd "$1" >>"$2" 2>&1' "$self_path" "$cwd" "$restart_log" >/dev/null \
-    || limit_log "作り直しの terminal を起動できませんでした（hc ls で確かめてください）。"
+    env "${passthrough_env[@]}" bash -c "$detached_restart" "$self_path" "$restart_log" --after-limit --cwd "$cwd" >/dev/null \
+    && return 0
+  limit_log "作り直しの terminal を起動できませんでした（hc ls で確かめてください）。"
+  # 同じ名前の作り直しが間に起動していた（それで hc run が失敗した）なら、作り直しは進んでいる。
+  ! exists "$name-restart" || return 0
+  # 使用上限で止まった監督役は terminal があっても動けないので、terminal の有無にかかわらずボードに書く。
+  alert_no_supervisor "使用上限で止まった fable の監督役を opus で作り直す terminal を起動できませんでした" 1
 }
 
 limit_log() {
@@ -529,6 +606,7 @@ swap_in_place() {
   printf '%s' "$start_request" >"$restart_file"
   # --model を付けたとき: hc-claude が起動し直す claude のモデルを、この印の名前に替える。
   [[ -z "$supervisor_model" ]] || printf '%s' "$supervisor_model" >"$model_file"
+  rebuild_stopped=1
   kill -TERM "$old_pid" 2>/dev/null || true
   for ((i = 0; i < 30; i++)); do
     [[ -d "/proc/$old_pid" ]] || break
@@ -572,8 +650,11 @@ restart() {
       || die "引き継ぎ（$handoff）がひな形と違うので、作り直していません。直してからもう一度実行してください。
 $problems"
     mkdir -p "$state_dir"
+    local args=(--handoff-ready --cwd "$cwd")
+    [[ -z "$supervisor_model" ]] || args+=(--model "$supervisor_model")
+    ((!compact_trial)) || args+=(--compact-trial)
     hc run --bg --no-parent --rm --no-notify --name "$name-restart" -- \
-      env "${passthrough_env[@]}" bash -c '"$0" restart --handoff-ready --cwd "$1" ${3:+--model "$3"} ${4:+--compact-trial} >>"$2" 2>&1' "$self_path" "$cwd" "$restart_log" "$supervisor_model" "${compact_trial#0}" >/dev/null
+      env "${passthrough_env[@]}" bash -c "$detached_restart" "$self_path" "$restart_log" "${args[@]}" >/dev/null
     printf '別の terminal で作り直します。この監督役はまもなく止まります。結果: %s\n' "$restart_log"
     return
   fi
@@ -611,10 +692,7 @@ $problems"
 
   printf '同じ terminal で Claude Code を入れ替えられないので、terminal を作り直します（この仕組みより前に起動した監督役など）。\n'
   printf '注意: 作り直すと、これまでに監督役が起動したワーカーは新しい監督役の子になりません（hc の parent は %s のまま）。\n' "$address"
-  hc kill "$name" >/dev/null
-  hc wait "$name" --timeout 30 >/dev/null 2>&1 || true
-  hc rm "$name" >/dev/null 2>&1 || true
-  ! exists "$name" || die "古い監督役が止まりませんでした（hc ls で確認してください）。引き継ぎは $handoff にあります。"
+  remove_supervisor_terminal
   printf '古い監督役を止めました。\n'
   # --model がなければ、前の監督役のラベル model を引き継ぐ（無い・不正なら既定）。
   if [[ -z "$supervisor_model" ]]; then
@@ -1207,6 +1285,10 @@ handoff_ready=0
 after_limit=0
 compact_trial=0
 board_brief=0
+# launch が監督役を新しく起動したら 1（案内を出す）。作り直しが監督役を止めたら rebuild_stopped を 1 にする
+# （その後に失敗したら、監督役はいない）。
+launched=0
+rebuild_stopped=0
 # 監督役に選べるモデル（hc-claude supervisor の --model と同じ。先頭が既定で、それ以外は
 # claude-supervisor-<モデル> のテンプレートがある）。空なら --model の指定なし。
 supervisor_models=(fable opus)
@@ -1352,13 +1434,34 @@ fi
 [[ -d "$cwd" ]] || die "ディレクトリがありません: $cwd"
 
 if [[ "$command" == restart ]]; then
+  trap 'restart_exit $?' EXIT
+  # シグナルで止められたとき、EXIT の trap の $? は 0 になるので、終了コードを付けて終わる（失敗として扱う）。
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   restart
+  trap - EXIT
 elif exists "$name"; then
-  printf '監督役は起動済みです: %s\n' "$name"
+  # terminal があっても、Claude Code が終わってシェルだけになっていることがある（--keep の terminal で、
+  # herdr-core の再起動やシグナルで claude が失われたとき）。シェルはワーカーの hc send supervisor の文を
+  # コマンドとして実行するので（実機 2026-12-06）、引数なしのシェルだけなら止めて起動し直す。
+  # 状態が無くシェルでもない（起動の途中など）ときは、動いている監督役を止めないよう何もしない。
+  json="$(hc get "$name" --json)"
+  if [[ -n "$(json_value status "$json" state)" ]]; then
+    printf '監督役は起動済みです: %s\n' "$name"
+  elif bare_shell "$json"; then
+    printf '監督役の terminal（%s）は Claude Code が終わってシェルだけになっています。シェルを止めて、監督役を起動し直します。\n' "$(json_value field "$json" address)"
+    remove_supervisor_terminal
+    if [[ -z "$supervisor_model" ]]; then
+      previous_model="$(json_value label "$json" model)"
+      ! is_supervisor_model "$previous_model" || supervisor_model="$previous_model"
+    fi
+    launch "$(json_value label "$json" herdr.space)" "$(json_value label "$json" herdr.tab)"
+  else
+    die "監督役の terminal（$name）はありますが、Claude Code の状態がありません（起動の途中など）。hc read $name で確かめ、Claude Code が動いていなければ hc-supervisor stop → hc-supervisor で起動し直してください。"
+  fi
 else
   launch "$(caller_space)" ""
 fi
 
-printf '見る: Herdr app / スマホのサイドバーの %s、または hc attach %s（Ctrl+\\ で離れる）\n' "$name" "$name"
-printf '初回はフォルダ信頼（trust）のダイアログが出ます。既定は「No, exit」なので、↓ で「Yes, I trust this folder」を選んでから Enter。\n'
-printf '確認: hc read %s\n' "$name"
+((!launched)) || launch_guidance

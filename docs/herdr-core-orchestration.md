@@ -371,7 +371,9 @@ Herdr app の端末での貼り付けは **Ctrl+Shift+V**（または右クリ�
      - 入れ替えられないとき（この仕組みより前の `hc-claude` で起動した監督役など、`<tN>.pid` が無い）は、従来どおり terminal を消して同じ名前・同じタブで作り直し、「新しい監督役の子になりません」と知らせる。この場合、それまでのワーカーの `parent` は消えた terminal を指したままになる。
   3. 新しい監督役は handoff と `handoff-auto.md` と `hc-supervisor board --brief` だけを読み（読み終えたら `handoff.md.done`・`handoff-auto.md.done` に改名する）（`hc --skill` とボードの全体は読まない）、`role=worker` の terminal の画面を確かめて、入れ替わりの間に届かなかった報告・相談を拾う。ワーカーは `--outlive-parent` なので動き続け、報告先は名前の `supervisor` なので新しい監督役に届く。入れ替わりの数秒に `hc send supervisor` が失敗したワーカーは、報告を画面に書いてターンを終える。
   文脈が大きくなったときも、監督役が同じ手順で自分を作り直します。
-- `hc-supervisor` は監督役を `--keep` で起動します。herdr-core の再起動後、監督役の terminal はシェルになります。`hc-supervisor stop` の後に `hc-supervisor` で起動し直してください（シェルに引き継ぎの依頼を打ち込まないよう、`restart` は使いません）。
+- `hc-supervisor` は監督役を `--keep` で起動します。herdr-core の再起動後やシグナルで Claude Code が失われると、監督役の terminal はシェルになります。そのまま `hc-supervisor` を実行してください。エージェントの状態が無く前面が引数なしのシェルなら、そう出してその terminal を止め、同じモデル・同じタブで起動し直します（シェルに引き継ぎの依頼を打ち込まないよう、`restart` は使いません）。状態が無くシェルでもない（起動の途中など）ときは、何も止めずに理由を出すので、`hc read supervisor` で確かめ、必要なら `hc-supervisor stop` の後に `hc-supervisor` で起動し直してください。
+  - シェルだけの間は、ワーカーの `hc send supervisor "…"` の文がシェルにコマンドとして実行されます（実機 2026-12-06、別の HC_SESSION で確かめた。`hc send` は終了コード 0 で、文の中のバッククォートの中身も、単独の行のコマンドも実行された）。気づいたらすぐ `hc-supervisor` で起動し直してください。
+- 作り直し（`restart`・使用上限の作り直し）が失敗して監督役がいなくなったとき（監督役を止めた後の失敗、監督役の terminal が無いときの起動の失敗、シグナルで止められたとき、使用上限で止まった監督役の作り直しの失敗）は、`restart.log` に加えて、ボードの「あなたの対応待ち」に「監督役がいません（時刻）: …」の 1 行を書きます（失敗が続いても 1 行に置き換える。成功したときは書かない）。切り離した作り直しの `restart.log` の行には日時が付き、開始と終了コードの行が残ります。起動の案内（フォルダ信頼など）は、監督役を新しく起動したときだけ出ます。
 - herdr-core は、最初に `hc` を呼んだプロセスの環境変数で起動し、terminal はその環境を引き継ぎます。`hc-supervisor` が `first message NOT sent: it exited before it was ready` で失敗し、その terminal の画面（`hc read <tN>`）が `sh: 1: hc-claude: not found` なら、core の PATH に `~/.local/bin` がありません（実機 2026-11-28。PC の再起動直後に systemd の `awake-keeper` が `hc ls` で core を起動していた。いまの `awake-keeper` は core が動いていなければ `hc` を呼ばない）。対話シェルで `hc server stop` の後に `hc server start` を実行して core を起動し直してから、`hc-supervisor` を実行してください。動いている terminal のプログラムは止まります（`--keep` の terminal はシェルになります）。
 
 ## 進捗ボード

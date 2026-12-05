@@ -35,11 +35,17 @@ case "$1" in
     labels='{"herdr.space":"spSUP","herdr.tab":"tbSUP"}'
     [[ ! -f "$MOCK_HC_DIR/labels/$2" ]] || labels="$(<"$MOCK_HC_DIR/labels/$2")"
     # MOCK_CWD は起動フォルダ（hc の cwd）。空なら hc-supervisor は --cwd（既定のフォルダ）を使う。
-    printf '{"address":"t9","name":"%s","state":"%s","cwd":"%s","labels":%s,"status":{"state":"%s"}}\n' \
-      "$2" "$(<"$MOCK_HC_DIR/live/$2")" "${MOCK_CWD:-}" "$labels" "${MOCK_AGENT_STATE-done}"
+    # MOCK_AGENT_STATE が空なら、エージェントの状態は無い（status null。実機のシェルと同じ形）。
+    # MOCK_FOREGROUND は前面のプログラムの argv（JSON の配列）。
+    status='null'
+    [[ -z "${MOCK_AGENT_STATE-done}" ]] || status="{\"state\":\"${MOCK_AGENT_STATE-done}\"}"
+    printf '{"address":"t9","name":"%s","state":"%s","cwd":"%s","labels":%s,"status":%s,"foreground":{"argv":%s}}\n' \
+      "$2" "$(<"$MOCK_HC_DIR/live/$2")" "${MOCK_CWD:-}" "$labels" "$status" "${MOCK_FOREGROUND:-[\"bash\",\"/x/hc-claude\",\"supervisor\"]}"
     ;;
   run)
     shift
+    # MOCK_RUN_FAILS=1 なら、hc run は terminal を作らずに失敗する（起動の失敗）。
+    [[ "${MOCK_RUN_FAILS:-}" != 1 ]] || { echo '{"error":{"kind":"spawn_failed"}}' >&2; exit 1; }
     while [[ "$1" == --* ]]; do
       [[ "$1" == --name ]] && echo live >"$MOCK_HC_DIR/live/$2"
       # --label handoffs=N は、起動した terminal のラベルとして残す（resume-worker の引き継ぎ回数）。
@@ -70,7 +76,8 @@ case "$1" in
     [[ -f "$MOCK_HC_DIR/ls.json" ]] || { echo '{"error":{"kind":"unavailable"}}' >&2; exit 3; }
     cat "$MOCK_HC_DIR/ls.json"
     ;;
-  label|wait|rm) ;;
+  wait) sleep "${MOCK_WAIT_SLEEP:-0}" ;;
+  label|rm) ;;
   *) echo "unexpected hc command: $*" >&2; exit 1 ;;
 esac
 EOF
@@ -85,6 +92,7 @@ ng() {
 ok() { printf 'OK   %s\n' "$*"; }
 
 runs() { grep $'^run\x1f' "$fixture/hc.log" | tr '\037' ' ' || true; }
+cmds() { grep -v $'^get\x1f' "$fixture/hc.log" | cut -d $'\x1f' -f 1 | tr '\n' ' ' || true; }
 reset() { : >"$fixture/hc.log"; }
 
 reset
@@ -135,6 +143,26 @@ PY
 reset
 "$launcher" >/dev/null 2>&1
 [[ -z "$(runs)" ]] && ok 'start: 起動済みなら何も起動しない' || ng "二重に起動した: $(runs)"
+reset
+"$launcher" >"$fixture/out" 2>&1
+grep -q '起動済みです' "$fixture/out" && ! grep -q 'フォルダ信頼' "$fixture/out" \
+  && ok 'start: 起動済みのときは、新しく起動したときの案内（フォルダ信頼など）を出さない' || ng "起動済みの出力が違う: $(<"$fixture/out")"
+
+# Claude Code が終わってシェルだけになった terminal（実機: status null、前面は引数なしの zsh）。
+reset
+echo '{"herdr.space":"spSUP","herdr.tab":"tbSUP","model":"opus"}' >"$fixture/labels/supervisor"
+MOCK_AGENT_STATE= MOCK_FOREGROUND='["/usr/bin/zsh"]' "$launcher" >"$fixture/out" 2>&1
+[[ "$(cmds)" == 'kill wait rm run label ' && "$(runs)" == *'--label model=opus '*'claude-supervisor-opus 監督を開始してください。' ]] \
+  && grep -q 'シェルだけになっています' "$fixture/out" && grep -q 'フォルダ信頼' "$fixture/out" \
+  && grep -q $'^label\x1fsupervisor\x1fherdr.space=spSUP\x1fherdr.tab=tbSUP' "$fixture/hc.log" \
+  && ok 'start: シェルだけの terminal はそう出して止め、同じモデル・同じタブで起動し直す' \
+  || ng "シェルだけの terminal の start が違う: $(cmds) / $(runs) / $(<"$fixture/out")"
+rm -f "$fixture/labels/supervisor"
+reset
+if MOCK_AGENT_STATE= "$launcher" >"$fixture/out" 2>&1; then ng '状態の無い（シェルでない）terminal を起動済みとみなして成功した'; fi
+[[ -z "$(cmds)" ]] && grep -q 'Claude Code の状態がありません' "$fixture/out" \
+  && ok 'start: 状態が無くシェルでもない terminal（起動の途中など）は止めずに、そう出して終了コード 1' \
+  || ng "状態の無い terminal の start が違う: $(cmds) / $(<"$fixture/out")"
 
 echo finished >"$fixture/live/supervisor"
 reset
@@ -163,7 +191,6 @@ reset
 
 # restart
 sup_handoff="$home/handoff.md"
-cmds() { grep -v $'^get\x1f' "$fixture/hc.log" | cut -d $'\x1f' -f 1 | tr '\n' ' ' || true; }
 # ひな形どおりの引き継ぎ（supervisor-prompt.md の「作り直し」のひな形と同じ見出し・順番）。
 valid_handoff() {
   printf '%s\n' '# Supervisor handoff (2026-12-03 22:00, t9, threshold)' '## Pending consultations' 'none' \
@@ -253,18 +280,38 @@ valid_handoff >"$sup_handoff"
 reset
 HC_TERMINAL_ID=t9 "$launcher" restart >/dev/null 2>&1
 run_line="$(runs)"
-[[ "$run_line" == "run --bg --no-parent --rm --no-notify --name supervisor-restart -- env bash -c "*'restart --handoff-ready'*" $home $home/restart.log"* ]] \
+[[ "$run_line" == "run --bg --no-parent --rm --no-notify --name supervisor-restart -- env bash -c "*" $home/restart.log --handoff-ready --cwd $home" ]] \
   && [[ "$(cmds)" == 'run ' ]] \
   && ok 'restart（監督役自身）: 親のない別の terminal に切り離し、自分では止めない' || ng "監督役自身の restart が違う: $(cmds) / $run_line"
+# 切り離した terminal の中身（bash -c 以降）をそのまま動かし、restart.log の各行に日時が付くか確かめる。
+# 入れ替えの仕組みが無いので terminal を作り直す（新しく起動する）ので、案内は 1 回だけ出る。
+IFS=$'\x1f' read -r -a run_fields < <(grep $'^run\x1f' "$fixture/hc.log")
+for ((i = 0; i < ${#run_fields[@]}; i++)); do [[ "${run_fields[i]}" != -c ]] || break; done
+rm -f "$home/restart.log"
+reset
+bash "${run_fields[@]:i}" >/dev/null 2>&1
+stamp_line='^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} restart: '
+[[ -s "$home/restart.log" && "$(grep -cEv "$stamp_line" "$home/restart.log")" == 0 ]] \
+  && grep -qE "${stamp_line}開始（引数: --handoff-ready --cwd $home）" "$home/restart.log" \
+  && grep -qE "${stamp_line}起動しました: supervisor" "$home/restart.log" \
+  && grep -qE "${stamp_line}終了（終了コード 0）" "$home/restart.log" \
+  && [[ "$(grep -c 'フォルダ信頼' "$home/restart.log")" == 1 ]] \
+  && ok 'restart（切り離し）: restart.log の各行に日時を付け、開始と終了コードを残す。新しく起動したので案内は 1 回' \
+  || ng "切り離した restart の restart.log が違う: $(cat "$home/restart.log" 2>/dev/null)"
+rm -f "$home/restart.log"
 
 reset
 HC_TERMINAL_ID=t9 "$launcher" restart --compact-trial >/dev/null 2>&1
-[[ "$(runs)" == *'${4:+--compact-trial}'*" $home/restart.log  1" ]] \
+[[ "$(runs)" == *" $home/restart.log --handoff-ready --cwd $home --compact-trial" ]] \
   && ok 'restart --compact-trial（監督役自身）: 切り離した terminal の restart に --compact-trial を渡す' || ng "監督役自身の試行の restart が違う: $(runs)"
 reset
 HC_TERMINAL_ID=t9 "$launcher" restart >/dev/null 2>&1
-[[ "$(runs)" == *" $home/restart.log  " ]] \
+[[ "$(runs)" == *" $home/restart.log --handoff-ready --cwd $home" ]] \
   && ok 'restart（監督役自身、--compact-trial なし）: 試行の印を渡さない' || ng "監督役自身の通常の restart が違う: $(runs)"
+reset
+HC_TERMINAL_ID=t9 "$launcher" restart --model opus >/dev/null 2>&1
+[[ "$(runs)" == *" $home/restart.log --handoff-ready --cwd $home --model opus" ]] \
+  && ok 'restart --model（監督役自身）: 切り離した terminal の restart に --model を渡す' || ng "監督役自身の --model の restart が違う: $(runs)"
 if "$launcher" status --compact-trial >/dev/null 2>"$fixture/err"; then ng 'status に --compact-trial が付いた'; fi
 grep -q 'start か restart にだけ' "$fixture/err" && ok '--compact-trial は start・restart にだけ付けられる' || ng "--compact-trial の拒否が違う: $(<"$fixture/err")"
 
@@ -425,6 +472,9 @@ reset
 new_claude="$(pgrep -P "$hc_claude_pid" || true)"
 [[ "$(cmds)" == 'ls ' ]] && grep -q '同じ terminal（t9）のまま' "$fixture/out" \
   && ok 'restart: hc-claude で動く監督役は、terminal を消さず・作らずに入れ替える' || ng "入れ替えの hc 操作が違う: $(cmds) / $(<"$fixture/out")"
+! grep -q 'フォルダ信頼' "$fixture/out" && [[ ! -e "$home/board.md" && ! -e "$home/board.json" ]] \
+  && ok 'restart: 同じ terminal で入れ替えたら、新しく起動したときの案内を出さず、ボードにも書かない' \
+  || ng "入れ替えの案内・ボードが違う: $(<"$fixture/out") / $(cat "$home/board.md" 2>/dev/null)"
 [[ -n "$new_claude" && "$new_claude" != "$old_claude" && "$(tail -n 1 "$fixture/claude.log")" == 'claude 監督を開始してください。' ]] \
   && ok 'restart: 新しい claude を最初の依頼文で起動する' || ng "入れ替え後の claude が違う: $old_claude → $new_claude / $(cat "$fixture/claude.log")"
 [[ ! -e "$fixture/home/.local/state/hc-claude/t9.restart" ]] && ok 'restart: 入れ替えの印は使い終わると消える' || ng '入れ替えの印が残った'
@@ -493,7 +543,7 @@ supervisor_prompt="$repository_root/.config/herdr-core/claude/supervisor-prompt.
 # on-limit: StopFailure hook の入力（偽物）で、fable の監督役だけを opus で作り直す。
 limit_input='{"session_id":"s","hook_event_name":"StopFailure","error":"rate_limit","last_assistant_message":"API Error: Rate limit reached"}'
 on_limit() { printf '%s' "${2:-$limit_input}" | HC_CLAUDE_ROLE="${ROLE:-supervisor}" HC_TERMINAL_ID="${1:-t9}" "$launcher" on-limit >"$fixture/out" 2>&1; }
-limit_runs() { runs | grep -c 'name supervisor-restart -- env bash -c .*restart --after-limit' || true; }
+limit_runs() { runs | grep -c 'name supervisor-restart -- env bash -c .*restart\.log --after-limit' || true; }
 echo live >"$fixture/live/supervisor"
 rm -f "$home/restart.log"
 for model in fable none; do
@@ -531,6 +581,73 @@ rm -f "$fixture/live/supervisor-restart" "$fixture/labels/supervisor"
 grep -q '"matcher": "rate_limit"' "$repository_root/.config/herdr-core/claude/session-settings.json" \
   && grep -q 'hc-supervisor\\" on-limit' "$repository_root/.config/herdr-core/claude/session-settings.json" \
   && ok 'session-settings.json: StopFailure（rate_limit）の hook で hc-supervisor on-limit を呼ぶ' || ng 'session-settings.json に on-limit の hook が無い'
+
+# 作り直しが途中で失敗して監督役がいないときだけ、人が見るボードの「あなたの対応待ち」に書く。
+waiting_rows() { awk '/^## / { on = ($0 ~ /^## あなたの対応待ち/); next } on' "$home/board.md"; }
+fresh_board() {
+  mkdir -p "$home"
+  printf '%s\n' '# 監督役ボード' '更新: 2026-12-06 07:00' '' '## あなたの対応待ち' '- 確認 A' >"$home/board.md"
+  rm -f "$home/board.json"
+  cp "$home/board.md" "$fixture/board-before"
+}
+board_untouched() { cmp -s "$home/board.md" "$fixture/board-before" && [[ ! -e "$home/board.json" ]]; }
+fresh_board
+echo live >"$fixture/live/supervisor"
+rm -f "$fixture/live/supervisor-restart"
+valid_handoff >"$sup_handoff"
+reset
+"$launcher" restart --handoff-ready >"$fixture/out" 2>&1 && [[ "$(cmds)" == 'ls kill wait rm run label ' ]] && board_untouched \
+  && ok 'restart: 成功した作り直し（terminal を作り直す）は、ボードに何も書かない' || ng "成功した restart がボードを変えた: $(cmds) / $(cat "$home/board.md")"
+echo '{"model":"fable"}' >"$fixture/labels/supervisor"
+reset
+on_limit
+[[ "$(limit_runs)" == 1 ]] && board_untouched \
+  && ok 'on-limit: 作り直しの terminal を起動できたら、ボードに何も書かない' || ng "成功した on-limit がボードを変えた: $(cat "$home/board.md")"
+rm -f "$fixture/live/supervisor-restart" "$fixture/labels/supervisor"
+reset
+if MOCK_RUN_FAILS=1 "$launcher" restart --handoff-ready >"$fixture/out" 2>&1; then ng '起動できないのに restart が成功した'; fi
+rows="$(waiting_rows)"
+[[ "$rows" == *'- 監督役がいません（'*'作り直しが途中で失敗しました。監督役を起動できませんでした'* && "$rows" == *'- 確認 A'* ]] \
+  && grep -q 'ボードの「あなたの対応待ち」にも書きました' "$fixture/out" \
+  && ok 'restart: 古い監督役を止めた後に起動できなければ、ボードの「あなたの対応待ち」に理由を書く' \
+  || ng "失敗した restart のボードが違う: $rows / $(<"$fixture/out")"
+fresh_board
+echo live >"$fixture/live/supervisor"
+rm -f "$sup_handoff"
+reset
+if "$launcher" restart >/dev/null 2>&1; then ng '引き継ぎが書かれないのに restart が成功した'; fi
+board_untouched && ok 'restart: 失敗しても監督役が動いたまま（引き継ぎが書かれない）なら、ボードに書かない' \
+  || ng "監督役が動いているのにボードに書いた: $(cat "$home/board.md")"
+fresh_board
+echo '{"model":"fable"}' >"$fixture/labels/supervisor"
+reset
+MOCK_RUN_FAILS=1 on_limit
+[[ "$(waiting_rows)" == *'- 監督役がいません（'*'使用上限で止まった fable の監督役を opus で作り直す terminal を起動できませんでした'* ]] \
+  && grep -q '作り直しの terminal を起動できませんでした' "$home/restart.log" \
+  && ok 'on-limit: 作り直しの terminal を起動できなければ、restart.log とボードの「あなたの対応待ち」に書く' \
+  || ng "失敗した on-limit のボードが違う: $(waiting_rows)"
+rm -f "$fixture/live/supervisor-restart"
+echo live >"$fixture/live/supervisor"
+valid_handoff >"$sup_handoff"
+reset
+if MOCK_RUN_FAILS=1 "$launcher" restart --handoff-ready >/dev/null 2>&1; then ng '起動できないのに restart が成功した'; fi
+[[ "$(waiting_rows | grep -c '^- 監督役がいません（')" == 1 && "$(waiting_rows)" == *'監督役を起動できませんでした'* && "$(waiting_rows)" == *'- 確認 A'* ]] \
+  && ok '失敗が続いても、ボードの「監督役がいません」の行は 1 行（新しい理由に置き換える）' || ng "失敗が続いたときのボードが違う: $(waiting_rows)"
+# 監督役を止めた後に、作り直しが SIGTERM で止められた（切り離した terminal が消されたなど）。
+fresh_board
+echo live >"$fixture/live/supervisor"
+valid_handoff >"$sup_handoff"
+reset
+MOCK_WAIT_SLEEP=2 "$launcher" restart --handoff-ready >"$fixture/out" 2>&1 &
+restart_pid=$!
+for _ in $(seq 50); do grep -q $'^kill\x1f' "$fixture/hc.log" && break; sleep 0.1; done
+kill -TERM "$restart_pid"
+term_rc=0
+wait "$restart_pid" || term_rc=$?
+[[ "$term_rc" == 143 && "$(waiting_rows)" == *'- 監督役がいません（'* ]] && ! grep -q $'^run\x1f' "$fixture/hc.log" \
+  && ok 'restart: 監督役を止めた後に SIGTERM で止められたら、終了コード 143 で、ボードに書く' \
+  || ng "SIGTERM で止められた restart が違う: rc=$term_rc / $(cmds) / $(waiting_rows)"
+rm -f "$fixture/labels/supervisor" "$fixture/live/supervisor-restart" "$home/board.md" "$home/board.json" "$fixture/board-before" "$sup_handoff"
 
 board_file="$home/board.md"
 board_state="$home/board.json"
