@@ -302,7 +302,7 @@ hc-supervisor      # 監督役を起動。Herdr app のタブから実行する�
 hc-supervisor status
 hc-supervisor board  # 進捗ボードを表示（どのセッションからでも）。--brief で「あなたの対応待ち」「次にやること」「進行中」だけ
 hc-supervisor board line '<先頭>' ['<行>'] | board add <節> '<行>' | board set <節> < 行  # 監督役がボードの 1 か所だけを書き換える
-hc-supervisor check-handoff  # 監督役の引き継ぎがひな形（見出し・順番・6 KB 以下）どおりか確かめる
+hc-supervisor check-handoff  # 監督役の引き継ぎがひな形（見出し・順番・6 KB 以下、ワーカーの一覧を入れない）どおりか確かめる
 hc-supervisor stop # 止める（ワーカーは止まらない）
 hc-supervisor restart  # 引き継ぎを書かせてから、同じ terminal の中で Claude Code を起動し直す（プロンプトや設定の変更を反映する）
 hc attach supervisor   # 端末から見る場合。Ctrl+\ で離れる（止まらない）
@@ -334,11 +334,13 @@ Herdr app の端末での貼り付けは **Ctrl+Shift+V**（または右クリ�
 - ワーカーが判断に迷うと `hc send supervisor` で相談が届き、監督役が仕様・設計を含めて 1 つに決めて返し、`~/.local/share/hc-supervisor/decisions.md` に記録します。後から見るときは監督役に「判断記録を見せて」と頼むか、ファイルを直接開きます。取り消しにくい外部操作と hook に止められた操作が必要なものだけ、監督役のタブに「【確認】…」として質問が出ます。本番への deploy の【確認】に chat で OK と返すと、ワーカーが dev から deploy し、監督役が結果を報告します（[deploy.md](deploy.md)）。SA・IAM・API の変更の【確認】には admin で貼って実行する手順があります（[infra-approval.md](infra-approval.md)）。
 - 手動セッション: Herdr app で新しいタブを開いて使えます。権限確認は `~/.claude/settings.json` のとおりで、監督役は関与しません（相談したいときは `hc send supervisor`）。
 - 監督役の作り直し（`hc-supervisor restart`）: プロンプトや設定を変えたときは、監督役に「再起動して」と頼むか、端末で `hc-supervisor restart` を実行します。ワーカーとのやり取りを止めずに入れ替わります。
-  1. 動いている監督役が、進行中のワーカー・回答待ちの相談・未回答の質問を `~/.local/share/hc-supervisor/handoff.md` に書く（端末から実行したときは `【再起動の準備】` の依頼が届き、書き終えるまで最大 10 分待つ）。書かれなければ何も止めずに終わる。引き継ぎは決まった見出しの 8 KB までのひな形で毎回まっさらから書き（前の物を写さない。どの回でも同じ使い方・注意はプロンプトの「道具と hc の要点」にある）、`hc-supervisor check-handoff` で確かめる。崩れていれば、監督役自身の実行では作り直さず理由を出し、端末からの実行では作り直して警告を出す（#80）。
+  1. 動いている監督役が、回答待ちの相談・未回答の質問・次にすること・状態を `~/.local/share/hc-supervisor/handoff.md` に書く（端末から実行したときは `【再起動の準備】` の依頼が届き、書き終えるまで最大 10 分待つ）。書かれなければ何も止めずに終わる。引き継ぎは決まった見出しの 6 KB までのひな形で毎回まっさらから書き（前の物を写さない。どの回でも同じ使い方・注意はプロンプトの「道具と hc の要点」にある）、`hc-supervisor check-handoff` で確かめる。崩れていれば、監督役自身の実行では作り直さず理由を出し、端末からの実行では作り直して警告を出す（#80）。
+     - モデルに書かせずに分かることは、`hc-supervisor restart` が作り直す直前に `~/.local/share/hc-supervisor/handoff-auto.md` に書く（Issue #87。引き継ぎを 38 KB から 3.5 KB に縮めた後、作り直しで、ユーザーが直前の会話で出した案が失われたため）。中身は、ワーカーの一覧（`hc ls --json` の `role=worker` の名前・tN・cwd・ラベル `model`・`route`・`handoffs`・状態）、直近 24 時間の判断（`decisions.md` の ID と「決定」の行。新しい 20 件、1 件 200 字まで）、ユーザーとの直近の会話（ユーザーが打った直近 5 件の発言と、それぞれへの監督役の最後のテキストの返答を原文のまま。古い順）。会話は監督役の起動フォルダ（hc の `cwd`）の `~/.claude/projects/<フォルダ>/` のいちばん新しい `.jsonl`（作り直す直前の監督役の物）から取り、5 件に足りなければ前の監督役の `.jsonl` からも足す。`<hc …>` で届いた他のセッションの文とそれへの返答、hook と system-reminder の文、tool の結果、`hc-supervisor` が送る依頼文（「監督を開始してください。」「【再起動の準備】」「【上限で作り直し】」）は入れない。読めない部分（hc が使えない、transcript・`decisions.md` が無い）は理由を書いて残りを書き、ファイル自体を書けなくても警告を出して作り直しは続ける。件数は `HC_SUPERVISOR_HANDOFF_AUTO_MESSAGES` で変えられる。使用上限で作り直すとき（`--after-limit`）も書く。
+     - 件数と大きさの根拠（監督役の session 60 個、2026-11-27〜12-05 の実測）: ユーザーが打った発言は 1 session あたり中央値 2 件・90% 点 7 件・最大 14 件で、作り直しの前の会話は 5 件でほぼ収まる。1 件の大きさは中央値 89 バイト・90% 点 1,884 バイト（大きい物は端末の出力の貼り付けで、最大 29,675 バイト）、監督役の最後の返答は中央値 1,253 バイト・90% 点 2,579 バイト・最大 4,240 バイト。そこで発言は 2,000 バイト（90% がそのまま入る）、返答は 4,000 バイト（97%）を超えたら中ほどを省き、省いたことを書く。5 件をこの上限で切ったときの合計は中央値 3.0 KB・90% 点 11.1 KB・最大 15.4 KB なので、会話の節は 16 KB を超えたら古い発言から外す。いまの実データで書くと全体は約 14 KB（判断 20 件で約 7 KB）。
   2. 監督役の terminal は消さず、その中の Claude Code だけを止めて起動し直す（最初の依頼文は起動時と同じ「監督を開始してください。」）。terminal のアドレス（tN）・名前・Herdr app のタブはそのままなので、監督役が起動したワーカーは新しい監督役の子のまま（`hc get <ワーカー>` の `parent` が変わらず、`hc wait --children` で待てる）。監督役が自分で実行したときは、親のない別の terminal（`supervisor-restart`）に切り離して行い、結果を `~/.local/share/hc-supervisor/restart.log` に残す。
      - 仕組み: 監督役の `hc-claude supervisor` は claude を `exec` せず子として動かし、`~/.local/state/hc-claude/<tN>.pid` に自分の pid を書く。`hc-supervisor restart` は `<tN>.restart` に依頼文を書いてから claude を SIGTERM で止め（15 秒で止まらなければ SIGKILL）、`hc-claude` が依頼文で claude を起動し直す。claude が自分で終わったとき（`/exit` など）は `.restart` が無いので、そのまま終わる。
      - 入れ替えられないとき（この仕組みより前の `hc-claude` で起動した監督役など、`<tN>.pid` が無い）は、従来どおり terminal を消して同じ名前・同じタブで作り直し、「新しい監督役の子になりません」と知らせる。この場合、それまでのワーカーの `parent` は消えた terminal を指したままになる。
-  3. 新しい監督役は handoff と `hc-supervisor board --brief` だけを読み（`hc --skill` とボードの全体は読まない）、`role=worker` の terminal の画面を確かめて、入れ替わりの間に届かなかった報告・相談を拾う。ワーカーは `--outlive-parent` なので動き続け、報告先は名前の `supervisor` なので新しい監督役に届く。入れ替わりの数秒に `hc send supervisor` が失敗したワーカーは、報告を画面に書いてターンを終える。
+  3. 新しい監督役は handoff と `handoff-auto.md` と `hc-supervisor board --brief` だけを読み（読み終えたら `handoff.md.done`・`handoff-auto.md.done` に改名する）（`hc --skill` とボードの全体は読まない）、`role=worker` の terminal の画面を確かめて、入れ替わりの間に届かなかった報告・相談を拾う。ワーカーは `--outlive-parent` なので動き続け、報告先は名前の `supervisor` なので新しい監督役に届く。入れ替わりの数秒に `hc send supervisor` が失敗したワーカーは、報告を画面に書いてターンを終える。
   文脈が大きくなったときも、監督役が同じ手順で自分を作り直します。
 - `hc-supervisor` は監督役を `--keep` で起動します。herdr-core の再起動後、監督役の terminal はシェルになります。`hc-supervisor stop` の後に `hc-supervisor` で起動し直してください（シェルに引き継ぎの依頼を打ち込まないよう、`restart` は使いません）。
 - herdr-core は、最初に `hc` を呼んだプロセスの環境変数で起動し、terminal はその環境を引き継ぎます。`hc-supervisor` が `first message NOT sent: it exited before it was ready` で失敗し、その terminal の画面（`hc read <tN>`）が `sh: 1: hc-claude: not found` なら、core の PATH に `~/.local/bin` がありません（実機 2026-11-28。PC の再起動直後に systemd の `awake-keeper` が `hc ls` で core を起動していた。いまの `awake-keeper` は core が動いていなければ `hc` を呼ばない）。対話シェルで `hc server stop` の後に `hc server start` を実行して core を起動し直してから、`hc-supervisor` を実行してください。動いている terminal のプログラムは止まります（`--keep` の terminal はシェルになります）。
@@ -418,7 +420,7 @@ Windows 版 Herdr app から見る場合は、dev をマシンとして追加し
 
 ## 確認状況
 
-- テスト（`make check` で実行）: 事故よけのルールと hook の入出力は `tests/test_hc_permission.py`、起動ラッパーの role 判定・引数・ワーカーのモデル（`--model` の検査とテンプレート）・役割ごとの閾値と、`session-settings.json` の hook・読める範囲（`additionalDirectories`）は `tests/test_hc_claude.sh`、`hc-supervisor`（`resume-worker` の引数検査・止める順序・引き継ぎ回数・モデルの引き継ぎ、`capacity` の各制約と値が読めない場合を含む）は `tests/test_hc_supervisor.sh`（偽の `hc` を使用）。
+- テスト（`make check` で実行）: 事故よけのルールと hook の入出力は `tests/test_hc_permission.py`、起動ラッパーの role 判定・引数・ワーカーのモデル（`--model` の検査とテンプレート）・役割ごとの閾値と、`session-settings.json` の hook・読める範囲（`additionalDirectories`）は `tests/test_hc_claude.sh`、`hc-supervisor`（`resume-worker` の引数検査・止める順序・引き継ぎ回数・モデルの引き継ぎ、`capacity` の各制約と値が読めない場合、作り直しの `handoff-auto.md` を合成した transcript で書く場合と読めない場合を含む）は `tests/test_hc_supervisor.sh`（偽の `hc` を使用）。
 - 実機で確認済み（hc 0.1.21、2026-11-14、旧構成で確認したもの）: `hc get --json` の形、Herdr app のラベル `herdr.space` / `herdr.tab` による配置、trust ダイアログ中は `hc run` の最初の依頼文が届かない（`first_message.sent: false`）こと。
 - dev の境界（sbx-test、2026-11-14）: [wsl-dev-distro.md](wsl-dev-distro.md) の「確認済みのこと」。
 - dev での実機確認が必要なもの（#26 の最後の受け入れ条件）:
@@ -428,6 +430,7 @@ Windows 版 Herdr app から見る場合は、dev をマシンとして追加し
   - 仕様・設計の判断依頼に監督役が自分で回答し、`~/.local/share/hc-supervisor/decisions.md` に記録する
   - スマホ（Tailscale SSH）から dev の hc に届く
 - dev での実機確認が必要なもの（#30）: 上の「実機で確かめる」の手順で、ワーカーに guard の警告が入ること、終了後に `sessions.jsonl` に 1 行増え `cwd` がその worktree になること。
+- dev での実機確認が必要なもの（Issue #87）: `handoff-auto.md` は偽の `hc` と合成した transcript でしか確かめていません。実機の `hc ls --json`・`hc get --json` の `cwd` と、作り直しの直前に監督役の transcript がいちばん新しい `.jsonl` であること（監督役の起動フォルダで別の Claude Code を開いていないこと）は、導入後の最初の作り直しで `handoff-auto.md` を開いて確かめます。
 - dev での実機確認が必要なもの（#31）: 「ワーカーの引き継ぎ」の「実機で確かめる」の 3 点。`resume-worker` が使う `hc get --json` のラベル（`role`・`handoffs`）と `status.state`、`hc run --timeout` の振る舞いは偽の `hc` でしか確かめていません。導入後、mlbot の Issue 数件で Issue 1 件あたりの重み付きコストと平均文脈を導入前（#17 のコメントの値）と比べ、引き継ぎ 1 回の追加コストより平均文脈の低下で得る分が大きいかを確かめます。
 - 導入後の計測が必要なもの（#32）: [worker-prompt.md](../.config/herdr-core/claude/worker-prompt.md) の「ツール出力を絞る」。導入後のワーカー数件で、`claude-token-metrics session` / `report` の L2（`by_tool` の Bash の `raw_bytes` 中央値、`new_info_rate`）と 1 リクエストあたりの文脈増分を導入前（#32 の本文の値）と比べます。下がらなければ、hook で出力を切り詰める対策を別 Issue にします。
 - dev での実機確認と導入後の計測が必要なもの（#33）: 監督役が `claude-worker-sonnet` で起動したワーカーの transcript の model が Sonnet になること、`claude-worker` では Opus のままであること（hc のテンプレートの `command` に `--model sonnet` を足しても引数として渡ることは、偽の `hc` でしか確かめていません）。導入後、Sonnet で実行した Issue の PR までの完了率・差し戻しの回数と Issue 1 件あたりのコスト（`by_model`）を、Opus の場合と比べます。

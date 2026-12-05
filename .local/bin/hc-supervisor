@@ -33,6 +33,9 @@ restart  監督役を作り直す（プロンプトや設定の変更を反映�
          Claude Code だけを起動し直す。監督役が起動したワーカーは、そのまま新しい監督役の子になる。
          入れ替えられないとき（この仕組みより前に起動した監督役など）は、terminal を消して同じ名前・
          同じタブで作り直す（その場合、それまでのワーカーとの親子関係は切れる）。
+         作り直す前に、モデルに書かせずに分かること（ワーカーの一覧、直近 24 時間の判断、ユーザーとの直近の
+         会話の原文）を ~/.local/share/hc-supervisor/handoff-auto.md に書く（読めない部分は理由を書き、
+         書けなくても作り直しは止めない）。
          新しい監督役は引き継ぎを読んで続ける。ワーカーは止まらない（--outlive-parent）。
          引き継ぎが書かれなければ、何も止めずに終わる。監督役が自分で実行するときは、
          先に引き継ぎを書いておく（別の terminal に切り離して作り直す）。
@@ -50,7 +53,8 @@ board    監督役の進捗ボード（~/.local/share/hc-supervisor/board.md）�
          （HC_SUPERVISOR_BOARD_MAX_BYTES、既定 8192 バイト）を超えたら注意を出す。
 check-handoff
          監督役の引き継ぎ（既定 ~/.local/share/hc-supervisor/handoff.md）が、ひな形の題・見出し・順番を守り、
-         上限（HC_SUPERVISOR_HANDOFF_MAX_BYTES、既定 6144 バイト）以下かを確かめる。崩れていれば理由を出して
+         上限（HC_SUPERVISOR_HANDOFF_MAX_BYTES、既定 6144 バイト）以下で、スクリプトが書く物（## Workers）を
+         含まないかを確かめる。崩れていれば理由を出して
          終了コード 1。restart は、監督役自身が実行したときは崩れた引き継ぎで作り直さず、外から実行したときは
          作り直して警告を出す。
 capacity 今あと何個ワーカーを起動してよいか（slots）と、効いている制約（limit_by）、根拠の値を出す。
@@ -192,8 +196,9 @@ limit_log() {
 
 # 引き継ぎ（handoff.md）のひな形の見出し。順番もこのとおり。supervisor-prompt.md の「作り直し」のひな形と
 # 同じにする（tests/test_hc_supervisor.sh が突き合わせる）。前の引き継ぎを写して育たないよう、大きさに上限を置く。
+# ワーカーの一覧は作り直しのときにこのスクリプトが handoff-auto.md に書くので、モデルの引き継ぎには置かない。
 handoff_title='# Supervisor handoff'
-handoff_sections=(Workers 'Pending consultations' 'Unanswered user questions' 'Reports to re-send' 'Next actions' State)
+handoff_sections=('Pending consultations' 'Unanswered user questions' 'Reports to re-send' 'Next actions' State)
 handoff_max_bytes="${HC_SUPERVISOR_HANDOFF_MAX_BYTES:-6144}"
 
 # 引き継ぎの形を確かめる。崩れていれば理由を 1 行ずつ標準出力に出して 1 を返す。
@@ -224,6 +229,8 @@ for section in sections:
         found.append(match)
 if found != sorted(found):
     problems.append("見出しの順番がひな形と違います: " + " → ".join(sections))
+if any(heading == "Workers" or heading.startswith("Workers (") for heading in headings):
+    problems.append("見出し「## Workers」は要りません（ワーカーの一覧は hc-supervisor restart が handoff-auto.md に書く）")
 for problem in problems:
     print(problem)
 sys.exit(1 if problems else 0)
@@ -235,6 +242,206 @@ warn_handoff() {
   local problems
   problems="$(check_handoff "$handoff")" && return 0
   printf '警告: 引き継ぎ（%s）がひな形と違います。新しい監督役は読めますが、漏れが無いか確かめてください。\n%s\n' "$handoff" "$problems"
+}
+
+# 作り直しのとき、モデルに書かせずに分かることを handoff-auto.md に書く（新しい監督役が起動時に読む）:
+# ワーカーの一覧（hc ls --json）、直近 24 時間の判断（decisions.md の見出しと「- 決定:」の行）、
+# ユーザーとの直近の会話（監督役の transcript から、ユーザーが打った直近の発言と、それへの監督役の最後の
+# テキストの返答を原文のまま。<hc …> で届いた他のセッションの文・hook の文・system-reminder・tool の結果、
+# このスクリプトが送る依頼文は除く）。transcript は監督役の起動フォルダ（hc の cwd）の Claude Code の
+# projects の下で、いちばん新しい .jsonl（作り直す直前まで書いていた監督役の物）。件数に足りなければ、
+# 前の監督役の .jsonl からも足す。
+# 件数と大きさの根拠は docs/herdr-core-orchestration.md の「作り直し」。
+# 読めない部分は理由を書いて残りを書く。全体が失敗しても作り直しは止めない。
+handoff_auto_messages="${HC_SUPERVISOR_HANDOFF_AUTO_MESSAGES:-5}"
+write_handoff_auto() {
+  local supervisor_json="$1" supervisor_cwd ls_json="" ls_error="" err_file
+  supervisor_cwd="$(json_value field "$supervisor_json" cwd)"
+  [[ -n "$supervisor_cwd" ]] || supervisor_cwd="$cwd"
+  # 前の回の物を新しい監督役が読まないよう、先に消す。
+  rm -f "$handoff_auto" 2>/dev/null || true
+  err_file="$(mktemp 2>/dev/null || true)"
+  if ! ls_json="$(hc ls --json 2>"${err_file:-/dev/null}")"; then
+    ls_error="hc ls --json failed: $(head -c 200 "${err_file:-/dev/null}" 2>/dev/null | tr '\n' ' ')"
+    ls_json=""
+  fi
+  [[ -z "$err_file" ]] || rm -f "$err_file"
+  if HC_AUTO_LS="$ls_json" HC_AUTO_LS_ERROR="$ls_error" HC_AUTO_CWD="$supervisor_cwd" \
+    HC_AUTO_DECISIONS="$state_dir/decisions.md" HC_AUTO_MESSAGES="$handoff_auto_messages" \
+    python3 - "$handoff_auto" <<'PY'
+import datetime, json, os, re, sys
+from pathlib import Path
+
+out_path = Path(sys.argv[1])
+env = os.environ
+now = datetime.datetime.now()
+lines = [f"# Supervisor handoff written by hc-supervisor restart ({now:%Y-%m-%d %H:%M}; facts, not written by the model)"]
+
+
+def cut(text, limit):
+    # 大きすぎる文は中ほどを省く（先頭と末尾は原文のまま）。
+    data = text.encode()
+    if len(data) <= limit:
+        return text
+    head, tail = data[: limit * 2 // 3].decode(errors="ignore"), data[-(limit // 3):].decode(errors="ignore")
+    return f"{head}\n…({len(data) - limit} bytes omitted; full text in the transcript)…\n{tail}"
+
+
+# ワーカーの一覧。
+lines.append("## Workers (hc ls --json, role=worker)")
+try:
+    if env.get("HC_AUTO_LS_ERROR"):
+        raise ValueError(env["HC_AUTO_LS_ERROR"])
+    data = json.loads(env.get("HC_AUTO_LS", ""))
+    if isinstance(data, dict):
+        data = data.get("terminals", data.get("items"))
+    if not isinstance(data, list):
+        raise ValueError("hc ls --json has an unexpected shape")
+    rows = []
+    for t in data:
+        if not isinstance(t, dict) or t.get("state") == "finished":
+            continue
+        labels = t.get("labels") if isinstance(t.get("labels"), dict) else {}
+        if labels.get("role") != "worker":
+            continue
+        status = t.get("status")
+        status = status.get("state") if isinstance(status, dict) else status
+        rows.append(f"- {t.get('name') or '?'} ({t.get('address') or '?'}): status {status or '?'}, cwd {t.get('cwd') or '?'}, "
+                    f"model {labels.get('model') or '?'}, route {labels.get('route') or '?'}, handoffs {labels.get('handoffs') or 0}")
+    lines += rows or ["none"]
+except Exception as e:  # 読めない部分は理由を書いて、残りを書く
+    lines.append(f"unavailable: {e}")
+
+# 直近 24 時間の判断（新しい 20 件。決定の行の「。理由:」より前を 200 字まで）。
+lines.append("## Decisions in the last 24 hours (decisions.md: ID and 決定)")
+try:
+    text = Path(env["HC_AUTO_DECISIONS"]).read_text(encoding="utf-8", errors="replace")
+    since = now - datetime.timedelta(hours=24)
+    rows = []
+    for ident, stamp, body in re.findall(r"^## (D-(\d{8}-\d{4})\S*)[^\n]*\n(.*?)(?=^## |\Z)", text, flags=re.M | re.S):
+        try:
+            if datetime.datetime.strptime(stamp, "%Y%m%d-%H%M") < since:
+                continue
+        except ValueError:
+            continue
+        found = re.search(r"^- 決定: (.*)$", body, flags=re.M)
+        decision = found.group(1).split("。理由: ")[0].strip() if found else "?"
+        rows.append(f"- {ident}: {decision[:200] + ('…' if len(decision) > 200 else '')}")
+    lines += rows[-20:] or ["none"]
+except Exception as e:
+    lines.append(f"unavailable: {e}")
+
+# ユーザーとの直近の会話。
+SCRIPT_PREFIXES = ("監督を開始してください。", "【再起動の準備】", "【上限で作り直し】")
+HC_BLOCK = re.compile(r"<hc[ >].*?(?:</hc>|\Z)", re.S)
+EMPTY_PASTE = re.compile(r"<pasted_content[^>]*>\s*(?:</pasted_content[^>]*>|\Z)")
+REMINDER = re.compile(r"<system-reminder>.*?(?:</system-reminder>|\Z)", re.S)
+
+
+def user_text(text):
+    # ユーザーが打った部分だけ。他のセッションから届いた <hc …> とその貼り付けの枠、system-reminder を外す。
+    text = EMPTY_PASTE.sub("", REMINDER.sub("", HC_BLOCK.sub("", text))).strip()
+    if not text or text.startswith(SCRIPT_PREFIXES) or text.startswith("[Request interrupted"):
+        return ""
+    if re.match(r"<(command-|local-command-|bash-|task-notification)", text):
+        return ""
+    return text
+
+
+def conversation(path):
+    turns, current = [], None
+    for raw in path.open(encoding="utf-8", errors="replace"):
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        kind, typed = d.get("type"), None
+        if kind == "assistant":
+            content = (d.get("message") or {}).get("content")
+            if current is not None and isinstance(content, list):
+                texts = [b["text"] for b in content if isinstance(b, dict) and b.get("type") == "text"
+                         and isinstance(b.get("text"), str) and b["text"].strip()]
+                if texts:
+                    current["reply"] = "\n".join(texts)
+            continue
+        if kind == "user" and not (d.get("isMeta") or d.get("isCompactSummary") or d.get("toolUseResult")):
+            content = (d.get("message") or {}).get("content")
+            if isinstance(content, str):
+                typed = content
+            elif isinstance(content, list) and not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+                typed = "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+        elif kind == "attachment":
+            # 監督役が動いている間に打った発言は、ターンの途中に queued_command として入る。
+            a = d.get("attachment") or {}
+            if (a.get("type") == "queued_command" and a.get("commandMode") == "prompt"
+                    and (a.get("origin") or {}).get("kind") == "human" and isinstance(a.get("prompt"), str)):
+                typed = a["prompt"]
+        if typed is None:
+            continue
+        text = user_text(typed)
+        if text:
+            current = {"at": d.get("timestamp") or (d.get("attachment") or {}).get("timestamp") or "", "user": text, "reply": ""}
+            turns.append(current)
+        elif kind == "user":
+            current = None  # 他のセッションからの入力で始まったターン。その返答はユーザーへの物ではない。
+    return turns
+
+
+def local_time(stamp):
+    try:
+        return datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return "?"
+
+
+try:
+    limit = max(1, int(env.get("HC_AUTO_MESSAGES") or 5))
+except ValueError:
+    limit = 5
+try:
+    home = Path(env.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    folder = home / "projects" / re.sub(r"[^A-Za-z0-9]", "-", env["HC_AUTO_CWD"])
+    transcripts = sorted(folder.glob("*.jsonl"), key=lambda p: p.stat().st_mtime) if folder.is_dir() else []
+    if not transcripts:
+        raise OSError(f"no transcript in {folder}")
+    # いちばん新しい transcript（作り直す監督役の物）から。足りなければ前の監督役の物（新しい 4 つまで）から足す。
+    turns, used = [], []
+    for transcript in reversed(transcripts[-5:]):
+        found = conversation(transcript)
+        if found:
+            turns, used = found + turns, [transcript] + used
+        if len(turns) >= limit:
+            break
+    lines.append("## Recent conversation with the user (verbatim, oldest first; transcripts: "
+                 + (", ".join(map(str, used)) or str(transcripts[-1])) + ")")
+    blocks = []
+    for turn in turns[-limit:]:
+        blocks.append([f"### user ({local_time(turn['at'])})", cut(turn["user"], 2000),
+                       "### supervisor's last text reply", cut(turn["reply"], 4000) if turn["reply"] else "none (no text before the next user message)"])
+    dropped = 0
+    while len(blocks) > 1 and len("\n".join(sum(blocks, [])).encode()) > 16384:
+        blocks.pop(0)
+        dropped += 1
+    if dropped:
+        lines.append(f"({dropped} older exchanges omitted for size; see the transcript)")
+    lines += sum(blocks, []) or ["none"]
+except Exception as e:
+    if not lines[-1].startswith("## Recent"):
+        lines.append("## Recent conversation with the user")
+    lines.append(f"unavailable: {e}")
+
+tmp = out_path.with_name(out_path.name + ".tmp")
+tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+tmp.replace(out_path)
+print(f"ワーカーの一覧・判断・ユーザーとの直近の会話を書きました: {out_path}（{out_path.stat().st_size} バイト）")
+PY
+  then
+    return 0
+  fi
+  printf '警告: %s を書けませんでした（作り直しは続けます）。\n' "$handoff_auto"
+  return 0
 }
 
 # 監督役の terminal <tN> の中で、Claude Code だけを止めて起動し直す（terminal・tN・ラベルはそのまま）。
@@ -328,6 +535,8 @@ $problems"
       || die "引き継ぎ（$handoff）が書かれませんでした。監督役は止めていません。hc read $name で画面を確かめてください。"
   fi
   ((after_limit)) || warn_handoff
+  # 途中のどのコマンドが失敗しても作り直しを止めない（|| の左では set -e が効かない）。
+  write_handoff_auto "$json" || true
 
   if swap_in_place "$address"; then
     return
@@ -733,6 +942,8 @@ fi
 state_dir="${XDG_DATA_HOME:-$HOME/.local/share}/hc-supervisor"
 default_cwd="$state_dir"
 handoff="$state_dir/handoff.md"
+# 作り直しのときにこのスクリプトが書く引き継ぎ（write_handoff_auto）。
+handoff_auto="$state_dir/handoff-auto.md"
 board="$state_dir/board.md"
 # ボードの上限。4 つの節に今の状態だけを書けば収まる大きさ（記録ではないので、超えたら古い行を消す）。
 board_max_bytes="${HC_SUPERVISOR_BOARD_MAX_BYTES:-8192}"

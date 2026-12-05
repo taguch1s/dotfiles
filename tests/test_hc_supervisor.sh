@@ -33,8 +33,9 @@ case "$1" in
     # $MOCK_HC_DIR/labels/<名前> があれば、その JSON をラベルとして返す（ワーカーの role・引き継ぎ回数）。
     labels='{"herdr.space":"spSUP","herdr.tab":"tbSUP"}'
     [[ ! -f "$MOCK_HC_DIR/labels/$2" ]] || labels="$(<"$MOCK_HC_DIR/labels/$2")"
-    printf '{"address":"t9","name":"%s","state":"%s","labels":%s,"status":{"state":"%s"}}\n' \
-      "$2" "$(<"$MOCK_HC_DIR/live/$2")" "$labels" "${MOCK_AGENT_STATE-done}"
+    # MOCK_CWD は起動フォルダ（hc の cwd）。空なら hc-supervisor は --cwd（既定のフォルダ）を使う。
+    printf '{"address":"t9","name":"%s","state":"%s","cwd":"%s","labels":%s,"status":{"state":"%s"}}\n' \
+      "$2" "$(<"$MOCK_HC_DIR/live/$2")" "${MOCK_CWD:-}" "$labels" "${MOCK_AGENT_STATE-done}"
     ;;
   run)
     shift
@@ -132,7 +133,7 @@ sup_handoff="$home/handoff.md"
 cmds() { grep -v $'^get\x1f' "$fixture/hc.log" | cut -d $'\x1f' -f 1 | tr '\n' ' ' || true; }
 # ひな形どおりの引き継ぎ（supervisor-prompt.md の「作り直し」のひな形と同じ見出し・順番）。
 valid_handoff() {
-  printf '%s\n' '# Supervisor handoff (2026-12-03 22:00, t9, threshold)' '## Workers' 'none' '## Pending consultations' 'none' \
+  printf '%s\n' '# Supervisor handoff (2026-12-03 22:00, t9, threshold)' '## Pending consultations' 'none' \
     '## Unanswered user questions' 'none' '## Reports to re-send' 'none' '## Next actions' '1. wait' '## State' 'none'
 }
 
@@ -145,7 +146,7 @@ out="$("$launcher" check-handoff 2>&1)" && [[ "$out" == *'ひな形どおりで�
 valid_handoff | grep -v '^## Pending consultations$' >"$fixture/h1"
 out="$("$launcher" check-handoff "$fixture/h1" 2>&1)" && ng '見出しの欠けた引き継ぎを通した' \
   || { [[ "$out" == *'見出し「## Pending consultations」がありません'* ]] && ok 'check-handoff: 見出しの欠けを知らせる' || ng "見出しの欠けの表示が違う: $out"; }
-{ valid_handoff | sed -n '1,9p'; printf '%s\n' '## State' 'none' '## Next actions' '1. wait'; } >"$fixture/h2"
+{ valid_handoff | sed -n '1,7p'; printf '%s\n' '## State' 'none' '## Next actions' '1. wait'; } >"$fixture/h2"
 out="$("$launcher" check-handoff "$fixture/h2" 2>&1)" && ng '順番の違う引き継ぎを通した' \
   || { [[ "$out" == *'見出しの順番がひな形と違います'* ]] && ok 'check-handoff: 見出しの順番の違いを知らせる' || ng "順番の表示が違う: $out"; }
 { valid_handoff; head -c 7000 /dev/zero | tr '\0' 'x'; } >"$fixture/h3"
@@ -153,6 +154,9 @@ out="$("$launcher" check-handoff "$fixture/h3" 2>&1)" && ng '上限を超えた�
   || { [[ "$out" == *'大きさが上限を超えています'*'> 6144 バイト'* ]] && ok 'check-handoff: 6 KB を超えたら知らせる' || ng "上限超えの表示が違う: $out"; }
 HC_SUPERVISOR_HANDOFF_MAX_BYTES=20000 "$launcher" check-handoff "$fixture/h3" >/dev/null 2>&1 \
   && ok 'check-handoff: 上限は HC_SUPERVISOR_HANDOFF_MAX_BYTES で変えられる' || ng '上限の環境変数が効かない'
+{ valid_handoff | sed -n 1p; printf '%s\n' '## Workers' '- w1 (t5): stage impl'; valid_handoff | sed 1d; } >"$fixture/h5"
+out="$("$launcher" check-handoff "$fixture/h5" 2>&1)" && ng 'スクリプトが書くワーカーの一覧を含む引き継ぎを通した' \
+  || { [[ "$out" == *'見出し「## Workers」は要りません'*'handoff-auto.md'* ]] && ok 'check-handoff: ワーカーの一覧（## Workers）はスクリプトが書くので、引き継ぎに含めたら知らせる' || ng "## Workers の表示が違う: $out"; }
 # プロンプトのひな形そのものが検査を通る（見出しの一覧がプロンプトとずれていない）。
 prompt="$repository_root/.config/herdr-core/claude/supervisor-prompt.md"
 sed -n '/^     # Supervisor handoff (/,/^     ```/p' "$prompt" | sed -e 's/^     //' -e '/^```/d' >"$fixture/h4"
@@ -172,8 +176,8 @@ send_line="$(grep $'^send' "$fixture/hc.log" | tr '\037' ' ')"
 label_line="$(grep $'^label' "$fixture/hc.log" | tr '\037' ' ')"
 [[ "$send_line" == 'send --wait --timeout 600 supervisor 【再起動の準備】'* ]] \
   && ok 'restart: 動いている監督役に引き継ぎを書かせ、ターンの終わりまで待つ' || ng "restart の send が違う: $send_line"
-[[ "$(cmds)" == 'send kill wait rm run label ' ]] \
-  && ok 'restart: 引き継ぎの後に止めて、同じ名前で起動し直す' || ng "restart の順序が違う: $(cmds) / $(<"$fixture/err")"
+[[ "$(cmds)" == 'send ls kill wait rm run label ' ]] \
+  && ok 'restart: 引き継ぎの後にワーカーの一覧を読み、止めて、同じ名前で起動し直す' || ng "restart の順序が違う: $(cmds) / $(<"$fixture/err")"
 [[ "$(runs)" == "$expected_supervisor" ]] && ok 'restart: 起動の引数は start と同じ' || ng "restart の hc run が違う: $(runs)"
 [[ "$label_line" == 'label supervisor herdr.space=spSUP herdr.tab=tbSUP where=supervisor' ]] \
   && ok 'restart: Herdr app の同じスペース・同じタブに出す' || ng "restart のラベルが違う: $label_line"
@@ -209,7 +213,7 @@ if HC_TERMINAL_ID=t9 "$launcher" restart >/dev/null 2>"$fixture/err"; then ng '�
 echo handoff >"$sup_handoff"
 reset
 if HC_TERMINAL_ID=t9 "$launcher" restart >/dev/null 2>"$fixture/err"; then ng '監督役自身が崩れた引き継ぎで作り直した'; fi
-[[ -z "$(cmds)" ]] && grep -q 'ひな形と違うので、作り直していません' "$fixture/err" && grep -q '見出し「## Workers」がありません' "$fixture/err" \
+[[ -z "$(cmds)" ]] && grep -q 'ひな形と違うので、作り直していません' "$fixture/err" && grep -q '見出し「## Pending consultations」がありません' "$fixture/err" \
   && ok 'restart（監督役自身）: 引き継ぎがひな形と違えば理由を出して何もしない' || ng "監督役自身・崩れた引き継ぎが違う: $(cmds) / $(<"$fixture/err")"
 
 valid_handoff >"$sup_handoff"
@@ -223,8 +227,111 @@ run_line="$(runs)"
 echo live >"$fixture/live/supervisor"
 reset
 "$launcher" restart --handoff-ready >/dev/null 2>&1
-[[ "$(cmds)" == 'kill wait rm run label ' ]] \
+[[ "$(cmds)" == 'ls kill wait rm run label ' ]] \
   && ok 'restart --handoff-ready: 引き継ぎを頼まずに作り直す' || ng "--handoff-ready が違う: $(cmds)"
+
+# restart は handoff-auto.md に、ワーカーの一覧・直近 24 時間の判断・ユーザーとの直近の会話の原文を書く。
+# 合成した transcript（Claude Code の jsonl の形）を、監督役の起動フォルダ（hc の cwd）の projects の下に置く。
+auto="$home/handoff-auto.md"
+transcripts="$fixture/home/.claude/projects/$(python3 -c 'import re, sys; print(re.sub(r"[^A-Za-z0-9]", "-", sys.argv[1]))' "$fixture/supcwd")"
+mkdir -p "$transcripts"
+python3 - "$transcripts" <<'PY'
+import json, os, sys
+folder = sys.argv[1]
+def user(content, **extra):
+    return {"type": "user", "timestamp": "2026-12-04T15:30:00.000Z", "message": {"role": "user", "content": content}, **extra}
+def reply(*blocks):
+    return {"type": "assistant", "message": {"role": "assistant", "content": list(blocks)}}
+text = lambda t: {"type": "text", "text": t}
+tool = {"type": "tool_use", "id": "x", "name": "Bash", "input": {"command": "true"}}
+queued = lambda prompt, kind: {"type": "attachment", "timestamp": "2026-12-04T15:40:00.000Z", "attachment": {
+    "type": "queued_command", "prompt": prompt, "commandMode": "prompt" if kind == "human" else "task-notification", "origin": {"kind": kind}}}
+rows = [
+    user("監督を開始してください。"), reply(text("SCRIPT_REPLY 起動しました")),
+    user("古い発言 1"), reply(text("返答 1")),
+    user("古い発言 2"), reply(text("返答 2")),
+    user("古い発言 3"), reply(text("返答 3")),
+    user('<hc from="t5 w1">【相談】HC_BARE_TEXT</hc>'), reply(text("HC_REPLY_TEXT")),
+    user('\n\n<pasted_content id="ab12">\n<hc from="t6 w2">【完了】HC_PASTED_TEXT</hc>\n</pasted_content id="ab12">'), reply(text("HC_PASTED_REPLY")),
+    # Issue #87 の事例 2: 作り直しの直前の会話で出したユーザーの案。
+    user("<system-reminder>HOOK_REMINDER_TEXT</system-reminder>案: ボードの「進行中」を 2 列に分けて、\n待ちの行を上に出してはどうでしょう"),
+    {"type": "attachment", "attachment": {"type": "hook_additional_context", "content": ["HOOK_CONTEXT_TEXT"]}},
+    reply(tool), user([{"type": "tool_result", "tool_use_id": "x", "content": "TOOL_RESULT_TEXT"}], toolUseResult={"stdout": "TOOL_RESULT_TEXT"}),
+    queued("色は変えないでください", "human"), queued("TASK_NOTIFICATION_TEXT", "task-notification"),
+    reply(text("途中の文")), reply(tool), reply(text("案どおり 2 列にします。色は変えません。")),
+    user("META_TEXT", isMeta=True),
+    user("最後の発言"),
+    user("【再起動の準備】hc-supervisor restart からの依頼です。"), reply(text("RESTART_PREP_REPLY")),
+]
+with open(os.path.join(folder, "new.jsonl"), "w", encoding="utf-8") as f:
+    for row in rows:
+        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+with open(os.path.join(folder, "old.jsonl"), "w", encoding="utf-8") as f:
+    f.write(json.dumps(user("OLD_SESSION_TEXT"), ensure_ascii=False) + "\n")
+os.utime(os.path.join(folder, "old.jsonl"), (1, 1))
+PY
+printf '%s\n' '' "## D-$(date +%Y%m%d-%H%M) 要確認: なし" '- 日時: now / 判断者: 監督役' '- 相手: w1（t5）' \
+  '- 決定: 待ちの行を上に出す。理由: DECISION_REASON_TEXT' '' '## D-20000101-0000 要確認: なし' '- 決定: OLD_DECISION_TEXT' >"$home/decisions.md"
+printf '%s\n' '{"terminals":[' \
+  '{"address":"t5","name":"w1","state":"live","cwd":"/wt/a","labels":{"role":"worker","model":"sonnet","route":"Full","handoffs":"1"},"status":{"state":"idle"}},' \
+  '{"address":"t9","name":"supervisor","state":"live","cwd":"/sup","labels":{"role":"supervisor"},"status":{"state":"working"}},' \
+  '{"address":"t7","name":"gone","state":"finished","cwd":"/wt/b","labels":{"role":"worker"}}]}' >"$fixture/ls.json"
+echo live >"$fixture/live/supervisor"
+echo stale >"$auto"
+reset
+MOCK_CWD="$fixture/supcwd" "$launcher" restart --handoff-ready >"$fixture/out" 2>&1
+[[ "$(cmds)" == 'ls kill wait rm run label ' && -f "$auto" ]] && grep -q 'handoff-auto.md' "$fixture/out" \
+  && ok 'restart: 作り直す前に handoff-auto.md を書く' || ng "handoff-auto.md を書いていない: $(cmds) / $(<"$fixture/out")"
+grep -qxF -e '- w1 (t5): status idle, cwd /wt/a, model sonnet, route Full, handoffs 1' "$auto" \
+  && ! grep -q 'supervisor (t9)\|gone (t7)' "$auto" \
+  && ok 'handoff-auto.md: ワーカーの一覧（名前・tN・cwd・ラベル・状態）を hc ls --json から書く（監督役・終了済みは書かない）' \
+  || ng "ワーカーの一覧が違う: $(cat "$auto")"
+grep -q '^- D-[0-9]\{8\}-[0-9]\{4\}: 待ちの行を上に出す$' "$auto" && ! grep -q 'DECISION_REASON_TEXT\|OLD_DECISION_TEXT' "$auto" \
+  && ok 'handoff-auto.md: 直近 24 時間の判断の ID と決定を書く（理由と古い判断は書かない）' || ng "判断が違う: $(cat "$auto")"
+python3 -c 'import sys; t = open(sys.argv[1], encoding="utf-8").read(); sys.exit(0 if "案: ボードの「進行中」を 2 列に分けて、\n待ちの行を上に出してはどうでしょう" in t else 1)' "$auto" \
+  && ok 'handoff-auto.md: 作り直しの直前にユーザーが出した案が、原文のまま入る（Issue #87 の事例 2）' || ng "ユーザーの案が原文で入っていない: $(cat "$auto")"
+grep -qxF '色は変えないでください' "$auto" && grep -qxF '案どおり 2 列にします。色は変えません。' "$auto" && grep -qxF '最後の発言' "$auto" \
+  && ok 'handoff-auto.md: 監督役が動いている間に打った発言と、それへの監督役の最後のテキストの返答を書く' || ng "会話の発言・返答が違う: $(cat "$auto")"
+noise_found=""
+for noise in HC_BARE_TEXT HC_REPLY_TEXT HC_PASTED_TEXT HC_PASTED_REPLY pasted_content HOOK_REMINDER_TEXT HOOK_CONTEXT_TEXT \
+  TOOL_RESULT_TEXT TASK_NOTIFICATION_TEXT META_TEXT SCRIPT_REPLY 監督を開始してください 再起動の準備 RESTART_PREP_REPLY OLD_SESSION_TEXT 途中の文; do
+  ! grep -q "$noise" "$auto" || noise_found+=" $noise"
+done
+[[ -z "$noise_found" ]] && ok 'handoff-auto.md: <hc …> で届いた文と返答、hook・system-reminder の文、tool の結果、スクリプトの依頼文、古い session は入らない' \
+  || ng "handoff-auto.md にユーザーの発言でない物が入った:$noise_found"
+! grep -q '古い発言 1' "$auto" && grep -qxF '古い発言 2' "$auto" && [[ "$(grep -c '^### user (' "$auto")" == 5 ]] \
+  && ok 'handoff-auto.md: ユーザーの発言は直近 5 件だけ' || ng "件数が違う: $(cat "$auto")"
+[[ "$(HC_SUPERVISOR_HANDOFF_AUTO_MESSAGES=2 MOCK_CWD="$fixture/supcwd" "$launcher" restart --handoff-ready >/dev/null 2>&1; grep -c '^### user (' "$auto")" == 2 ]] \
+  && ok 'handoff-auto.md: 件数は HC_SUPERVISOR_HANDOFF_AUTO_MESSAGES で変えられる' || ng "件数の環境変数が効かない: $(cat "$auto")"
+echo live >"$fixture/live/supervisor"
+HC_SUPERVISOR_HANDOFF_AUTO_MESSAGES=8 MOCK_CWD="$fixture/supcwd" "$launcher" restart --handoff-ready >/dev/null 2>&1
+[[ "$(grep -A1 -m1 '^### user (' "$auto" | tail -n 1)" == OLD_SESSION_TEXT && "$(grep -c '^### user (' "$auto")" == 7 ]] \
+  && ok 'handoff-auto.md: いまの監督役の発言が件数に足りなければ、前の監督役の transcript から古い順に足す' || ng "前の transcript からの補いが違う: $(cat "$auto")"
+python3 -c 'import json, sys; print(json.dumps({"type": "user", "message": {"content": "長い" + "あ" * 3000}}, ensure_ascii=False))' >>"$transcripts/new.jsonl"
+echo live >"$fixture/live/supervisor"
+MOCK_CWD="$fixture/supcwd" "$launcher" restart --handoff-ready >/dev/null 2>&1
+grep -q 'bytes omitted; full text in the transcript' "$auto" && [[ "$(wc -c <"$auto")" -lt 20000 ]] \
+  && ok 'handoff-auto.md: 長すぎる発言は中ほどを省き、省いたと書く' || ng "長い発言の扱いが違う: $(wc -c <"$auto")"
+
+# transcript が無い・hc ls が失敗する・decisions.md が無い: 書ける部分だけ書き、作り直しは止めない。
+rm -rf "$fixture/home/.claude" "$fixture/ls.json" "$home/decisions.md"
+echo live >"$fixture/live/supervisor"
+reset
+if "$launcher" restart --handoff-ready >"$fixture/out" 2>&1; then
+  [[ "$(cmds)" == 'ls kill wait rm run label ' && "$(grep -c '^unavailable: ' "$auto")" == 3 ]] \
+    && grep -q '^unavailable: hc ls --json failed' "$auto" && grep -q '^unavailable: no transcript in ' "$auto" \
+    && ok 'restart: transcript が無く hc ls も失敗しても、読めない理由を書いて作り直す' || ng "読めないときの handoff-auto.md が違う: $(cmds) / $(cat "$auto")"
+else
+  ng "読めないときに restart が失敗した: $(<"$fixture/out")"
+fi
+# handoff-auto.md を書けない（同じ名前のディレクトリがある）: 警告を出して作り直す。
+rm -f "$auto"
+mkdir "$auto"
+echo live >"$fixture/live/supervisor"
+reset
+"$launcher" restart --handoff-ready >"$fixture/out" 2>&1 && [[ "$(cmds)" == 'ls kill wait rm run label ' ]] && grep -q '警告: .*handoff-auto.md を書けませんでした' "$fixture/out" \
+  && ok 'restart: handoff-auto.md を書けなくても、警告を出して作り直す' || ng "書けないときの restart が違う: $(cmds) / $(<"$fixture/out")"
+rmdir "$auto"
 
 rm -f "$fixture/live/"* "$sup_handoff"
 reset
@@ -253,7 +360,7 @@ echo handoff >"$sup_handoff"
 reset
 "$launcher" restart --handoff-ready >"$fixture/out" 2>&1
 new_claude="$(pgrep -P "$hc_claude_pid" || true)"
-[[ -z "$(cmds)" ]] && grep -q '同じ terminal（t9）のまま' "$fixture/out" \
+[[ "$(cmds)" == 'ls ' ]] && grep -q '同じ terminal（t9）のまま' "$fixture/out" \
   && ok 'restart: hc-claude で動く監督役は、terminal を消さず・作らずに入れ替える' || ng "入れ替えの hc 操作が違う: $(cmds) / $(<"$fixture/out")"
 [[ -n "$new_claude" && "$new_claude" != "$old_claude" && "$(tail -n 1 "$fixture/claude.log")" == 'claude 監督を開始してください。' ]] \
   && ok 'restart: 新しい claude を最初の依頼文で起動する' || ng "入れ替え後の claude が違う: $old_claude → $new_claude / $(cat "$fixture/claude.log")"
@@ -287,12 +394,12 @@ wait "$hc_claude_pid" 2>/dev/null || true
 [[ ! -e "$fixture/home/.local/state/hc-claude/t9.pid" ]] && ok 'hc-claude: claude が自分で終われば終わり、pid の印を消す' || ng 'pid の印が残った'
 reset
 "$launcher" restart --handoff-ready >"$fixture/out" 2>&1
-[[ "$(cmds)" == 'kill wait rm run label ' ]] && grep -q '新しい監督役の子になりません' "$fixture/out" \
+[[ "$(cmds)" == 'ls kill wait rm run label ' ]] && grep -q '新しい監督役の子になりません' "$fixture/out" \
   && ok 'restart: 入れ替えられなければ作り直し、親子関係が切れることを知らせる' || ng "作り直しへの切り替えが違う: $(cmds) / $(<"$fixture/out")"
 rm -f "$sup_handoff"
 reset
 "$launcher" restart --after-limit >"$fixture/out" 2>&1
-[[ "$(cmds)" == 'kill wait rm run label ' && "$(runs)" == *'--label model=opus '*'claude-supervisor-opus 【上限で作り直し】'* ]] \
+[[ "$(cmds)" == 'ls kill wait rm run label ' && "$(runs)" == *'--label model=opus '*'claude-supervisor-opus 【上限で作り直し】'* ]] \
   && ok 'restart --after-limit: 入れ替えられなければ、引き継ぎなしで opus の監督役を作り直す' || ng "--after-limit の作り直しが違う: $(cmds) / $(runs) / $(<"$fixture/out")"
 
 # on-limit: StopFailure hook の入力（偽物）で、fable の監督役だけを opus で作り直す。
