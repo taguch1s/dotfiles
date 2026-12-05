@@ -40,9 +40,11 @@
 完了・中断の報告:
 
 - 各項目を 1 行で書き、項目を省かない（無ければ「なし」）。1 行に収まらないもの（変更したファイルの一覧、検証の出力、未解決事項の説明）は、PR 本文か、worktree の `git rev-parse --git-path codex-handoffs` の下（Git 管理外）のファイルに書き、その絶対 path を `details:` に書く。
+- `result:` だけは日本語で、結果そのもの（何をして、どうなったか。条件・数値は実測のとおり）を、ユーザーが読む普通の文で 1〜2 文書く。ユーザーが知らない略語や内部の名前を使わない。PR を作るときは、PR 本文の頭も同じ文にする。監督役はこの文を言い直さずにユーザーへ引用する。
 
   ```
   hc send supervisor "【完了】<name> <worktree>: Issue #<n>
+  result: <plain Japanese, 1-2 sentences, same as the opening of the PR body>
   PR: <PR URL | none (commit <SHA>)>
   checks: <command pass|fail, ...  e.g. make check pass, bash tests/test_x.sh pass>
   open: <unresolved or unverified items | none>
