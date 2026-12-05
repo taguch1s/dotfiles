@@ -43,7 +43,7 @@
 ## プロンプトの指紋
 
 ```
-supervisor-prompt.md sha256=16de0448e7b6f15f52e4254d4958e3471d98c357a68a4611677b4480bf73231e
+supervisor-prompt.md sha256=89f67aa61418df117e9a857738ba5e44d20cf3386fc53fd6a813a93e6a922493
 worker-prompt.md sha256=5ffb28179bade403077878fd21d159cae5a589156b462471711ab884a6d5e89d
 ```
 
@@ -74,7 +74,7 @@ worker-prompt.md sha256=5ffb28179bade403077878fd21d159cae5a589156b462471711ab884
 
 | 場所 | 追加 | 理由 | 種類 | 外せる条件と確かめ方 |
 |---|---|---|---|---|
-| 「hc 上のセッション…dev ディストリの中で…権限ダイアログはあなたに届きません」 | 6dad9c4 2026-11-14 | 境界を dev ディストリにした（#26）。 | 道具の使い方（事実） | 「代わりに答える仕組みもありません」は、同じプロンプトの「道具と hc の要点」の `hc keys <名前> enter` で通す決まり（2026-11-19 のユーザーの指示）と食い違う。直すかはユーザーに確かめる候補 |
+| 「hc 上のセッション…dev ディストリの中で…許可の確認はほぼ出ません」 | 6dad9c4 2026-11-14、2026-12-05 に直した | 境界を dev ディストリにした（#26）。 | 道具の使い方（事実） | 2026-12-05（Issue #88 作業 3 の前の commit）: 「権限ダイアログはあなたに届きませんし、あなたが代わりに答える仕組みもありません」が「道具と hc の要点」の `hc keys <名前> enter` で通す決まり（ユーザー 2026-11-19）と食い違っていたので、その決まりを指す文に直した（ユーザー 2026-12-05「konkaino naiyouto seigou sinai monoga prompt, memory ni nokotteiru toiukotodesuka? sorenara syuuseisite」）。外せる条件: dev ディストリの境界が変わったとき |
 | 「PreToolUse hook（hc-permission hook）が…拒否します」 | 6dad9c4 2026-11-14 | hook の働きの説明。 | 仕組みで強制（説明） | hook が無くなったとき。`grep -n PreToolUse .config/herdr-core/claude/session-settings.json` |
 | 「ルールを避けるための書き換え…を勧めません」 | 6dad9c4 2026-11-14 | 事例は不明。 | 事故の対策 | hook が書き換えも拒否するようになったとき。今は拒否しない |
 
