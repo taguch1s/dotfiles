@@ -17,7 +17,7 @@ usage() {
   cat <<'EOF'
 Usage: hc-claude supervisor [claude の引数...]
        hc-claude supervisor [--model fable|opus] [claude の引数...]
-       hc-claude worker [--model opus|sonnet] [claude の引数...]
+       hc-claude worker [--model opus|sonnet] [--effort low|medium|high|xhigh|max] [claude の引数...]
 
 役割のシステムプロンプトと hc 用の settings を付けて、claude を権限確認なしで起動する。
 dev ディストリ（/etc/dotfiles-role が dev）でだけ動く。
@@ -26,6 +26,8 @@ hc 上の監督役は、hc-supervisor restart で同じ terminal のまま claud
 （hc のテンプレート claude-supervisor-opus が --model opus を渡す）。ワーカーは既定が opus で、
 opus か sonnet（hc のテンプレート claude-worker-sonnet が --model sonnet を渡す）。
 監督役が fable のときは --fallback-model opus を足す（過負荷・モデルが使えないとき用。使用上限では切り替わらない見込み）。
+effort は監督役 high、ワーカーは既定 medium で、ワーカーだけ役割の直後の --effort で替えられる
+（--model との順はどちらでもよい。テンプレートは無く、hc run の -- の後にこのコマンドを書く。docs/effort-trial.md）。
 EOF
 }
 
@@ -52,21 +54,60 @@ is_allowed_model() {
   for allowed in "${allowed_models[@]}"; do [[ "$1" == "$allowed" ]] && return 0; done
   return 1
 }
-if [[ "${1:-}" == --model || "${1:-}" == --model=* ]]; then
-  if [[ "$1" == --model=* ]]; then
-    requested="${1#--model=}"
-    shift
+# effort: 監督役は判断の質を優先して high、ワーカーは量をこなすので medium（既定）。
+# ~/.claude/settings.json の effortLevel に左右されないよう明示する。ワーカーは役割の直後の
+# --effort <値> で替えられる（#53。effort を変えるべきかを試すため。手順は docs/effort-trial.md）。
+# 許可する値は claude --effort が受け付けるもの全部。許可しない値は警告して medium、監督役への指定は警告して無視する。
+allowed_efforts=(low medium high xhigh max)
+case "$role" in
+  supervisor) effort=high ;;
+  worker) effort=medium ;;
+esac
+default_effort="$effort"
+is_allowed_effort() {
+  local allowed
+  for allowed in "${allowed_efforts[@]}"; do [[ "$1" == "$allowed" ]] && return 0; done
+  return 1
+}
+
+# 役割の直後の --model と --effort は、どちらの順でもよい（--model=<名前>・--effort=<値> も可）。
+take_value() {
+  # $1: オプション名、$2...: 残りの引数。値を option_value に入れ、消費した数を option_used に入れる。
+  local name="$1"
+  shift
+  if [[ "$1" == "$name"=* ]]; then
+    option_value="${1#"$name"=}"
+    option_used=1
   else
     (($# >= 2)) || { usage >&2; exit 2; }
-    requested="$2"
-    shift 2
+    option_value="$2"
+    option_used=2
   fi
-  if is_allowed_model "$requested"; then
-    model="$requested"
-  else
-    printf 'hc-claude: --model %s は許可していないモデルなので、%s を使います（許可: %s）。\n' "$requested" "$default_model" "${allowed_models[*]}" >&2
-  fi
-fi
+}
+while [[ "${1:-}" == --model || "${1:-}" == --model=* || "${1:-}" == --effort || "${1:-}" == --effort=* ]]; do
+  case "$1" in
+    --model*)
+      take_value --model "$@"
+      shift "$option_used"
+      if is_allowed_model "$option_value"; then
+        model="$option_value"
+      else
+        printf 'hc-claude: --model %s は許可していないモデルなので、%s を使います（許可: %s）。\n' "$option_value" "$default_model" "${allowed_models[*]}" >&2
+      fi
+      ;;
+    --effort*)
+      take_value --effort "$@"
+      shift "$option_used"
+      if [[ "$role" == supervisor ]]; then
+        printf 'hc-claude: 監督役の effort は %s のまま替えません（--effort %s は無視します）。\n' "$default_effort" "$option_value" >&2
+      elif is_allowed_effort "$option_value"; then
+        effort="$option_value"
+      else
+        printf 'hc-claude: --effort %s は許可していない値なので、%s を使います（許可: %s）。\n' "$option_value" "$default_effort" "${allowed_efforts[*]}" >&2
+      fi
+      ;;
+  esac
+done
 
 distro_role="$(cat "$role_file" 2>/dev/null || true)"
 [[ "$distro_role" == dev ]] \
@@ -75,13 +116,6 @@ distro_role="$(cat "$role_file" 2>/dev/null || true)"
 settings="$config_dir/session-settings.json"
 prompt="$config_dir/$role-prompt.md"
 [[ -f "$settings" && -f "$prompt" ]] || die "設定がありません: $settings / $prompt（dotfiles で make link を実行してください）"
-
-# effort: 監督役は判断の質を優先して high、ワーカーは量をこなすので medium。
-# ~/.claude/settings.json の effortLevel に左右されないよう明示する。
-case "$role" in
-  supervisor) effort=high ;;
-  worker) effort=medium ;;
-esac
 
 # 文脈予算: session-settings.json の claude-context-guard hook が読む閾値と上限を役割ごとに渡す。
 # 閾値は監督役 200k（CLAUDE.md の対話と同じ）、ワーカー 180k。上限は自動 compact（約 243k）の

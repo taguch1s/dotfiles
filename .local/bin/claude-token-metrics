@@ -26,6 +26,8 @@ assistant 行は 1 リクエストが複数行に分かれるので requestId �
   claude-token-metrics record [--foreground]   SessionEnd hook 用（stdin の JSON を読む）
   claude-token-metrics report [--by session|task] [--since YYYY-MM-DD] [--json]
       記録の表。--by task はタスク（Issue）ごとにまとめる
+  claude-token-metrics report --by effort [--since YYYY-MM-DD] [--weights k=v,...] [--label KEY]... [--json]
+      ワーカーの Issue を effort・モデル・hc のラベル（既定 route）の組で比べる（docs/effort-trial.md）
   claude-token-metrics rescan --since YYYY-MM-DD [--projects <dir>]
       --since 以降に更新された transcript を集計し直して記録に追記する
   claude-token-metrics calibrate [--since YYYY-MM-DD] [--json] [--write]
@@ -231,6 +233,7 @@ class Transcript:
         """1 ファイルを読み、(本体, sidechain) の Stream を返す。split しないときは本体だけに入れる。"""
         tools: dict = {}
         main, side = Stream(tools), Stream(tools)
+        self.api_effort = None  # このファイルで直前に出た api-request 行の output_config.effort
         with path.open(encoding="utf-8", errors="replace") as handle:
             for raw in handle:
                 if not raw.strip():
@@ -270,7 +273,12 @@ class Transcript:
         message = message if isinstance(message, dict) else {}
         content = message.get("content")
         blocks = [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
-        if kind == "system" and line.get("subtype") == "compact_boundary":
+        if kind == "api-request":
+            params = line.get("params")
+            config = params.get("output_config") if isinstance(params, dict) else None
+            effort = config.get("effort") if isinstance(config, dict) else None
+            self.api_effort = effort if isinstance(effort, str) and effort else None
+        elif kind == "system" and line.get("subtype") == "compact_boundary":
             stream.compact_boundaries += 1
             stream.compact_after.append(len(stream.requests) - 1)
         elif kind == "assistant":
@@ -291,7 +299,12 @@ class Transcript:
                 return
             request = normalize_usage(usage, model)
             key = line.get("requestId") or message.get("id")
-            request.update(timestamp=line.get("timestamp"), request_id=key if isinstance(key, str) else None)
+            # effort（#53）: assistant 行の最上位の effort、無ければ直前の api-request 行の
+            # params.output_config.effort（どちらも Claude Code の非公開の項目。取れなければ None）。
+            effort = line.get("effort")
+            effort = effort if isinstance(effort, str) and effort else self.api_effort
+            request.update(timestamp=line.get("timestamp"), request_id=key if isinstance(key, str) else None,
+                           effort=effort)
             if isinstance(key, str) and key in stream.request_index:
                 index = stream.request_index[key]
                 first = stream.requests[index]
@@ -416,7 +429,28 @@ def scope_metrics(streams: list[Stream], weights: dict) -> dict:
         subset = [request for request in requests if request["model"] == model]
         model_l0 = l0(subset, weights)
         by_model[model] = {"requests": len(subset), **model_l0}
-    return {"L0": base, "L1": l1(streams, base, weights), "L2": l2(streams), "by_model": by_model}
+    by_effort = {}  # effort の取れないリクエストは入れない（取れない transcript では空）
+    for effort in sorted({request["effort"] for request in requests if request.get("effort")}):
+        subset = [request for request in requests if request.get("effort") == effort]
+        by_effort[effort] = {"requests": len(subset), **l0(subset, weights)}
+    return {"L0": base, "L1": l1(streams, base, weights), "L2": l2(streams), "by_model": by_model,
+            "by_effort": by_effort}
+
+
+def effort_summary(main_requests: list[dict], all_requests: list[dict]) -> dict:
+    """セッションの effort。value は本体で最も多い値（同数なら先に出た値。無ければ None）、
+    counts と missing は本体・sidechain・サブエージェントのすべてのリクエスト。"""
+    main_counts: dict[str, int] = {}
+    for request in main_requests:
+        if request.get("effort"):
+            main_counts[request["effort"]] = main_counts.get(request["effort"], 0) + 1
+    counts: dict[str, int] = {}
+    for request in all_requests:
+        if request.get("effort"):
+            counts[request["effort"]] = counts.get(request["effort"], 0) + 1
+    return {"value": max(main_counts, key=lambda key: main_counts[key]) if main_counts else None,
+            "counts": dict(sorted(counts.items())),
+            "missing": sum(1 for request in all_requests if not request.get("effort"))}
 
 
 def total_metrics(scopes: list[dict], all_requests: list[dict], weights: dict) -> dict:
@@ -1108,6 +1142,7 @@ def _session_metrics(transcript_path: str | Path, weights: dict, weights_source:
         "weights": weights,
         "weights_source": weights_source,
         "skipped": transcript.skipped,
+        "effort": effort_summary(main.requests, all_requests),
         **scopes,
         "total": total,
         "delegation": delegation,
@@ -1229,8 +1264,28 @@ def git_info(cwd: str | None, transcript_branch: str | None, *, use_git_branch: 
     return {"repo": git_repo(cwd), "branch": branch or transcript_branch, "branch_source": source}
 
 
-def hc_info() -> dict:
-    return {"terminal": os.environ.get("HC_TERMINAL_ID") or None, "role": os.environ.get("HC_CLAUDE_ROLE") or None}
+HC_TIMEOUT = 5  # record が hc get を待つ秒数
+
+
+def hc_labels(terminal: str | None) -> dict | None:
+    """hc の terminal のラベル（role・model・effort・route など、監督役が起動時に付けた物。#53）。
+    hc が無い・失敗・時間切れ・形が違うときは None（記録は止めない）。"""
+    if not terminal:
+        return None
+    try:
+        result = subprocess.run([os.environ.get("CLAUDE_TOKEN_METRICS_HC") or "hc", "get", terminal, "--json"],
+                                capture_output=True, text=True, timeout=HC_TIMEOUT, check=False)
+        labels = json.loads(result.stdout).get("labels") if result.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+        return None
+    if not isinstance(labels, dict):
+        return None
+    return {str(key): str(value) for key, value in labels.items() if isinstance(value, (str, int, float))}
+
+
+def hc_info(labels: dict | None = None) -> dict:
+    return {"terminal": os.environ.get("HC_TERMINAL_ID") or None, "role": os.environ.get("HC_CLAUDE_ROLE") or None,
+            "labels": labels}
 
 
 def record_waste_options() -> dict:
@@ -1256,6 +1311,8 @@ def record_foreground(raw: str) -> None:
     transcript = payload.get("transcript_path")
     if not isinstance(transcript, str) or not Path(transcript).is_file():
         raise ValueError(f"transcript_path がありません: {transcript!r}")
+    # ラベルは集計より先に読む（resume-worker が前のワーカーを hc kill → hc rm するので、後では消えていることがある）
+    labels = hc_labels(os.environ.get("HC_TERMINAL_ID"))
     weights, source = load_weights()
     options = record_waste_options()
     metrics, parsed = _session_metrics(transcript, weights, source, options)
@@ -1267,7 +1324,7 @@ def record_foreground(raw: str) -> None:
     except Exception:  # noqa: BLE001 - git の情報が取れなくても記録は止めない
         git = {"repo": None, "branch": None, "branch_source": None}
     metrics.update({"recorded_at": now_text(), "reason": payload.get("reason"), "cwd": payload.get("cwd"),
-                    "git": git, "hc": hc_info(), "ctx_budget": options["budget"]})
+                    "git": git, "hc": hc_info(labels), "ctx_budget": options["budget"]})
     append_records([metrics])
 
 
@@ -1363,6 +1420,17 @@ def command_report(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
         for warning in warnings:
             print(f"claude-token-metrics: {warning}", file=sys.stderr)
         return print_task_report(task_rows(records, config["task_branch_pattern"]), args.json)
+    if args.by == "effort":
+        try:
+            config, _, warnings = load_waste_config()
+            weights, source = load_weights(args.weights)
+        except (ValueError, OSError) as error:
+            parser.error(str(error))
+        for warning in warnings:
+            print(f"claude-token-metrics: {warning}", file=sys.stderr)
+        result = effort_report(records, config["task_branch_pattern"], weights, args.label or ["route"])
+        result["weights_source"] = source
+        return print_effort_report(result, args.json)
     rows = [report_row(record) for record in records]
     rows.sort(key=lambda row: row["started_at"] or row["recorded_at"] or "")
     if args.json:
@@ -1414,6 +1482,16 @@ def _share(numerator: float, denominator: float) -> float | None:
     return round(numerator / denominator, 6) if denominator else None
 
 
+def task_tokens(items: list[dict]) -> dict:
+    """セッションの記録の total.tokens をトークンの種類ごとに足す（無い記録は 0）。"""
+    tokens = {key: 0 for key in (*TOKEN_KEYS, "cache_creation")}
+    for item in items:
+        recorded = (item.get("total") or {}).get("tokens") if isinstance(item.get("total"), dict) else None
+        for key in tokens:
+            tokens[key] += _cost((recorded or {}).get(key)) if isinstance(recorded, dict) else 0
+    return {key: int(value) for key, value in tokens.items()}
+
+
 def task_rows(records: list[dict], pattern: str) -> list[dict]:
     """セッションの記録をタスクごとに 1 行にまとめる。始まりの早いタスクから並べる。"""
     groups: dict[str, list[dict]] = {}
@@ -1436,6 +1514,18 @@ def task_rows(records: list[dict], pattern: str) -> list[dict]:
         models = {model for item in items for scope in ("main", "sidechain", "subagents")
                   for model in ((item.get(scope) or {}).get("by_model") or {})}
         sub_cost = sum(_cost(((item.get("subagents") or {}).get("L0") or {}).get("weighted_cost")) for item in items)
+        efforts: dict[str, int] = {}  # セッションの effort.value ごとのセッション数（#53。古い記録には無い）
+        for item in items:
+            value = (item.get("effort") or {}).get("value") if isinstance(item.get("effort"), dict) else None
+            if isinstance(value, str) and value:
+                efforts[value] = efforts.get(value, 0) + 1
+        tokens = task_tokens(items)
+        labels: dict[str, list[str]] = {}  # hc のラベルの値（キーごとに重複なく、出た順）
+        for item in items:
+            hc = item.get("hc") if isinstance(item.get("hc"), dict) else {}
+            for label, value in (hc.get("labels") if isinstance(hc.get("labels"), dict) else {}).items():
+                if value not in labels.setdefault(label, []):
+                    labels[label].append(value)
         rows.append({
             "task": key,
             "sessions": len(items),
@@ -1451,6 +1541,12 @@ def task_rows(records: list[dict], pattern: str) -> list[dict]:
                           if value > 0][:3],
             "context_max": max(contexts, default=None),
             "models": sorted(models - {SYNTHETIC_MODEL}),
+            "effort": ",".join(sorted(efforts)) or None,
+            "efforts": dict(sorted(efforts.items())),
+            "output": tokens["output"],
+            "thinking": tokens["thinking"],
+            "tokens": tokens,
+            "labels": labels,
             "config_hashes": hashes,
             "sessions_without_waste": len(items) - len(with_waste),
             "started_at": _started(items[0]) or None,
@@ -1464,7 +1560,7 @@ def print_task_report(rows: list[dict], as_json: bool) -> int:
         print(json.dumps(rows, ensure_ascii=False))
         return 0
     header = ("task", "sess", "resumed", "req", "cost", "restart", "subagent", "waste", "no_waste", "ctx_max",
-              "models", "waste_top")
+              "models", "effort", "waste_top")
     lines = [header]
     for row in rows:
         lines.append((row["task"], str(row["sessions"]), _short(row["resumed"], 7), _count(row["requests"]),
@@ -1472,12 +1568,109 @@ def print_task_report(rows: list[dict], as_json: bool) -> int:
                       _percent(row["subagent_cost_share"]),
                       _percent(row["waste_share"]) + ("*" if len(row["config_hashes"]) > 1 else ""),
                       str(row["sessions_without_waste"]), _count(row["context_max"]),
-                      ",".join(row["models"]) or "-", ", ".join(row["waste_top"]) or "-"))
+                      ",".join(row["models"]) or "-", row["effort"] or "-", ", ".join(row["waste_top"]) or "-"))
     widths = [max(len(line[column]) for line in lines) for column in range(len(header) - 1)]
     for line in lines:
         print("  ".join(cell.ljust(width) for cell, width in zip(line, widths)) + "  " + line[-1])
     if any(len(row["config_hashes"]) > 1 for row in rows):
         print("* waste の設定（config_hash）が違う記録が混ざっている。比べるときは注意する", file=sys.stderr)
+    return 0
+
+
+# ---- effort ごとの比べる表（report --by effort。#53、手順は docs/effort-trial.md） --------------
+
+EFFORT_SUMS = ("sessions", "resumed", "requests", "cost", "output", "thinking")
+ISSUE_TASK = re.compile(r"#\d+$")
+
+
+def _median(values: list[float]) -> float | None:
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if not ordered:
+        return None
+    return ordered[middle] if len(ordered) % 2 else (ordered[middle - 1] + ordered[middle]) / 2
+
+
+def effort_report(records: list[dict], pattern: str, weights: dict, label_keys: list[str]) -> dict:
+    """ワーカーのセッション（hc.role = worker）だけを Issue ごとにまとめ、effort・モデル・指定のラベルの組で
+    束ねる。cost は記録の時の重みではなく、トークンの合計に 1 組の重みを掛けて出し直す（どの組にも同じ重み）。"""
+    def role(record: dict) -> object:
+        return (record.get("hc") or {}).get("role") if isinstance(record.get("hc"), dict) else None
+
+    workers = [record for record in records if role(record) == "worker"]
+    others: dict[str, int] = {}
+    for record in records:
+        if role(record) not in ("worker", "supervisor"):
+            key = task_key(record, pattern)
+            others[key] = others.get(key, 0) + 1
+    issues = []
+    for row in task_rows(workers, pattern):
+        if not ISSUE_TASK.search(row["task"]):
+            continue
+        labels = {key: ",".join(row["labels"].get(key, [])) or None for key in label_keys}
+        issues.append({
+            "task": row["task"], "effort": row["effort"], "efforts": row["efforts"],
+            "models": row["models"], "labels": labels, "sessions": row["sessions"],
+            "resumed": row["resumed"] or 0, "requests": row["requests"],
+            "cost": round(sum(weight * row["tokens"].get(key, 0) for key, weight in weights.items()), 4),
+            "output": row["output"], "thinking": row["thinking"],
+            "subagent_cost_share": row["subagent_cost_share"],
+            "other_sessions": others.get(row["task"], 0),
+            "grouped": len(row["efforts"]) == 1,
+            "started_at": row["started_at"], "session_ids": row["session_ids"],
+        })
+    groups: dict[tuple, list[dict]] = {}
+    for issue in issues:
+        if issue["grouped"]:
+            key = (issue["effort"], ",".join(issue["models"]), *(issue["labels"][label] for label in label_keys))
+            groups.setdefault(key, []).append(issue)
+    group_rows = []
+    for key, members in sorted(groups.items(), key=lambda pair: tuple(str(part) for part in pair[0])):
+        sums = {name: sum(member[name] for member in members) for name in EFFORT_SUMS}
+        group_rows.append({
+            "effort": key[0], "models": key[1], "labels": dict(zip(label_keys, key[2:])),
+            "issues": len(members), "tasks": [member["task"] for member in members], "sum": sums,
+            "mean": {name: round(sums[name] / len(members), 4) for name in EFFORT_SUMS},
+            "median": {name: _median([member[name] for member in members]) for name in EFFORT_SUMS},
+        })
+    return {"weights": weights, "label_keys": label_keys, "issues": issues, "groups": group_rows,
+            "excluded": [issue["task"] for issue in issues if not issue["grouped"]]}
+
+
+def _plain(value: object) -> str:
+    return "-" if value is None else (f"{value:,.0f}" if isinstance(value, (int, float)) else str(value))
+
+
+def _print_rows(lines: list[tuple]) -> None:
+    widths = [max(len(line[column]) for line in lines) for column in range(len(lines[0]))]
+    for line in lines:
+        print("  ".join(cell.ljust(width) for cell, width in zip(line, widths)).rstrip())
+
+
+def print_effort_report(result: dict, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    keys = result["label_keys"]
+    weights = ",".join(f"{key}={value}" for key, value in result["weights"].items())
+    print(f"重み（どの行・組にも同じ）: {weights}（{result['weights_source']}）")
+    print("\nIssue ごと（生の数字。ワーカーのセッションだけ。* は effort が混ざり、組に入れない）")
+    lines = [("task", "effort", "models", *keys, "sess", "resumed", "req", "cost", "output", "thinking",
+              "subagent", "other_sess")]
+    for issue in result["issues"]:
+        lines.append((issue["task"] + ("" if issue["grouped"] else "*"), issue["effort"] or "-",
+                      ",".join(issue["models"]) or "-", *(issue["labels"][key] or "-" for key in keys),
+                      *(_plain(issue[name]) for name in EFFORT_SUMS), _percent(issue["subagent_cost_share"]),
+                      str(issue["other_sessions"])))
+    _print_rows(lines)
+    print("\n組ごと（Issue 1 件あたりの平均 / 中央値。合計は --json の sum）")
+    lines = [("effort", "models", *keys, "issues",
+              *(f"{name}(mean/med)" for name in EFFORT_SUMS))]
+    for group in result["groups"]:
+        lines.append((group["effort"], group["models"] or "-", *(group["labels"][key] or "-" for key in keys),
+                      str(group["issues"]),
+                      *(f"{_plain(group['mean'][name])}/{_plain(group['median'][name])}" for name in EFFORT_SUMS)))
+    _print_rows(lines)
     return 0
 
 
@@ -1510,7 +1703,7 @@ def command_rescan(args: argparse.Namespace) -> int:
                 git["repo"] = (previous.get("git") or {}).get("repo")
             metrics.update({"recorded_at": now_text(), "reason": previous.get("reason"),
                             "cwd": previous.get("cwd") or cwd, "git": git,
-                            "hc": previous.get("hc") or {"terminal": None, "role": None},
+                            "hc": previous.get("hc") or {"terminal": None, "role": None, "labels": None},
                             "ctx_budget": budget, "rescanned": True})
             written.append(metrics)
         except Exception as error:  # noqa: BLE001 - 1 件の失敗で他の再集計を止めない
@@ -1884,8 +2077,12 @@ def main(argv: list[str] | None = None) -> int:
     report = commands.add_parser("report", help="記録したセッションの一覧を出す")
     report.add_argument("--since", type=since_date, help="この日（UTC）以降に始まったセッションだけ出す")
     report.add_argument("--json", action="store_true", help="表ではなく JSON の配列で出す")
-    report.add_argument("--by", choices=("session", "task"), default="session",
-                        help="session: セッションごと（既定）、task: タスク（Issue）ごとにまとめる")
+    report.add_argument("--weights", help="--by effort の cost を出し直す重みの上書き（例: cache_read=0.025）")
+    report.add_argument("--label", action="append",
+                        help="--by effort の組の分け方に足す hc のラベル（繰り返し可。既定: route）")
+    report.add_argument("--by", choices=("session", "task", "effort"), default="session",
+                        help="session: セッションごと（既定）、task: タスク（Issue）ごとにまとめる、"
+                             "effort: ワーカーの Issue を effort・モデル・ラベルの組で比べる")
     rescan = commands.add_parser("rescan", help="--since 以降に更新された transcript を集計し直して追記する")
     rescan.add_argument("--since", type=since_date, required=True, help="この日（UTC）以降に更新された transcript")
     rescan.add_argument("--projects", help="トランスクリプトの場所（既定: ~/.claude/projects）")

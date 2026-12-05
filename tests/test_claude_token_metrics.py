@@ -110,7 +110,9 @@ class FixtureCase(unittest.TestCase):
         write_jsonl(self.transcript, main_lines())
         write_jsonl(self.transcript.with_suffix("") / "subagents" / "agent-a1.jsonl", subagent_lines())
         self.env = dict(os.environ, XDG_DATA_HOME=str(self.root / "data"),
-                        XDG_CONFIG_HOME=str(self.root / "config"), PYTHONDONTWRITEBYTECODE="1")
+                        XDG_CONFIG_HOME=str(self.root / "config"), PYTHONDONTWRITEBYTECODE="1",
+                        # hc 上で test を動かしても、本物の hc に問い合わせない
+                        CLAUDE_TOKEN_METRICS_HC=str(self.root / "no-hc"))
 
     def tearDown(self):
         self.directory.cleanup()
@@ -940,10 +942,17 @@ class TaskRecordTest(FixtureCase):
         self.git("-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com",
                  "commit", "-q", "--allow-empty", "-m", "init")
         self.git("-C", str(repo), "worktree", "add", "-q", "-b", "feature/issue-9-x", str(worktree))
+        fake_hc = self.root / "fake-hc"
+        fake_hc.write_text('#!/bin/sh\n[ "$1 $2 $3" = "get t7 --json" ] || exit 1\n'
+                           'echo \'{"name":"w","labels":{"role":"worker","model":"opus","effort":"high",'
+                           '"route":"Full","handoffs":1}}\'\n')
+        fake_hc.chmod(0o755)
         record = self.record(str(worktree), HC_TERMINAL_ID="t7", HC_CLAUDE_ROLE="worker",
-                             CLAUDE_CTX_GUARD_TOKENS="180000")
+                             CLAUDE_CTX_GUARD_TOKENS="180000", CLAUDE_TOKEN_METRICS_HC=str(fake_hc))
         self.assertEqual(record["git"], {"repo": "myrepo", "branch": "feature/issue-9-x", "branch_source": "git"})
-        self.assertEqual(record["hc"], {"terminal": "t7", "role": "worker"})
+        self.assertEqual(record["hc"], {"terminal": "t7", "role": "worker",
+                                        "labels": {"role": "worker", "model": "opus", "effort": "high",
+                                                   "route": "Full", "handoffs": "1"}})
         self.assertEqual(record["ctx_budget"], 180000)
         self.assertEqual(record["waste"]["rules"]["context_bloat"]["budget"], 180000)
         self.assertEqual(METRICS.task_key(record, PATTERN), "myrepo#9")
@@ -953,9 +962,16 @@ class TaskRecordTest(FixtureCase):
                     + transcript_lines(SESSION, "HEAD", "/gone")[:1])
         record = self.record(str(self.root / "missing"))
         self.assertEqual(record["git"], {"repo": None, "branch": "feature/issue-5-y", "branch_source": "transcript"})
-        self.assertEqual(record["hc"], {"terminal": None, "role": None})
+        self.assertEqual(record["hc"], {"terminal": None, "role": None, "labels": None})
         self.assertIsNone(record["ctx_budget"])
         self.assertEqual(METRICS.task_key(record, PATTERN), "?#5")
+
+    def test_record_survives_hc_failure(self):
+        for command in ("/nonexistent/hc", "/bin/false"):
+            with self.subTest(command=command):
+                record = self.record(str(self.root), HC_TERMINAL_ID="t7", HC_CLAUDE_ROLE="worker",
+                                     CLAUDE_TOKEN_METRICS_HC=command)
+                self.assertEqual(record["hc"], {"terminal": "t7", "role": "worker", "labels": None})
 
     def write_records(self, records):
         self.sessions_file().parent.mkdir(parents=True, exist_ok=True)
@@ -1021,6 +1037,162 @@ class TaskRecordTest(FixtureCase):
         rows = json.loads(self.run_cli("report", "--by", "task", "--json").stdout)
         self.assertEqual([(row["task"], row["sessions"]) for row in rows], [("dotfiles#12", 1)])
         self.assertEqual(self.run_cli("rescan", "--projects", str(projects)).returncode, 2)  # --since は必須
+
+
+# ---- effort（#53） ------------------------------------------------------------
+
+def api_request(effort, minute=0):
+    params = {"model": "m1", "max_tokens": 1}
+    if effort is not None:
+        params["output_config"] = {"effort": effort}
+    return {"type": "api-request", "sessionId": SESSION, "version": VERSION, "id": f"api-{minute}",
+            "timestamp": f"2026-11-14T01:{minute:02d}:00.000Z", "params": params}
+
+
+def with_effort(line, effort):
+    return {**line, "effort": effort}
+
+
+class EffortSessionTest(FixtureCase):
+    def session(self, main, sub=None):
+        write_jsonl(self.transcript, main)
+        write_jsonl(self.transcript.with_suffix("") / "subagents" / "agent-a1.jsonl", sub or [])
+        result = self.run_cli("session", str(self.transcript))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_assistant_line_effort_counts_match(self):
+        # 1 リクエストが 2 行に分かれても 1 件。api-request 行の数（2）と一致する。
+        lines = [api_request("high", 1),
+                 with_effort(assistant("req_A", "m1", usage(10, 0, 0, 50, thinking=30), [], minute=1), "high"),
+                 with_effort(assistant("req_A", "m1", usage(10, 0, 0, 50, thinking=30), [], minute=1), "high"),
+                 api_request("high", 2),
+                 with_effort(assistant("req_B", "m1", usage(5, 0, 100, 10), [], minute=2), "high")]
+        data = self.session(lines)
+        self.assertEqual(sum(1 for line in lines if line["type"] == "api-request"),
+                         data["main"]["by_effort"]["high"]["requests"])
+        self.assertEqual(list(data["main"]["by_effort"]), ["high"])
+        high = data["main"]["by_effort"]["high"]
+        self.assertEqual((high["tokens"]["output"], high["tokens"]["thinking"]), (60, 30))
+        self.assertAlmostEqual(high["weighted_cost"], data["main"]["L0"]["weighted_cost"])
+        self.assertEqual(data["effort"], {"value": "high", "counts": {"high": 2}, "missing": 0})
+
+    def test_api_request_is_the_fallback(self):
+        data = self.session([api_request("xhigh", 1), assistant("req_A", "m1", usage(1, 0, 0, 1), [], minute=1),
+                             api_request("max", 2), assistant("req_B", "m1", usage(1, 0, 0, 1), [], minute=2),
+                             api_request("max", 3), assistant("req_C", "m1", usage(1, 0, 0, 1), [], minute=3)])
+        self.assertEqual({key: value["requests"] for key, value in data["main"]["by_effort"].items()},
+                         {"max": 2, "xhigh": 1})
+        self.assertEqual(data["effort"]["value"], "max")
+
+    def test_no_effort_is_empty_and_null(self):
+        data = self.session(main_lines(), subagent_lines())  # effort の無い transcript（古い版）
+        for scope in ("main", "sidechain", "subagents"):
+            self.assertEqual(data[scope]["by_effort"], {})
+        self.assertEqual(data["effort"], {"value": None, "counts": {}, "missing": 6})
+
+    def test_mixed_values_take_the_most_common_main_value(self):
+        main = [with_effort(assistant("req_A", "m1", usage(1, 0, 0, 1), [], minute=1), "medium"),
+                with_effort(assistant("req_B", "m1", usage(1, 0, 0, 1), [], minute=2), "high"),
+                with_effort(assistant("req_C", "m1", usage(1, 0, 0, 1), [], minute=3), "high"),
+                assistant("req_D", "m1", usage(1, 0, 0, 1), [], minute=4)]
+        sub = [with_effort(assistant(f"req_X{n}", "m1", usage(1, 0, 0, 1), [], minute=4), "medium")
+               for n in range(3)]
+        data = self.session(main, sub)
+        self.assertEqual(data["effort"], {"value": "high", "counts": {"high": 2, "medium": 4}, "missing": 1})
+        self.assertEqual(data["subagents"]["by_effort"]["medium"]["requests"], 3)
+
+
+def effort_record(session_id, branch, *, effort, cost_tokens, started, role="worker", labels=None,
+                  models=("m1",), restart=None):
+    record = task_record(session_id, branch, cost=cost_tokens, started=started, role=role, models=models,
+                         restart=restart)
+    record["total"]["tokens"] = {"input": cost_tokens, "cache_creation_5m": 0, "cache_creation_1h": 0,
+                                 "cache_creation": 0, "cache_read": 1000, "output": 10, "thinking": 4}
+    record["hc"]["labels"] = labels
+    if effort is not None:
+        record["effort"] = {"value": effort, "counts": {effort: 10}, "missing": 0}
+    return record
+
+
+class EffortReportTest(FixtureCase):
+    sessions_file = TaskRecordTest.sessions_file
+    write_records = TaskRecordTest.write_records
+
+    def setUp(self):
+        super().setUp()
+        full = {"route": "Full", "model": "opus"}
+        self.write_records([
+            effort_record("a1", "feature/issue-60-a", effort="medium", cost_tokens=100, started="2026-12-06T01:00:00Z",
+                          labels=full),
+            effort_record("a2", "feature/issue-60-a", effort="medium", cost_tokens=50, started="2026-12-06T02:00:00Z",
+                          labels=full, restart={"kind": "resume_worker", "startup_cost": 1}),
+            effort_record("b1", "feature/issue-61-b", effort="high", cost_tokens=300, started="2026-12-06T03:00:00Z",
+                          labels={**full, "effort": "high"}),
+            effort_record("c1", "feature/issue-62-c", effort="high", cost_tokens=500, started="2026-12-06T04:00:00Z",
+                          labels={**full, "effort": "high"}),
+            effort_record("d1", "feature/issue-63-d", effort="medium", cost_tokens=10, started="2026-12-06T05:00:00Z",
+                          labels=full),
+            effort_record("d2", "feature/issue-63-d", effort="high", cost_tokens=10, started="2026-12-06T06:00:00Z",
+                          labels=full),
+            # 同じ Issue を手で開いたセッション（role が無い）は数に出すだけで、ワーカーに混ぜない
+            effort_record("m1", "feature/issue-61-b", effort="xhigh", cost_tokens=9999, started="2026-12-06T07:00:00Z",
+                          role=None),
+            effort_record("s1", "main", effort="high", cost_tokens=1, started="2026-12-06T08:00:00Z", role="supervisor"),
+            # effort の無い古い記録
+            effort_record("o1", "feature/issue-64-e", effort=None, cost_tokens=7, started="2026-12-06T09:00:00Z"),
+            effort_record("z1", "fix/no-issue", effort="high", cost_tokens=1, started="2026-12-06T10:00:00Z"),
+            effort_record("x1", "feature/issue-60-a", effort="medium", cost_tokens=1, started="2026-12-01T00:00:00Z"),
+        ])
+
+    def test_task_report_has_effort_column_and_json(self):
+        rows = {row["task"]: row for row in json.loads(self.run_cli("report", "--by", "task", "--json").stdout)}
+        self.assertEqual((rows["dotfiles#60"]["effort"], rows["dotfiles#60"]["efforts"]), ("medium", {"medium": 3}))
+        self.assertEqual(rows["dotfiles#63"]["effort"], "high,medium")
+        self.assertEqual((rows["dotfiles#64"]["effort"], rows["dotfiles#64"]["efforts"]), (None, {}))
+        self.assertEqual((rows["dotfiles#61"]["output"], rows["dotfiles#61"]["thinking"]), (20, 8))
+        self.assertEqual(rows["dotfiles#61"]["labels"], {"route": ["Full"], "model": ["opus"], "effort": ["high"]})
+        table = self.run_cli("report", "--by", "task")
+        self.assertEqual(table.returncode, 0, table.stderr)
+        header = table.stdout.splitlines()[0].split()
+        lines = {line.split()[0]: line.split() for line in table.stdout.splitlines()}
+        self.assertEqual(lines["dotfiles#61"][header.index("effort")], "high,xhigh")
+        self.assertEqual(lines["dotfiles#64"][header.index("effort")], "-")
+
+    def test_effort_report_groups_worker_issues_with_one_weight_set(self):
+        result = self.run_cli("report", "--by", "effort", "--since", "2026-12-05", "--weights", "cache_read=0",
+                              "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        issues = {issue["task"]: issue for issue in data["issues"]}
+        self.assertEqual(list(issues), ["dotfiles#60", "dotfiles#61", "dotfiles#62", "dotfiles#63", "dotfiles#64"])
+        a = issues["dotfiles#60"]
+        # cost は記録の weighted_cost ではなく、トークンに同じ重みを掛けて出し直す（cache_read=0）
+        self.assertEqual((a["sessions"], a["resumed"], a["cost"]), (2, 1, 150 + 20 * 5))
+        self.assertEqual(issues["dotfiles#61"]["other_sessions"], 1)
+        self.assertEqual(issues["dotfiles#61"]["cost"], 300 + 10 * 5)
+        self.assertFalse(issues["dotfiles#63"]["grouped"])
+        self.assertFalse(issues["dotfiles#64"]["grouped"])
+        self.assertEqual(data["excluded"], ["dotfiles#63", "dotfiles#64"])
+        groups = {(group["effort"], group["labels"]["route"]): group for group in data["groups"]}
+        self.assertEqual(sorted(groups), [("high", "Full"), ("medium", "Full")])
+        high = groups[("high", "Full")]
+        self.assertEqual((high["issues"], high["tasks"]), (2, ["dotfiles#61", "dotfiles#62"]))
+        self.assertEqual(high["sum"]["cost"], 350 + 550)
+        self.assertEqual((high["mean"]["cost"], high["median"]["cost"]), (450, 450))
+        self.assertEqual(groups[("medium", "Full")]["mean"]["requests"], 20)
+
+    def test_effort_report_extra_label_and_table(self):
+        data = json.loads(self.run_cli("report", "--by", "effort", "--since", "2026-12-05", "--label", "route",
+                                       "--label", "delegation", "--json").stdout)
+        self.assertEqual(data["label_keys"], ["route", "delegation"])
+        self.assertEqual({group["labels"]["delegation"] for group in data["groups"]}, {None})
+        table = self.run_cli("report", "--by", "effort", "--since", "2026-12-05")
+        self.assertEqual(table.returncode, 0, table.stderr)
+        text = table.stdout
+        self.assertLess(text.index("Issue ごと"), text.index("組ごと"))  # 生の数字が先
+        self.assertIn("dotfiles#63*", text)
+        self.assertEqual(self.run_cli("report", "--by", "effort", "--weights", "x=1").returncode, 2)
 
 
 if __name__ == "__main__":

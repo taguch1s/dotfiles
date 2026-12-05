@@ -694,6 +694,34 @@ for bad in haiku Sonnet ''; do
     || ng "許可しない --model '$bad' の扱いが違う: $(cmds) / $(<"$fixture/err")"
 done
 
+# effort（#53）: 前のワーカーのラベル effort を引き継ぎ、テンプレートでなく hc-claude worker --effort で起動する。
+worker_ready '{"role":"worker","model":"opus","effort":"high","route":"Full"}'
+resume --from w1 --cwd "$repo" --handoff "$worker_handoff" '依頼' || true
+[[ "$(runs)" == *' --label model=opus --label effort=high --label route=Full --name w1 --cwd '"$repo"' -- hc-claude worker --model opus --effort high システムプロンプトのワーカーの役割で、次の依頼を進めてください。\n\n【再開】'"$worker_handoff"* ]] \
+  && ok 'resume-worker: 前のワーカーのラベル effort を引き継ぎ、hc-claude worker --effort で起動してラベルに残す' \
+  || ng "effort の引き継ぎが違う: $(runs) / $(<"$fixture/err")"
+grep -q 'effort high' "$fixture/out" && ok 'resume-worker: 起動した effort を表示する' || ng "effort の表示がない: $(<"$fixture/out")"
+template_line="$(sed -n '5p' "$repository_root/.config/herdr-core/templates/claude-worker.md")"
+grep -qF "worker_template_line='$template_line'" "$launcher" \
+  && ok 'resume-worker: テンプレートを使わないときの最初の一文は、テンプレート claude-worker の本文と同じ' \
+  || ng "テンプレートの本文とずれた: $template_line"
+worker_ready '{"role":"worker","model":"sonnet"}'
+resume --from w1 --cwd "$repo" --handoff "$worker_handoff" --effort xhigh '依頼' || true
+[[ "$(runs)" == *' --label effort=xhigh --name w1 '*' -- hc-claude worker --model sonnet --effort xhigh '* ]] \
+  && ok 'resume-worker: --effort で指定できる' || ng "--effort の扱いが違う: $(runs) / $(<"$fixture/err")"
+worker_ready '{"role":"worker","model":"opus","effort":"extreme"}'
+resume --from w1 --cwd "$repo" --handoff "$worker_handoff" '依頼' || true
+[[ "$(runs)" == *' --cwd '"$repo"' claude-worker 【再開】'* && "$(runs)" != *effort* ]] \
+  && ok 'resume-worker: ラベル effort が無い・不正なら、今までどおりテンプレートで起動し effort のラベルを付けない' \
+  || ng "不正なラベル effort の扱いが違う: $(runs)"
+for bad in High 'medium high' ''; do
+  worker_ready
+  if resume --from w1 --cwd "$repo" --handoff "$worker_handoff" --effort "$bad" '依頼'; then ng "許可しない --effort '$bad' を受け付けた"; continue; fi
+  [[ -z "$(cmds)" ]] && grep -q -- '--effort は' "$fixture/err" \
+    && ok "resume-worker: 許可しない --effort '$bad' は、前のワーカーを止めずに拒否" \
+    || ng "許可しない --effort '$bad' の扱いが違う: $(cmds) / $(<"$fixture/err")"
+done
+
 worker_ready '{"role":"worker","handoffs":"2"}'
 resume --from w1 --cwd "$repo" --handoff "$worker_handoff" --name w1b '依頼' || true
 [[ "$(<"$fixture/run-handoffs")" == 3 && "$(runs)" == *' --name w1b '* ]] \

@@ -77,6 +77,33 @@ done
 "$launcher" supervisor --model sonnet 2>"$fixture/err"
 [[ "$(args)" == "--model fable --effort high "* && "$(args)" != *sonnet* ]] && grep -q '許可していないモデルなので、fable を使います' "$fixture/err" \
   && ok 'モデル: 監督役に許可しないモデルは、警告して既定の fable で起動する' || ng "監督役の --model の扱いが違う: $(args) / $(cat "$fixture/err")"
+
+# effort: ワーカーだけ役割の直後の --effort で替えられる（#53）。既定は medium、値は claude --effort が受け付ける全部。
+effort_tail() { printf '%s' "--effort $1 --permission-mode bypassPermissions --settings $config/session-settings.json --append-system-prompt-file $config/worker-prompt.md"; }
+effort_ok=1
+for value in low medium high xhigh max; do
+  "$launcher" worker --effort "$value" '依頼文' 2>"$fixture/err"
+  [[ "$(args)" == "--model opus $(effort_tail "$value") 依頼文" && ! -s "$fixture/err" ]] \
+    || { ng "--effort $value の引数が違う: $(args)"; effort_ok=0; }
+done
+[[ "$effort_ok" == 1 ]] && ok 'effort: ワーカーは --effort low|medium|high|xhigh|max で起動し、--effort を claude に二重に渡さない'
+"$launcher" worker --effort=xhigh '依頼文'
+[[ "$(args)" == "--model opus $(effort_tail xhigh) 依頼文" ]] && ok 'effort: --effort=xhigh の形も受け付ける' || ng "--effort=xhigh の引数が違う: $(args)"
+"$launcher" worker --model sonnet --effort high '依頼文'
+first="$(args)"
+"$launcher" worker --effort high --model=sonnet '依頼文'
+[[ "$first" == "--model sonnet $(effort_tail high) 依頼文" && "$(args)" == "$first" ]] \
+  && ok 'effort: --model と --effort はどちらの順でもよい' || ng "--model と --effort の組み合わせが違う: $first / $(args)"
+bad_ok=1
+for bad in High extreme 'high max' 'medium high' ''; do
+  "$launcher" worker --effort "$bad" '依頼文' 2>"$fixture/err"
+  [[ "$(args)" == "--model opus $(effort_tail medium) 依頼文" ]] || { ng "許可しない effort '$bad' で medium に戻らない: $(args)"; bad_ok=0; }
+  grep -q '許可していない値' "$fixture/err" || { ng "許可しない effort '$bad' を黙って捨てた"; bad_ok=0; }
+done
+[[ "$bad_ok" == 1 ]] && ok 'effort: 許可しない値は警告して medium で起動する（起動は止めない）'
+"$launcher" supervisor --effort low --model opus 2>"$fixture/err"
+[[ "$(args)" == "--model opus --effort high "*"/supervisor-prompt.md" && "$(args)" != *low* ]] && grep -q '監督役の effort は high のまま' "$fixture/err" \
+  && ok 'effort: 監督役への --effort は警告して無視する（high のまま）' || ng "監督役の --effort の扱いが違う: $(args) / $(cat "$fixture/err")"
 python3 - "$repository_root/.config/herdr-core/templates/claude-supervisor.md" "$repository_root/.config/herdr-core/templates/claude-supervisor-opus.md" \
   "$repository_root/dotfiles.toml" <<'PY' && ok 'テンプレート: claude-supervisor は fable（--model なし）、claude-supervisor-opus は --model opus、どちらも link する' \
   || ng '監督役のテンプレートが違う'
