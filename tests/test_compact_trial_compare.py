@@ -81,6 +81,22 @@ class CompareTest(unittest.TestCase):
         header = lines[0].split("\t")
         return {row.split("\t")[0]: dict(zip(header, row.split("\t"))) for row in lines[1:]}
 
+    def test_finds_trial_started_from_template(self):
+        # start --compact-trial はテンプレートから起動するので、テンプレートの本文が前に付いて届く。
+        fable = "claude-fable-5-2"
+        self.write("trial", [
+            human("システムプロンプトの監督役の役割で動いてください。\n\n【自動要約の試行】監督を開始してください。",
+                  "2026-12-06T10:00:00Z"),
+            assistant("t1", "2026-12-06T10:00:10Z", fable, 1000),
+        ])
+        self.write("base", [human("システムプロンプトの監督役の役割で動いてください。\n\n監督を開始してください。",
+                                  "2026-12-05T10:00:00Z"),
+                            assistant("b1", "2026-12-05T10:00:10Z", fable, 1000)])
+        result = self.run_compare()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("trial.jsonl", result.stdout)
+        self.assertIn("基準: 1 セッション", result.stdout)
+
     def test_finds_trial_and_baseline_and_prints_raw_numbers_first(self):
         self.fixtures()
         result = self.run_compare("--weights", "cache_read=0.1,output=5")

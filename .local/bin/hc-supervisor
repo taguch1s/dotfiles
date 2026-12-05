@@ -178,7 +178,8 @@ limit_request='【上限で作り直し】監督を開始してください。�
 
 # 自動要約の試行（start・restart --compact-trial、Issue #88 作業 3）の新しい監督役への最初の依頼。
 # 先頭の印は claude-context-guard の TRIAL_MARKER と同じ。guard は、監督役の transcript の最初の人の発言が
-# この印で始まるセッションだけ、試行の知らせ（作り直しを促さない）を出す。決まりはプロンプトに足さず、この依頼文で渡す。
+# この印で始まるセッションだけ、試行の知らせ（作り直しを促さない）を出す。テンプレートから起動したときは、
+# テンプレートの本文が前に付くので、guard は次の段落の頭も見る。決まりはプロンプトに足さず、この依頼文で渡す。
 trial_marker='【自動要約の試行】'
 trial_request="${trial_marker}監督を開始してください。このセッションは、作り直さずに Claude Code の自動要約（auto compact）で続ける形の試行です（Issue #88 作業 3、docs/compact-trial.md）。このセッションでは、システムプロンプトの「コンテキストの予算と作り直し」の作り直す条件のうち、文脈の閾値・上限・文脈窓の 50% と、ワーカーを 10 件受理した、の 4 つでは作り直しません（claude-context-guard の知らせも作り直しを促しません）。作り直すのは、ユーザーに頼まれたときと、claude-context-guard が試行の終わり（自動要約の 2 回目の後）を知らせたときだけで、手順はいつもどおりです（--compact-trial を付けない hc-supervisor restart なので、通常の形に戻ります）。それ以外の起動時の手順と仕事は、いつもどおりです。"
 
@@ -271,8 +272,9 @@ warn_handoff() {
 # ユーザーとの直近の会話（監督役の transcript から、ユーザーが打った直近の発言と、それへの監督役の最後の
 # テキストの返答を原文のまま。<hc …> で届いた他のセッションの文・hook の文・system-reminder・tool の結果、
 # このスクリプトが送る依頼文は除く）。transcript は監督役の起動フォルダ（hc の cwd）の Claude Code の
-# projects の下で、いちばん新しい .jsonl（作り直す直前まで書いていた監督役の物）。件数に足りなければ、
-# 前の監督役の .jsonl からも足す。
+# projects の下で、最初の発言がこのスクリプトの依頼文の .jsonl のうち、いちばん新しい物（作り直す直前まで
+# 書いていた監督役の物。同じフォルダで手動で開いたセッションは選ばない）。件数に足りなければ、前の監督役の
+# .jsonl からも足す。
 # 件数と大きさの根拠は docs/herdr-core-orchestration.md の「作り直し」。
 # 読めない部分は理由を書いて残りを書く。全体が失敗しても作り直しは止めない。
 handoff_auto_messages="${HC_SUPERVISOR_HANDOFF_AUTO_MESSAGES:-5}"
@@ -354,20 +356,58 @@ except Exception as e:
     lines.append(f"unavailable: {e}")
 
 # ユーザーとの直近の会話。
-SCRIPT_PREFIXES = ("監督を開始してください。", "【再起動の準備】", "【上限で作り直し】")
+SCRIPT_PREFIXES = ("監督を開始してください。", "【再起動の準備】", "【上限で作り直し】", "【自動要約の試行】")
 HC_BLOCK = re.compile(r"<hc[ >].*?(?:</hc>|\Z)", re.S)
 EMPTY_PASTE = re.compile(r"<pasted_content[^>]*>\s*(?:</pasted_content[^>]*>|\Z)")
 REMINDER = re.compile(r"<system-reminder>.*?(?:</system-reminder>|\Z)", re.S)
 
 
+def script_request(text):
+    # このスクリプトが送った依頼文か。hc run でテンプレート（claude-supervisor）から起動すると、テンプレートの
+    # 本文（1 段落）が空行を挟んで依頼文の前に付くので、2 段落目の頭も見る（claude-context-guard の
+    # starts_request と同じ）。
+    text = text.strip()
+    return text.startswith(SCRIPT_PREFIXES) or text.partition("\n\n")[2].lstrip().startswith(SCRIPT_PREFIXES)
+
+
 def user_text(text):
     # ユーザーが打った部分だけ。他のセッションから届いた <hc …> とその貼り付けの枠、system-reminder を外す。
     text = EMPTY_PASTE.sub("", REMINDER.sub("", HC_BLOCK.sub("", text))).strip()
-    if not text or text.startswith(SCRIPT_PREFIXES) or text.startswith("[Request interrupted"):
+    if not text or script_request(text) or text.startswith("[Request interrupted"):
         return ""
     if re.match(r"<(command-|local-command-|bash-|task-notification)", text):
         return ""
     return text
+
+
+def typed_text(d):
+    # 人の発言の行（meta・要約・tool の結果でない user 行）の本文。そうでなければ None。
+    if d.get("type") != "user" or d.get("isMeta") or d.get("isCompactSummary") or d.get("toolUseResult"):
+        return None
+    content = (d.get("message") or {}).get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list) and not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+        return "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+    return None
+
+
+def started_by_script(path):
+    # 監督役の transcript か: 最初の人の発言がこのスクリプトの依頼文（start・restart・上限・試行）か /clear。
+    # 同じ起動フォルダで手動で開いたセッションは、ユーザーが打った文で始まるので当たらない。
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        for number, raw in enumerate(stream):
+            if number >= 200:
+                return False
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                continue
+            typed = typed_text(d) if isinstance(d, dict) else None
+            if typed is not None:
+                # 監督役が /clear した後の transcript は、/clear の行で始まる（実例 2026-12-05）。
+                return script_request(typed) or typed.lstrip().startswith("<command-name>/clear</command-name>")
+    return False
 
 
 def conversation(path):
@@ -388,12 +428,8 @@ def conversation(path):
                 if texts:
                     current["reply"] = "\n".join(texts)
             continue
-        if kind == "user" and not (d.get("isMeta") or d.get("isCompactSummary") or d.get("toolUseResult")):
-            content = (d.get("message") or {}).get("content")
-            if isinstance(content, str):
-                typed = content
-            elif isinstance(content, list) and not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
-                typed = "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+        if kind == "user":
+            typed = typed_text(d)
         elif kind == "attachment":
             # 監督役が動いている間に打った発言は、ターンの途中に queued_command として入る。
             a = d.get("attachment") or {}
@@ -428,16 +464,25 @@ try:
     transcripts = sorted(folder.glob("*.jsonl"), key=lambda p: p.stat().st_mtime) if folder.is_dir() else []
     if not transcripts:
         raise OSError(f"no transcript in {folder}")
-    # いちばん新しい transcript（作り直す監督役の物）から。足りなければ前の監督役の物（新しい 4 つまで）から足す。
+    # 監督役の transcript（最初の発言がこのスクリプトの依頼文）だけを、新しい順に 5 つまで。
+    supervisors = []
+    for transcript in reversed(transcripts):
+        if started_by_script(transcript):
+            supervisors.append(transcript)
+            if len(supervisors) >= 5:
+                break
+    if not supervisors:
+        raise OSError(f"no supervisor transcript in {folder} (none starts with a hc-supervisor request)")
+    # いちばん新しい物（作り直す監督役の物）から。足りなければ前の監督役の物（新しい 4 つまで）から足す。
     turns, used = [], []
-    for transcript in reversed(transcripts[-5:]):
+    for transcript in supervisors:
         found = conversation(transcript)
         if found:
             turns, used = found + turns, [transcript] + used
         if len(turns) >= limit:
             break
     lines.append("## Recent conversation with the user (verbatim, oldest first; transcripts: "
-                 + (", ".join(map(str, used)) or str(transcripts[-1])) + ")")
+                 + (", ".join(map(str, used)) or str(supervisors[0])) + ")")
     blocks = []
     for turn in turns[-limit:]:
         blocks.append([f"### user ({local_time(turn['at'])})", cut(turn["user"], 2000),

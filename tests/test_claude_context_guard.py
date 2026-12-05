@@ -316,6 +316,22 @@ class GuardProcessTest(unittest.TestCase):
         self.assert_silent(self.run_hook(payload=self.compact_payload(source="startup"), env=self.SUPERVISOR))
         self.assertFalse((self.state_dir / "session-1.compactions").exists())
 
+    def test_trial_after_template_preamble(self):
+        # hc run でテンプレート claude-supervisor を起動すると、テンプレートの本文が空行を挟んで依頼文の前に付く
+        # （実機の transcript、2026-12-05）。その形でも試行と見分ける。
+        root = Path(__file__).resolve().parents[1] / ".config" / "herdr-core" / "templates"
+        for name in ("claude-supervisor.md", "claude-supervisor-opus.md"):
+            with self.subTest(template=name):
+                body = (root / name).read_text(encoding="utf-8").split("---\n", 2)[2].strip()
+                self.state_dir.joinpath("session-1").unlink(missing_ok=True)
+                self.write_trial_context(210_000, first=f"{body}\n\n【自動要約の試行】監督を開始してください。")
+                text = self.trial_text(self.run_hook(env=self.SUPERVISOR), "UserPromptSubmit")
+                self.assertIn("作り直さず", text)
+
+    def test_marker_inside_a_sentence_is_not_trial(self):
+        self.write_trial_context(210_000, first="ユーザー: 【自動要約の試行】の結果はどうなった？")
+        self.assert_warning(self.run_hook(env=self.SUPERVISOR), "UserPromptSubmit", 210_000)
+
     def test_not_trial_without_marker_or_outside_supervisor(self):
         # 通常の監督役（印の無い依頼文）と、印があってもワーカーは試行にしない: 通常の警告、SessionStart は黙る。
         cases = [("監督を開始してください。", self.SUPERVISOR),
