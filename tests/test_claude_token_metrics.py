@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -915,6 +916,36 @@ class TaskKeyTest(unittest.TestCase):
         record = {"git": {"repo": "r", "branch": "feature/gh-5"}}
         self.assertEqual(METRICS.task_key(record, "gh-(\\d+)"), "r#5")
 
+    def test_cwd_fallback(self):
+        """repo・branch の無い古い記録は cwd（<repo>-worktrees/<branch の / を - にした名前>）から読む（#53）。"""
+        cases = [
+            ({"cwd": "/home/u/mlbot-dev-worktrees/feature-issue-243-mde"}, "mlbot-dev#243"),
+            ({"git": {"repo": None, "branch": None}, "cwd": "/home/u/dotfiles-worktrees/epic-9-x"}, "dotfiles#9"),
+            ({"git": {"repo": "given", "branch": None}, "cwd": "/home/u/dotfiles-worktrees/issue-4"}, "given#4"),
+            ({"cwd": "/home/u/dotfiles-worktrees/fix-tissue-3"}, "cwd:/home/u/dotfiles-worktrees/fix-tissue-3"),
+            ({"cwd": "/home/u/work/feature-issue-5-x"}, "?#5"),  # 親が -worktrees でなければ repo は ?
+            # repo は cwd から、番号はブランチから
+            ({"git": {"repo": None, "branch": "feature/issue-7-y"}, "cwd": "/h/dotfiles-worktrees/feature-issue-7-y"},
+             "dotfiles#7"),
+            # ブランチがあれば cwd の番号は使わない
+            ({"git": {"repo": "r", "branch": "fix/z"}, "cwd": "/h/r-worktrees/feature-issue-8"}, "r:fix/z"),
+            ({"cwd": "/h/r-worktrees/feature-issue-8", "hc": {"role": "supervisor"}}, "supervisor"),
+            ({"cwd": "/"}, "cwd:/"),
+            ({"cwd": None}, "cwd:None"),
+        ]
+        for record, expected in cases:
+            with self.subTest(record=record):
+                self.assertEqual(METRICS.task_key(record, PATTERN), expected)
+        record = {"cwd": "/h/r-worktrees/gh-12"}
+        self.assertEqual(METRICS.task_key(record, PATTERN, r"gh-(\d+)"), "r#12")
+        self.assertEqual(METRICS.task_key(record, PATTERN), "cwd:/h/r-worktrees/gh-12")
+
+    def test_cwd_pattern_is_validated(self):
+        for value in ("issue-\\d+", "(", 3):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                METRICS._waste_value("task_cwd_pattern", value)
+        self.assertEqual(METRICS.DEFAULT_WASTE["task_cwd_pattern"], r"(?:^|-)(?:issue|epic)-(\d+)")
+
 
 class TaskRecordTest(FixtureCase):
     def sessions_file(self):
@@ -1014,6 +1045,39 @@ class TaskRecordTest(FixtureCase):
         self.assertEqual(lines["dotfiles#50"][7], "-")  # waste
         self.assertIn("config_hash", table.stderr)
 
+    def test_report_by_task_recomputes_cost_and_states_share_denominators(self):
+        branch = "feature/issue-70-shares"
+        tokened = task_record("r1", branch, cost=1000.0, started="2026-11-22T01:00:00Z",
+                              restart={"kind": "fresh", "startup_cost": 50.0})
+        tokened["total"]["tokens"] = {"input": 100, "output": 20}
+        tokened["subagents"]["L0"]["tokens"] = {"output": 10}
+        self.write_records([
+            tokened,
+            task_record("r2", branch, cost=600.0, started="2026-11-22T02:00:00Z",
+                        restart={"kind": "resume_worker", "startup_cost": 80.0}, waste_cost=60.0, subagent_cost=30),
+            task_record("r3", branch, cost=400.0, started="2026-11-22T03:00:00Z"),
+        ])
+        row = json.loads(self.run_cli("report", "--by", "task", "--json").stdout)[0]
+        # r1 はトークン数から既定の重みで 100 + 20 * 5、r2・r3 は記録の値のまま
+        self.assertEqual((row["weighted_cost"], row["recomputed"], row["sessions"]), (1200.0, 1, 3))
+        self.assertAlmostEqual(row["subagent_cost_share"], (10 * 5 + 30) / 1200, places=6)
+        # restart・waste は欄のある記録だけで割る（記録の時の重み）
+        self.assertAlmostEqual(row["restart_ratio"], 80 / (1000 + 600), places=6)
+        self.assertAlmostEqual(row["waste_share"], 60 / 600, places=6)
+        self.assertEqual((row["sessions_without_restart"], row["sessions_without_waste"]), (1, 2))
+
+        heavy = json.loads(self.run_cli("report", "--by", "task", "--weights", "output=10", "--json").stdout)[0]
+        self.assertEqual(heavy["weighted_cost"], 100 + 20 * 10 + 600 + 400)
+        self.assertAlmostEqual(heavy["subagent_cost_share"], (10 * 10 + 30) / 1300, places=6)
+        self.assertAlmostEqual(heavy["restart_ratio"], 80 / 1600, places=6)  # 重みを変えても変わらない
+
+        table = self.run_cli("report", "--by", "task")
+        self.assertEqual(table.returncode, 0, table.stderr)
+        header = table.stdout.splitlines()[0].split()
+        self.assertEqual(header[header.index("no_waste") + 1], "no_restart")
+        line = table.stdout.splitlines()[1].split()
+        self.assertEqual((line[header.index("no_waste")], line[header.index("no_restart")]), ("2", "1"))
+
     def test_rescan_only_recent_and_inherits_hc(self):
         projects = self.root / "rescan-projects"
         recent, old = projects / "-p" / "new-session.jsonl", projects / "-p" / "old-session.jsonl"
@@ -1037,6 +1101,123 @@ class TaskRecordTest(FixtureCase):
         rows = json.loads(self.run_cli("report", "--by", "task", "--json").stdout)
         self.assertEqual([(row["task"], row["sessions"]) for row in rows], [("dotfiles#12", 1)])
         self.assertEqual(self.run_cli("rescan", "--projects", str(projects)).returncode, 2)  # --since は必須
+
+
+# ---- 過去の記録の役割・作り直しの判定（#53） ------------------------------------
+
+def delegation_case(name):
+    return next(case for case in json.loads(DELEGATION_CASES.read_text())["cases"] if case["name"] == name)
+
+
+def supervisor_read_events(first):
+    """最初の 5 リクエストの中で監督役の引き継ぎを読む transcript（resume_supervisor の fixture の最初の発言を差し替える）。"""
+    events = json.loads(json.dumps(delegation_case("restart_resume_supervisor")["events"]))
+    events[0]["user"] = first
+    return expand_events(events)
+
+
+class RoleHintTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def metrics(self, folder, first, **kwargs):
+        path = self.root / folder / f"{SESSION}.jsonl"
+        write_jsonl(path, supervisor_read_events(first))
+        return METRICS._session_metrics(path, dict(METRICS.DEFAULT_WEIGHTS), "default", waste_options(), **kwargs)[0]
+
+    def test_supervisor_project_dir_follows_hc_supervisor(self):
+        with unittest.mock.patch.dict(os.environ, {"XDG_DATA_HOME": "/home/u/.local/share"}):
+            self.assertEqual(METRICS.supervisor_project_dir(), "-home-u--local-share-hc-supervisor")
+        with unittest.mock.patch.dict(os.environ, {"XDG_DATA_HOME": "/d"}):
+            self.assertEqual(METRICS.supervisor_project_dir(), "-d-hc-supervisor")
+
+    def test_role_hint(self):
+        with unittest.mock.patch.dict(os.environ, {"XDG_DATA_HOME": "/home/u/.local/share"}):
+            cases = [
+                ("-home-u--local-share-hc-supervisor", "起動", "supervisor"),
+                ("-home-u--local-share-hc-supervisor", "【再開】h.md", "supervisor"),  # フォルダが優先
+                ("-x-home-u--local-share-hc-supervisor", "起動", None),  # 末尾だけの一致は監督役にしない
+                ("-home-u-dotfiles", "あなたはワーカーの役割です", "worker"),
+                ("-home-u-dotfiles", "<hc from=\"s\">依頼</hc>\n  【再開】/x/h.md", "worker"),
+                ("-home-u-dotfiles", "説明: 【再開】の印", None),  # 行の頭でなければ印とみなさない
+                ("-home-u-dotfiles", "起動", None),
+            ]
+            for index, (folder, first, expected) in enumerate(cases):
+                with self.subTest(folder=folder, first=first):
+                    self.assertEqual(self.metrics(f"{index}/{folder}", first)["role_hint"], expected)
+
+    def test_worker_role_never_resume_supervisor(self):
+        cases = [
+            ({}, "起動", "resume_supervisor"),
+            ({"role": "supervisor"}, "起動", "resume_supervisor"),
+            ({"role": "worker"}, "起動", "fresh"),
+            # role が空なら rescan は role_hint を使う。record（hint_fallback なし）は使わない
+            ({"hint_fallback": True}, "ワーカーの役割", "fresh"),
+            ({}, "ワーカーの役割", "resume_supervisor"),
+            ({"role": "supervisor", "hint_fallback": True}, "ワーカーの役割", "resume_supervisor"),
+        ]
+        for index, (kwargs, first, expected) in enumerate(cases):
+            with self.subTest(kwargs=kwargs, first=first):
+                self.assertEqual(self.metrics(f"{index}/-p", first, **kwargs)["restart"]["kind"], expected)
+
+
+class BaselineCliTest(FixtureCase):
+    def sessions_file(self):
+        return self.root / "data" / "claude-token-metrics" / "sessions.jsonl"
+
+    def test_record_uses_env_role_for_restart(self):
+        write_jsonl(self.transcript, supervisor_read_events("起動"))
+        hook = json.dumps({"session_id": SESSION, "transcript_path": str(self.transcript), "cwd": str(self.root)})
+        environment = {key: value for key, value in self.env.items() if key not in ("HC_TERMINAL_ID", "HC_CLAUDE_ROLE")}
+        kinds = []
+        for role in ("worker", "supervisor"):
+            result = subprocess.run([sys.executable, str(SCRIPT), "record", "--foreground"], input=hook, text=True,
+                                    capture_output=True, env={**environment, "HC_CLAUDE_ROLE": role}, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            record = json.loads(self.sessions_file().read_text().splitlines()[-1])
+            kinds.append(record["restart"]["kind"])
+            self.assertNotIn("role_source", record["hc"])
+            self.assertIsNone(record["role_hint"])
+        self.assertEqual(kinds, ["fresh", "resume_supervisor"])
+
+    def test_rescan_dir_filter_sessions_copy_and_role_fill(self):
+        projects = self.root / "rescan-projects"
+        supervisor_dir = projects / METRICS.re.sub(r"[/.]", "-", str(self.root / "data" / "hc-supervisor"))
+        worktree = "/h/dotfiles-worktrees/feature-issue-21-x"
+        write_jsonl(supervisor_dir / "sup.jsonl", transcript_lines("sup", "main", "/s"))
+        write_jsonl(projects / "-h-dotfiles-worktrees-feature-issue-21-x" / "w1.jsonl",
+                    [{**line, "gitBranch": None} for line in transcript_lines("w1", None, worktree, first="ワーカーの役割")])
+        write_jsonl(projects / "-h-dotfiles-worktrees-feature-issue-22-y" / f"{SESSION}.jsonl",
+                    supervisor_read_events("起動"))  # 前の記録で worker → resume_supervisor にしない
+        write_jsonl(projects / "-h-other" / "o.jsonl", transcript_lines("o", "feature/issue-99-z", "/o"))
+        copy = self.root / "copy" / "sessions.jsonl"
+        previous = [{"session_id": "sup", "hc": {"terminal": "t1", "role": None, "labels": None}},
+                    {"session_id": SESSION, "cwd": "/h/dotfiles-worktrees/feature-issue-22-y",
+                     "hc": {"terminal": "t2", "role": "worker", "labels": None}}]
+        write_jsonl(copy, previous)
+        result = self.run_cli("rescan", "--since", "2026-01-01", "--projects", str(projects),
+                              "--dir", "hc-supervisor", "--dir", "dotfiles-worktrees", "--sessions", str(copy))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.sessions_file().exists())  # 既定の記録には書かない
+        lines = [json.loads(line) for line in copy.read_text().splitlines()]
+        added = {line["session_id"]: line for line in lines[len(previous):]}
+        self.assertEqual(sorted(added), sorted(["sup", "w1", SESSION]))  # -h-other は読まない
+        self.assertEqual(added["sup"]["hc"], {"terminal": "t1", "role": "supervisor", "labels": None,
+                                              "role_source": "transcript"})
+        self.assertEqual(added["w1"]["hc"], {"terminal": None, "role": "worker", "labels": None,
+                                             "role_source": "transcript"})
+        self.assertEqual(added[SESSION]["hc"], {"terminal": "t2", "role": "worker", "labels": None})
+        self.assertEqual(added[SESSION]["restart"]["kind"], "fresh")
+        report = self.run_cli("report", "--by", "task", "--json", "--sessions", str(copy))
+        self.assertEqual(report.returncode, 0, report.stderr)
+        tasks = sorted(row["task"] for row in json.loads(report.stdout))
+        self.assertEqual(tasks, ["dotfiles#21", "dotfiles#22", "supervisor"])
+        empty = self.run_cli("report", "--json")
+        self.assertEqual((empty.returncode, json.loads(empty.stdout)), (0, []))
 
 
 # ---- effort（#53） ------------------------------------------------------------
@@ -1294,7 +1475,7 @@ class UnitTaskReportTest(TaskRecordTest):
 
         table = self.run_cli("report", "--by", "task", "--role", "worker")
         lines = {line.split()[0]: line.split() for line in table.stdout.splitlines()}
-        self.assertEqual(lines["dotfiles#60"][14:16], ["1/2", "2"])
+        self.assertEqual(lines["dotfiles#60"][15:17], ["1/2", "2"])
         self.assertEqual(lines["dotfiles#61"][7], "-")  # 既存の waste 列の位置は変わらない
         self.assertEqual(self.run_cli("report", "--weights", "cache_read=0.025").returncode, 2)
 

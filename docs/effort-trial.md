@@ -73,3 +73,4 @@ claude-token-metrics report --by effort --since <試行を始めた日> --json
 - effort は Claude Code の公開されていない項目（`assistant` 行の `effort`、無ければ `api-request` 行の `output_config.effort`）から取る。版で消えると、セッションの記録の `effort.missing` が増え、`value` が null になる（`versions` で版が分かる）。
 - 完了と差し戻しは手で数える。
 - 試行の間にプロンプト・設定・Claude Code の版が変わると、基準と比べにくくなる。そのときは報告に書く。
+- 過去の記録を基準に使うときに戻らない物は、[claude-token-metrics.md の「過去の記録を基準に使うときの限界」](claude-token-metrics.md#過去の記録を基準に使うときの限界)にある。報告にはこの限界を書く。

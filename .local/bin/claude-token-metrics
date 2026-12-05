@@ -25,11 +25,12 @@ assistant 行は 1 リクエストが複数行に分かれるので requestId �
       無駄検出の結果をルール別の表で出す。設定は ${XDG_CONFIG_HOME:-~/.config}/claude-token-metrics/waste.json
   claude-token-metrics record [--foreground]   SessionEnd hook 用（stdin の JSON を読む）
   claude-token-metrics report [--by session|task] [--since YYYY-MM-DD] [--role R] [--weights k=v,...] [--json]
-      記録の表。--by task はタスク（Issue）ごとにまとめる（--weights は本体・サブエージェント別の費用の重み）
+      記録の表。--by task はタスク（Issue）ごとにまとめる（--weights は cost・subagent・本体・サブエージェント別の費用の重み。
+      restart・waste の割合は記録の時の重み）
   claude-token-metrics report --by effort [--since YYYY-MM-DD] [--weights k=v,...] [--label KEY]... [--json]
       ワーカーの Issue を effort・モデル・hc のラベル（既定 route）の組で比べる（docs/effort-trial.md）
-  claude-token-metrics rescan --since YYYY-MM-DD [--projects <dir>]
-      --since 以降に更新された transcript を集計し直して記録に追記する
+  claude-token-metrics rescan --since YYYY-MM-DD [--projects <dir>] [--dir SUBSTRING]... [--sessions <path>]
+      --since 以降に更新された transcript を集計し直して記録に追記する（report も --sessions を受け取る）
   claude-token-metrics calibrate [--since YYYY-MM-DD] [--json] [--write]
       claude-statusline が記録した使用率の変化から、トークン種類ごとの重みを推定する
 記録先: ${XDG_DATA_HOME:-~/.local/share}/claude-token-metrics/sessions.jsonl
@@ -49,7 +50,7 @@ import os
 import re
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 SCHEMA = "claude-token-metrics/v1"
 DEFAULT_WEIGHTS = {"input": 1, "cache_creation_5m": 1.25, "cache_creation_1h": 2,
@@ -520,6 +521,8 @@ DEFAULT_WASTE = {
     "handoff_write_paths": ["codex-handoffs/", "hc-supervisor/handoff.md"],
     # タスク（Issue）単位の集計（report --by task、#48）。最初のグループを Issue の番号とみなす
     "task_branch_pattern": r"(?:^|/)(?:issue|epic)-(\d+)",
+    # ブランチの無い記録は cwd の最後のフォルダ名（worktree は / を - にしたブランチ名）に当てる（#53）
+    "task_cwd_pattern": r"(?:^|-)(?:issue|epic)-(\d+)",
 }
 LIST_KEYS = ("exempt_keys", "exempt_agent_types", "resume_markers", "supervisor_handoff_paths",
              "handoff_write_paths")
@@ -565,6 +568,7 @@ def _waste_value(key: str, value: object) -> object:
         "handoff_tail": (lambda v: _is_int(v) and v >= 1, "1 以上の整数"),
     }
     checks["task_branch_pattern"] = (_valid_branch_pattern, "グループを 1 つ以上持つ正規表現の文字列")
+    checks["task_cwd_pattern"] = (_valid_branch_pattern, "グループを 1 つ以上持つ正規表現の文字列")
     for list_key in LIST_KEYS:
         checks[list_key] = (lambda v: isinstance(v, list) and all(isinstance(item, str) for item in v),
                             "文字列の配列")
@@ -967,8 +971,9 @@ def unit_subagent_mode(main: Stream) -> str | None:
     return None
 
 
-def restart_metrics(main: Stream, weights: dict, config: dict) -> dict:
-    """セッションが作り直し（handoff からの再開・監督役の再起動）か、立ち上げにかかったコスト（Issue #47）。"""
+def restart_metrics(main: Stream, weights: dict, config: dict, role: str | None = None) -> dict:
+    """セッションが作り直し（handoff からの再開・監督役の再起動）か、立ち上げにかかったコスト（Issue #47）。
+    role が worker のときは、監督役の引き継ぎを読んでも resume_supervisor にしない（#53）。"""
     requests = main.requests
     errors = {result["id"] for result in main.results if result["is_error"]}
     calls = []  # (リクエストの位置, ツール名, input)
@@ -989,7 +994,7 @@ def restart_metrics(main: Stream, weights: dict, config: dict) -> dict:
     lines = [line.lstrip() for line in (main.first_human or "").splitlines()]
     if any(line.startswith(marker) for line in lines for marker in config["resume_markers"]):
         kind = "resume_worker"
-    elif any(index < config["resume_window"]
+    elif role != "worker" and any(index < config["resume_window"]
              and touches(name, tool_input, config["supervisor_handoff_paths"], ("Read", "Bash"))
              for index, name, tool_input in calls):
         kind = "resume_supervisor"
@@ -1147,12 +1152,39 @@ def session_metrics(transcript_path: str | Path, weights: dict, weights_source: 
     return _session_metrics(transcript_path, weights, weights_source, waste_options)[0]
 
 
+WORKER_ROLE_TEXT = "ワーカーの役割"
+
+
+def supervisor_project_dir() -> str:
+    """監督役の作業フォルダ（hc-supervisor の既定の --cwd）を Claude の projects のフォルダ名にした物。"""
+    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return re.sub(r"[/.]", "-", str(Path(base) / "hc-supervisor"))
+
+
+def role_hint(path: Path, main: Stream, config: dict) -> str | None:
+    """transcript から読める役割（#53）。監督役のフォルダと完全に一致すれば supervisor、
+    最初の人の発言にワーカーの役割の文か再開の印の行があれば worker、どちらでもなければ None。"""
+    if path.parent.name == supervisor_project_dir():
+        return "supervisor"
+    text = main.first_human or ""
+    lines = [line.lstrip() for line in text.splitlines()]
+    if WORKER_ROLE_TEXT in text or any(line.startswith(marker) for line in lines
+                                       for marker in config["resume_markers"]):
+        return "worker"
+    return None
+
+
 def _session_metrics(transcript_path: str | Path, weights: dict, weights_source: str,
-                     waste_options: dict | None = None) -> tuple[dict, Transcript]:
+                     waste_options: dict | None = None, role: str | None = None,
+                     hint_fallback: bool = False) -> tuple[dict, Transcript]:
+    """role は記録した側が分かっている役割（record: HC_CLAUDE_ROLE、rescan: 前の記録の hc.role）。
+    hint_fallback なら role が空のとき role_hint を使う（rescan）。restart の判定にだけ使う。"""
     path = Path(transcript_path)
     options = waste_options or default_waste_options()
     transcript, streams, file_count = read_session(path)
     main, side = streams[0][2], streams[1][2]
+    hint = role_hint(path, main, options["config"])
+    effective_role = role or (hint if hint_fallback else None)
     subagents = [stream for _, _, stream in streams[2:]]
 
     scopes = {"main": scope_metrics([main], weights), "sidechain": scope_metrics([side], weights),
@@ -1176,7 +1208,8 @@ def _session_metrics(transcript_path: str | Path, weights: dict, weights_source:
         **scopes,
         "total": total,
         "delegation": delegation,
-        "restart": restart_metrics(main, weights, options["config"]),
+        "role_hint": hint,
+        "restart": restart_metrics(main, weights, options["config"], effective_role),
         "waste": waste_metrics(streams, weights, options["config"], options["source"],
                                total["weighted_cost"], options.get("budget"), delegation),
     }, transcript
@@ -1345,7 +1378,8 @@ def record_foreground(raw: str) -> None:
     labels = hc_labels(os.environ.get("HC_TERMINAL_ID"))
     weights, source = load_weights()
     options = record_waste_options()
-    metrics, parsed = _session_metrics(transcript, weights, source, options)
+    metrics, parsed = _session_metrics(transcript, weights, source, options,
+                                       role=os.environ.get("HC_CLAUDE_ROLE") or None)
     if isinstance(payload.get("session_id"), str):
         metrics["session_id"] = payload["session_id"]
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
@@ -1362,8 +1396,8 @@ def now_text() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
 
-def append_records(records: list[dict]) -> None:
-    path = sessions_path()
+def append_records(records: list[dict], path: Path | None = None) -> None:
+    path = path or sessions_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
         for record in records:
@@ -1439,7 +1473,7 @@ def _started(record: dict) -> str:
 
 
 def command_report(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
-    records = load_records(sessions_path())
+    records = load_records(Path(args.sessions) if args.sessions else sessions_path())
     if args.since:
         records = [record for record in records if _started(record)[:10] >= args.since]
     if args.role:
@@ -1460,7 +1494,8 @@ def command_report(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
         if no_tokens:
             print(f"claude-token-metrics: {no_tokens} 件の記録にトークン数（main.L0.tokens）が無く、"
                   "main_cost・side_cost・sub_cost を 0 として足した", file=sys.stderr)
-        return print_task_report(task_rows(records, config["task_branch_pattern"], weights), args.json)
+        return print_task_report(task_rows(records, config["task_branch_pattern"], weights,
+                                           config["task_cwd_pattern"]), args.json)
     if args.by == "effort":
         try:
             config, _, warnings = load_waste_config()
@@ -1469,7 +1504,8 @@ def command_report(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
             parser.error(str(error))
         for warning in warnings:
             print(f"claude-token-metrics: {warning}", file=sys.stderr)
-        result = effort_report(records, config["task_branch_pattern"], weights, args.label or ["route"])
+        result = effort_report(records, config["task_branch_pattern"], weights, args.label or ["route"],
+                               config["task_cwd_pattern"])
         result["weights_source"] = source
         return print_effort_report(result, args.json)
     if args.weights:
@@ -1494,27 +1530,45 @@ def command_report(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
 
 # ---- タスク（Issue）単位の集計（report --by task、rescan。#48） ------------------------
 
-def task_key(record: dict, pattern: str) -> str:
+def _issue_number(pattern: str, text: str) -> int | None:
+    match = re.search(pattern, text)
+    # グループが空や数字でない（設定の正規表現による）ときは番号とみなさず、次の規則に回す
+    if match and isinstance(match.group(1), str) and match.group(1).isdigit():
+        return int(match.group(1))
+    return None
+
+
+def task_key(record: dict, pattern: str, cwd_pattern: str | None = None) -> str:
     """記録からタスクの key を決める（record・rescan・古い記録に同じ規則を使う純粋な関数）。
 
     1. hc.role が supervisor → "supervisor"
     2. ブランチが pattern に当たる → "<repo>#<番号>"
     3. ブランチがあり main・master でない → "<repo>:<branch>"
-    4. それ以外 → "cwd:<cwd>"
-    repo が分からないときは "?" を使う。"""
+    4. ブランチが無く、cwd の最後のフォルダ名が cwd_pattern に当たる → "<repo>#<番号>"（#53）
+    5. それ以外 → "cwd:<cwd>"
+    repo が無いときは、cwd の親のフォルダ名が "<repo>-worktrees" ならその repo、それも無ければ "?" を使う。"""
     hc, git = record.get("hc"), record.get("git")
     hc, git = (hc if isinstance(hc, dict) else {}), (git if isinstance(git, dict) else {})
     if hc.get("role") == "supervisor":
         return "supervisor"
-    branch, repo = git.get("branch"), git.get("repo") or "?"
+    cwd = record.get("cwd")
+    folder = PurePosixPath(cwd) if isinstance(cwd, str) and cwd else None
+    repo = git.get("repo")
+    if not repo and folder is not None and folder.parent.name.endswith("-worktrees"):
+        repo = folder.parent.name[:-len("-worktrees")] or None
+    repo, branch = repo or "?", git.get("branch")
     if isinstance(branch, str) and branch:
-        match = re.search(pattern, branch)
-        # グループが空や数字でない（設定の正規表現による）ときは番号とみなさず、次の規則に回す
-        if match and isinstance(match.group(1), str) and match.group(1).isdigit():
-            return f"{repo}#{int(match.group(1))}"
+        number = _issue_number(pattern, branch)
+        if number is not None:
+            return f"{repo}#{number}"
         if branch not in ("main", "master"):
             return f"{repo}:{branch}"
-    return f"cwd:{record.get('cwd')}"
+    elif folder is not None and folder.name:
+        number = _issue_number(DEFAULT_WASTE["task_cwd_pattern"] if cwd_pattern is None else cwd_pattern,
+                               folder.name)
+        if number is not None:
+            return f"{repo}#{number}"
+    return f"cwd:{cwd}"
 
 
 def _cost(value: object) -> float:
@@ -1546,6 +1600,27 @@ def _scope_cost(record: dict, scope: str, weights: dict) -> float:
     return sum(weight * _cost(tokens.get(key)) for key, weight in weights.items())
 
 
+def _session_cost(record: dict, weights: dict) -> tuple[float, bool]:
+    """セッションの費用と、計算し直したか。total.tokens があれば weights で計算し直し、
+    無ければ（古い記録）記録の total.weighted_cost を使う（#53 変更 4）。"""
+    total = record.get("total") if isinstance(record.get("total"), dict) else {}
+    tokens = total.get("tokens")
+    if isinstance(tokens, dict):
+        return sum(weight * _cost(tokens.get(key)) for key, weight in weights.items()), True
+    return _cost(total.get("weighted_cost")), False
+
+
+def _subagent_cost(record: dict, weights: dict) -> float:
+    """サブエージェントの費用。subagents.L0.tokens があれば weights で計算し直し、無ければ記録の値。"""
+    if isinstance(_scope_value(record, "subagents", "L0", "tokens"), dict):
+        return _scope_cost(record, "subagents", weights)
+    return _cost(_scope_value(record, "subagents", "L0", "weighted_cost"))
+
+
+def _stored_cost(record: dict) -> float:
+    return _cost((record.get("total") or {}).get("weighted_cost"))
+
+
 def _unit_retries(items: list[dict]) -> int:
     """同じタスクの前の呼び出しと同じ unit の、実装サブエージェントの数（差し戻し。#35）。"""
     # items は始まりの順。セッションの中は本体の呼び出しの順。失敗した呼び出しは前の呼び出しに数えない。
@@ -1560,17 +1635,21 @@ def _unit_retries(items: list[dict]) -> int:
     return retries
 
 
-def task_rows(records: list[dict], pattern: str, weights: dict | None = None) -> list[dict]:
+def task_rows(records: list[dict], pattern: str, weights: dict | None = None,
+              cwd_pattern: str | None = None) -> list[dict]:
     """セッションの記録をタスクごとに 1 行にまとめる。始まりの早いタスクから並べる。
 
-    main_cost・side_cost・sub_cost は記録のトークン数から weights（無ければ既定の重み）で計算し直す。"""
+    main_cost・side_cost・sub_cost は記録のトークン数から weights（無ければ既定の重み）で計算し直す。
+    weighted_cost と subagent_cost_share も、トークン数のある記録は weights で計算し直す（recomputed 件）。
+    restart_ratio・waste_share は記録の時の重みのままで、分母はその欄のある記録の total.weighted_cost だけ。"""
     weights = weights or DEFAULT_WEIGHTS
     groups: dict[str, list[dict]] = {}
     for record in sorted(records, key=_started):
-        groups.setdefault(task_key(record, pattern), []).append(record)
+        groups.setdefault(task_key(record, pattern, cwd_pattern), []).append(record)
     rows = []
     for key, items in groups.items():
-        cost = sum(_cost((item.get("total") or {}).get("weighted_cost")) for item in items)
+        costs = [_session_cost(item, weights) for item in items]
+        cost = sum(value for value, _ in costs)
         with_restart = [item for item in items if isinstance(item.get("restart"), dict)]
         resumed = [item for item in with_restart if str(item["restart"].get("kind", "")).startswith("resume_")]
         with_waste = [item for item in items if isinstance(item.get("waste"), dict)]
@@ -1584,7 +1663,7 @@ def task_rows(records: list[dict], pattern: str, weights: dict | None = None) ->
         contexts = [value for value in contexts if _is_number(value)]
         models = {model for item in items for scope in ("main", "sidechain", "subagents")
                   for model in ((item.get(scope) or {}).get("by_model") or {})}
-        sub_cost = sum(_cost(((item.get("subagents") or {}).get("L0") or {}).get("weighted_cost")) for item in items)
+        sub_cost = sum(_subagent_cost(item, weights) for item in items)
         efforts: dict[str, int] = {}  # セッションの effort.value ごとのセッション数（#53。古い記録には無い）
         for item in items:
             value = (item.get("effort") or {}).get("value") if isinstance(item.get("effort"), dict) else None
@@ -1603,11 +1682,13 @@ def task_rows(records: list[dict], pattern: str, weights: dict | None = None) ->
             "resumed": len(resumed) if with_restart else None,
             "requests": int(sum(_cost((item.get("total") or {}).get("requests")) for item in items)),
             "weighted_cost": round(cost, 4),
-            "restart_ratio": _share(sum(_cost(item["restart"].get("startup_cost")) for item in resumed), cost)
-            if with_restart else None,
+            "recomputed": sum(1 for _, recomputed in costs if recomputed),
+            "restart_ratio": _share(sum(_cost(item["restart"].get("startup_cost")) for item in resumed),
+                                    sum(_stored_cost(item) for item in with_restart)) if with_restart else None,
             "subagent_cost_share": _share(sub_cost, cost),
             "waste_share": _share(sum(_cost((item["waste"].get("total") or {}).get("weighted_cost"))
-                                      for item in with_waste), cost) if with_waste else None,
+                                      for item in with_waste),
+                                  sum(_stored_cost(item) for item in with_waste)) if with_waste else None,
             "waste_top": [rule for rule, value in sorted(rules.items(), key=lambda pair: (-pair[1], pair[0]))
                           if value > 0][:3],
             "context_max": max(contexts, default=None),
@@ -1628,6 +1709,7 @@ def task_rows(records: list[dict], pattern: str, weights: dict | None = None) ->
             "labels": labels,
             "config_hashes": hashes,
             "sessions_without_waste": len(items) - len(with_waste),
+            "sessions_without_restart": len(items) - len(with_restart),
             "started_at": _started(items[0]) or None,
             "session_ids": [item["session_id"] for item in items],
         })
@@ -1638,7 +1720,8 @@ def print_task_report(rows: list[dict], as_json: bool) -> int:
     if as_json:
         print(json.dumps(rows, ensure_ascii=False))
         return 0
-    header = ("task", "sess", "resumed", "req", "cost", "restart", "subagent", "waste", "no_waste", "ctx_max",
+    header = ("task", "sess", "resumed", "req", "cost", "restart", "subagent", "waste", "no_waste", "no_restart",
+              "ctx_max",
               "main_req", "main_cost", "sub_req", "sub_cost", "unit", "unit_retry", "models", "effort", "waste_top")
     lines = [header]
     for row in rows:
@@ -1646,7 +1729,8 @@ def print_task_report(rows: list[dict], as_json: bool) -> int:
                       _count(row["weighted_cost"]), _percent(row["restart_ratio"]),
                       _percent(row["subagent_cost_share"]),
                       _percent(row["waste_share"]) + ("*" if len(row["config_hashes"]) > 1 else ""),
-                      str(row["sessions_without_waste"]), _count(row["context_max"]),
+                      str(row["sessions_without_waste"]), str(row["sessions_without_restart"]),
+                      _count(row["context_max"]),
                       _count(row["main_req"]), _count(row["main_cost"]), _count(row["sub_req"]),
                       _count(row["sub_cost"]), f"{row['unit_sessions']}/{row['sessions']}", str(row["unit_retry"]),
                       ",".join(row["models"]) or "-", row["effort"] or "-", ", ".join(row["waste_top"]) or "-"))
@@ -1672,7 +1756,8 @@ def _median(values: list[float]) -> float | None:
     return ordered[middle] if len(ordered) % 2 else (ordered[middle - 1] + ordered[middle]) / 2
 
 
-def effort_report(records: list[dict], pattern: str, weights: dict, label_keys: list[str]) -> dict:
+def effort_report(records: list[dict], pattern: str, weights: dict, label_keys: list[str],
+                  cwd_pattern: str | None = None) -> dict:
     """ワーカーのセッション（hc.role = worker）だけを Issue ごとにまとめ、effort・モデル・指定のラベルの組で
     束ねる。cost は記録の時の重みではなく、トークンの合計に 1 組の重みを掛けて出し直す（どの組にも同じ重み）。"""
     def role(record: dict) -> object:
@@ -1682,10 +1767,10 @@ def effort_report(records: list[dict], pattern: str, weights: dict, label_keys: 
     others: dict[str, int] = {}
     for record in records:
         if role(record) not in ("worker", "supervisor"):
-            key = task_key(record, pattern)
+            key = task_key(record, pattern, cwd_pattern)
             others[key] = others.get(key, 0) + 1
     issues = []
-    for row in task_rows(workers, pattern):
+    for row in task_rows(workers, pattern, weights, cwd_pattern=cwd_pattern):
         if not ISSUE_TASK.search(row["task"]):
             continue
         labels = {key: ",".join(row["labels"].get(key, [])) or None for key in label_keys}
@@ -1755,10 +1840,14 @@ def print_effort_report(result: dict, as_json: bool) -> int:
     return 0
 
 
-def rescan_targets(projects: Path, since: str) -> list[Path]:
-    """--since の日（UTC）以降に更新された本体の transcript（<projects>/<dir>/*.jsonl）。"""
+def rescan_targets(projects: Path, since: str, dirs: list[str] | None = None) -> list[Path]:
+    """--since の日（UTC）以降に更新された本体の transcript（<projects>/<dir>/*.jsonl）。
+    dirs があれば、名前にそのどれかを含むフォルダの中だけを見る（他のフォルダのファイルには触れない）。"""
     start = dt.datetime.fromisoformat(since).replace(tzinfo=dt.timezone.utc).timestamp()
-    return sorted(path for path in projects.glob("*/*.jsonl") if path.is_file() and path.stat().st_mtime >= start)
+    folders = [folder for folder in projects.iterdir()
+               if folder.is_dir() and (not dirs or any(part in folder.name for part in dirs))]
+    return sorted(path for folder in folders for path in folder.glob("*.jsonl")
+                  if path.is_file() and path.stat().st_mtime >= start)
 
 
 def command_rescan(args: argparse.Namespace) -> int:
@@ -1767,30 +1856,36 @@ def command_rescan(args: argparse.Namespace) -> int:
     if not projects.is_dir():
         print(f"claude-token-metrics rescan: ディレクトリがありません: {projects}", file=sys.stderr)
         return 1
-    existing = {record["session_id"]: record for record in load_records(sessions_path())}
+    sessions = Path(args.sessions) if args.sessions else sessions_path()
+    existing = {record["session_id"]: record for record in load_records(sessions)}
     weights, source = load_weights()
     options = record_waste_options()
     options.pop("budget")
     written, failed = [], 0
-    for path in rescan_targets(projects, args.since):
+    for path in rescan_targets(projects, args.since, args.dir):
         try:
             previous = existing.get(path.stem) or {}
             budget = previous.get("ctx_budget") if _is_int(previous.get("ctx_budget")) else None
-            metrics, parsed = _session_metrics(path, weights, source, {**options, "budget": budget})
+            old_hc = previous.get("hc") if isinstance(previous.get("hc"), dict) else {}
+            metrics, parsed = _session_metrics(path, weights, source, {**options, "budget": budget},
+                                               role=old_hc.get("role") or None, hint_fallback=True)
             previous = existing.get(metrics["session_id"]) or previous
             cwd = parsed.most_common(parsed.cwds) or previous.get("cwd")
             git = git_info(cwd, parsed.most_common(parsed.branches), use_git_branch=False)
             if git["repo"] is None:
                 git["repo"] = (previous.get("git") or {}).get("repo")
+            hc = previous.get("hc") or {"terminal": None, "role": None, "labels": None}
+            if isinstance(hc, dict) and not hc.get("role") and metrics["role_hint"]:
+                # 記録の時に役割が分からなかった物だけ、transcript から読んだ役割で埋める（#53）
+                hc = {**hc, "role": metrics["role_hint"], "role_source": "transcript"}
             metrics.update({"recorded_at": now_text(), "reason": previous.get("reason"),
-                            "cwd": previous.get("cwd") or cwd, "git": git,
-                            "hc": previous.get("hc") or {"terminal": None, "role": None, "labels": None},
+                            "cwd": previous.get("cwd") or cwd, "git": git, "hc": hc,
                             "ctx_budget": budget, "rescanned": True})
             written.append(metrics)
         except Exception as error:  # noqa: BLE001 - 1 件の失敗で他の再集計を止めない
             failed += 1
             print(f"claude-token-metrics rescan: {path}: {error}", file=sys.stderr)
-    append_records(written)
+    append_records(written, sessions)
     print(f"rescan: {len(written)} 件を追記しました（失敗 {failed} 件）")
     return 1 if failed else 0
 
@@ -2158,9 +2253,11 @@ def main(argv: list[str] | None = None) -> int:
     report = commands.add_parser("report", help="記録したセッションの一覧を出す")
     report.add_argument("--since", type=since_date, help="この日（UTC）以降に始まったセッションだけ出す")
     report.add_argument("--json", action="store_true", help="表ではなく JSON の配列で出す")
-    report.add_argument("--weights", help="--by effort の cost、--by task の main_cost・side_cost・sub_cost を"
-                                          "計算し直す重みの上書き（例: cache_read=0.025）")
+    report.add_argument("--weights", help="--by effort の cost、--by task の weighted_cost・subagent_cost_share・"
+                                          "main_cost・side_cost・sub_cost を計算し直す重みの上書き"
+                                          "（トークン数の無い古い記録は記録の値のまま。例: cache_read=0.025）")
     report.add_argument("--role", help="hc.role がこの値の記録だけ使う（例: worker）")
+    report.add_argument("--sessions", help="読む sessions.jsonl（既定: <データ>/sessions.jsonl）")
     report.add_argument("--label", action="append",
                         help="--by effort の組の分け方に足す hc のラベル（繰り返し可。既定: route）")
     report.add_argument("--by", choices=("session", "task", "effort"), default="session",
@@ -2169,6 +2266,9 @@ def main(argv: list[str] | None = None) -> int:
     rescan = commands.add_parser("rescan", help="--since 以降に更新された transcript を集計し直して追記する")
     rescan.add_argument("--since", type=since_date, required=True, help="この日（UTC）以降に更新された transcript")
     rescan.add_argument("--projects", help="トランスクリプトの場所（既定: ~/.claude/projects）")
+    rescan.add_argument("--dir", action="append", metavar="SUBSTRING",
+                        help="名前にこの文字列を含むプロジェクトのフォルダだけ見る（複数指定可）")
+    rescan.add_argument("--sessions", help="読み書きする sessions.jsonl（既定: <データ>/sessions.jsonl）")
     calibrate_parser = commands.add_parser(
         "calibrate", help="statusline が記録した使用率の変化から、トークン種類ごとの重みを推定する")
     calibrate_parser.add_argument("--since", type=since_date, help="この日（UTC）以降の記録だけ使う")

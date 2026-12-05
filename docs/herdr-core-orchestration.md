@@ -142,6 +142,7 @@ hc 上の監督役・ワーカーでは、`session-settings.json` の hook で�
 | 監督役 | 200000 | 225000 | `HC_CLAUDE_SUPERVISOR_CTX_GUARD_TOKENS`・`HC_CLAUDE_SUPERVISOR_CTX_GUARD_LIMIT_TOKENS` | 閾値: いまの対応を終えて関連作業が続くなら、上限: 残りにかかわらず、handoff を書いて `hc-supervisor restart`（[supervisor-prompt.md](../.config/herdr-core/claude/supervisor-prompt.md) の「コンテキストの予算と作り直し」） |
 | ワーカー | 180000 | 225000 | `HC_CLAUDE_WORKER_CTX_GUARD_TOKENS`・`HC_CLAUDE_WORKER_CTX_GUARD_LIMIT_TOKENS` | 閾値: 進行中の Unit を終えて関連作業が続くなら（最後の Unit の commit・push・PR・完了報告だけなら完了する）、上限: 残りにかかわらず、handoff を更新して `【引き継ぎ】<path>` を監督役に送り、ターンを終える。監督役が同じ worktree で新しいワーカーを起動して続けさせる（下記「ワーカーの引き継ぎ」） |
 
+- 監督役の 200000 は設定の既定値です。2026-11-28 21:18 +0900 に起動した監督役は、既定を 150000 から 200000 にした commit 1295208（同日 22:32 +0900）より前の値を `hc-supervisor restart` で引き継いだので、2026-11-24〜2026-12-05 の監督役の記録の `ctx_budget` 150000 は、実際に使われた値です（[claude-token-metrics.md](claude-token-metrics.md)）。
 - 上書き値は `hc-claude` を起動する環境に置きます。正の整数でなければ警告を出して既定を使います（起動は止めません）。
 - 呼び出し元の `CLAUDE_CTX_GUARD_TOKENS`・`CLAUDE_CTX_GUARD_LIMIT_TOKENS` は使わず、必ず役割の値で上書きします。監督役の環境がワーカーに引き継がれても、ワーカーの値は監督役の値になりません。
 - 「関連作業が続く」の目安は、残りがおよそ 25 リクエスト以上続く見込みかどうかです（下の試算の合算で、200k のとき handoff が得になる残りが 22〜26 リクエスト）。目安であり、数える義務はありません。

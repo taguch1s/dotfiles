@@ -75,3 +75,4 @@ claude-token-metrics report --by task --role worker --since <基準の始まり>
 - 基準の期間には、ほかの変更（#31・#32・#53 など）も入る。
 - 本体は commit の前に diff を読むので、本体の文脈の削減は diff の分だけ小さくなる。
 - 試行の間にプロンプトや skill が変わると、基準と比べられなくなる。そのときは報告に書く。
+- 過去の記録を基準に使うときに戻らない物は、[claude-token-metrics.md の「過去の記録を基準に使うときの限界」](claude-token-metrics.md#過去の記録を基準に使うときの限界)にある。報告にはこの限界を書く。

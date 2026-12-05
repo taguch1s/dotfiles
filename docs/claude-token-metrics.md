@@ -35,6 +35,7 @@ claude-token-metrics rescan --since 2026-11-14          # transcript を集計�
 ## 出力（schema `claude-token-metrics/v1`）
 
 - 先頭：`session_id`、`transcript_path`、`version`（Claude Code）、`versions`、`started_at` / `ended_at`、`weights`、`weights_source`、`skipped`（`broken_lines`、`no_usage`、`synthetic`）。`record` はさらに `recorded_at`、`reason`、`cwd`、`git`、`hc`、`ctx_budget` を足す（下の「タスク単位の集計」）。
+- `role_hint`：transcript から読める役割（#53）。`supervisor`（transcript のフォルダが監督役の作業フォルダ `~/.local/share/hc-supervisor` のフォルダ名と完全に一致する）、`worker`（最初の人の発言に「ワーカーの役割」の文があるか、`resume_markers` のどれかで始まる行がある）、`null`（どちらでもない）。`rescan` が `hc.role` を埋めるのに使う（下の「`rescan`」）。
 - scope：`main`（本体）、`sidechain`（本体ファイル内の `isSidechain` 行）、`subagents`（`files` つき）。それぞれ次を持つ。
   - `L0`：`tokens`（`input`、`cache_creation_5m`、`cache_creation_1h`、`cache_creation`、`cache_read`、`output`、`thinking`）と `weighted_cost`
   - `L1`：`requests`、`context`（`mean`、`max`、`last`、`deciles`）、`rent_rate`（家賃率 = cache 読み込みの重み付きコスト ÷ 総コスト）、`reread_ratio`（再読倍率 = cache 読み込み ÷ (input + cache 作成)）、`drops`（文脈が半分未満かつ 1000 トークン以上減った位置）、`compact_boundaries`
@@ -135,6 +136,7 @@ claude-token-metrics waste --waste-config ./waste.json --weights cache_read=0.1 
 - `duplicate_result` は、同じ path への連続した `Edit` の成功メッセージ（同じ本文で 200 バイトを超えることがある）も数える。避けられない出力なので、`exempt_keys` の既定に編集系ツール（`Edit`・`MultiEdit`・`Write`・`NotebookEdit`）を入れてあり、数えない（数えたいときは `exempt_keys` を上書きして外す）。
 - `cache_rewrite` の `cause`：間隔（両リクエストの最初の行の `timestamp` の差）が TTL を超え、R_j の直前が人の発言なら `idle`、ツール結果なら `tool_wait`。間隔が TTL 以下か取れなければ `break`（system prompt やツール定義の変化など）。TTL は、そのストリームでそれまでに 1h cache を書いていれば 3600 秒、なければ 300 秒（`cache_ttl_seconds` で固定できる）。
 - `context_bloat` の予算は、`record` のときは環境変数 `CLAUDE_CTX_GUARD_TOKENS`（hc の監督役 200000、ワーカー 180000。上限の `CLAUDE_CTX_GUARD_LIMIT_TOKENS` は使わない）、無ければ `context_budget`。`session` / `waste` は常に `context_budget` を使う。`hints.requests_after_budget` は最初に予算を超えたリクエストより後の本体のリクエスト数。
+- 監督役の記録は、2026-11-24 から 2026-12-05 まで予算 150000 になっている。動いていた `hc-claude supervisor` の繰り返しが 2026-11-28 21:18 +0900 に起動していて、既定を 150000 から 200000 にした commit 1295208（2026-11-28 22:32 +0900）より前だったため。`hc-supervisor restart` はその繰り返しの環境を引き継ぐので、警告に実際に使われた値は 150000 で、記録の値は正しい。上の 200000 は設定の既定値で、`hc-supervisor stop` → `start` の後から効く。
 
 ### 設定（`waste.json`）
 
@@ -168,6 +170,7 @@ claude-token-metrics waste --waste-config ./waste.json --weights cache_read=0.1 
 | `handoff_tail` | 10 | 1 以上の整数 |
 | `handoff_write_paths` | `["codex-handoffs/", "hc-supervisor/handoff.md"]` | 文字列の配列 |
 | `task_branch_pattern` | `(?:^\|/)(?:issue\|epic)-(\d+)` | グループを 1 つ以上持つ正規表現（Python `re`）。最初のグループを Issue の番号とみなす（下の「タスク単位の集計」） |
+| `task_cwd_pattern` | `(?:^\|-)(?:issue\|epic)-(\d+)` | 同じ形の正規表現。ブランチの無い記録で、`cwd` の最後のフォルダ名に当てる（#53。下の「タスクの key」） |
 
 知らないキーは stderr に警告して無視する。型・範囲が不正な値や読めないファイルは、`session` / `waste` では exit 2、`record` では既定値で集計して `record.log` に理由を残す。
 
@@ -225,7 +228,7 @@ claude-token-metrics waste --waste-config ./waste.json --weights cache_read=0.1 
 
 ### `restart`
 
-- `kind`：`resume_worker`（最初の人の発言のいずれかの行が `resume_markers` のどれかで始まる（hc は依頼を `<pasted_content>`・`<hc …>` で包むので、先頭の行とは限らない）。`hc-supervisor resume-worker` の `【再開】<handoff の path>`）、`resume_supervisor`（本体の最初の `resume_window` リクエストの中で、`supervisor_handoff_paths` のどれかを含む path を `Read` するか、それを含む `Bash` を実行した（失敗した呼び出しは数えない）。`hc-supervisor restart` 後の監督役）、`fresh`（どちらでもない）。`resume_worker` を先に判定する。
+- `kind`：`resume_worker`（最初の人の発言のいずれかの行が `resume_markers` のどれかで始まる（hc は依頼を `<pasted_content>`・`<hc …>` で包むので、先頭の行とは限らない）。`hc-supervisor resume-worker` の `【再開】<handoff の path>`）、`resume_supervisor`（本体の最初の `resume_window` リクエストの中で、`supervisor_handoff_paths` のどれかを含む path を `Read` するか、それを含む `Bash` を実行した（失敗した呼び出しは数えない）。`hc-supervisor restart` 後の監督役）、`fresh`（どちらでもない）。`resume_worker` を先に判定する。役割が `worker` のセッション（`record` は `HC_CLAUDE_ROLE`、`rescan` は前の記録の `hc.role`、それも無ければ `role_hint`）は、監督役の引き継ぎを読んでも `resume_supervisor` にしない（#53）。
 - `startup_requests`：最初の編集系ツール（`Edit`・`MultiEdit`・`Write`・`NotebookEdit`）か `git commit` を含む `Bash` を出したリクエストより前のリクエスト数（そのリクエストは含めない）。`startup_cap` で打ち切る。編集がないセッション（調査だけ）は全リクエスト、または `startup_cap` まで伸びる近似である。
 - `startup_cost`：上のリクエストの重み付きコストの合計（文脈を作り直すのにかかった分）。
 - `ended_with_handoff`：最後の `handoff_tail` リクエストの中に、`handoff_write_paths` のどれかを含む path への `Write`・`Edit` がある。
@@ -246,7 +249,8 @@ claude-token-metrics waste --waste-config ./waste.json --weights cache_read=0.1 
 | `hc.terminal` | `HC_TERMINAL_ID` |
 | `hc.role` | `HC_CLAUDE_ROLE`（`hc-claude` が `supervisor` / `worker` を export する） |
 | `hc.labels` | `hc get <hc.terminal> --json` の `labels`（`role`・`model`・`effort`・`route`・`handoffs` など、監督役が起動時に付けた物。#53）。transcript の集計より先に 5 秒の時間制限で問い合わせる（`resume-worker` が前のワーカーの terminal を消すため）。hc が無い・失敗・時間切れなら `null`。テストでは `CLAUDE_TOKEN_METRICS_HC` で偽の `hc` を指す |
-| `ctx_budget` | `CLAUDE_CTX_GUARD_TOKENS`（`context_bloat` の予算にも使う） |
+| `hc.role_source` | `rescan` が `hc.role` を `role_hint` で埋めたときだけ `"transcript"`（#53。下の「`rescan`」） |
+| `ctx_budget` | `CLAUDE_CTX_GUARD_TOKENS`（`context_bloat` の予算にも使う）。監督役の 2026-11-24〜2026-12-05 の 150000 は、そのとき警告に実際に使われた値（上の「無駄の検出」の実装の細部） |
 
 `cwd` は hook の入力、無ければ transcript の本体の行で最も多い `cwd`。git が無い、`cwd` が無い（worktree を消した後など）ときは `null` にして記録は続ける。
 
@@ -257,26 +261,28 @@ claude-token-metrics waste --waste-config ./waste.json --weights cache_read=0.1 
 1. `hc.role` が `supervisor` → `supervisor`（監督役のコストはタスクに配分せず、この行にまとめる）
 2. `git.branch` が `task_branch_pattern` に当たる → `<repo>#<番号>`（`feature/issue-12-x` → `dotfiles#12`、`epic-201-summary` → `mlbot-dev#201`）
 3. ブランチがあり `main`・`master` でない → `<repo>:<branch>`（`fix/no-issue-y` など）
-4. それ以外 → `cwd:<cwd>`
+4. ブランチが無く、`cwd` の最後のフォルダ名が `task_cwd_pattern` に当たる → `<repo>#<番号>`（#53。worktree のフォルダ名はブランチ名の `/` を `-` にした物なので、`feature-issue-12-x` → `#12`）
+5. それ以外 → `cwd:<cwd>`
 
-`git.repo` が分からないときは `?` を使う（`?#12`）。hc の引き継ぎは同じ worktree・同じブランチで続くので、作り直したワーカーのセッションも同じタスクに入る。1 つのセッションで複数の Issue を扱うと（オーケストレーター方式のメインセッションなど）、そのブランチ 1 つの key にまとまる。サブエージェントが別 worktree で作業した分も、本体のセッションの key に入る。
+`git.repo` が無いときは、`cwd` の親のフォルダ名が `<repo>-worktrees` ならその `<repo>` を使い（`~/dotfiles-worktrees/feature-issue-12-x` → `dotfiles#12`）、それも無ければ `?` を使う（`?#12`）。`issue-N` と `epic-N` は同じ番号の並びとみなす（`issue-12` と `epic-12` は同じ `#12`）。hc の引き継ぎは同じ worktree・同じブランチで続くので、作り直したワーカーのセッションも同じタスクに入る。1 つのセッションで複数の Issue を扱うと（オーケストレーター方式のメインセッションなど）、そのブランチ 1 つの key にまとまる。サブエージェントが別 worktree で作業した分も、本体のセッションの key に入る。
 
 ### `report --by task`
 
 ```bash
-claude-token-metrics report --by task [--since 2026-11-22] [--role worker] [--weights cache_read=0.025] [--json]
+claude-token-metrics report --by task [--since 2026-11-22] [--role worker] [--weights cache_read=0.025] [--sessions <path>] [--json]
 ```
 
-`--since` はセッションの `started_at`（UTC）で絞る。`--role` は `hc.role` で絞り、除いた記録の数を stderr に出す（`hc.role` の無い記録も除かれる）。タスクごとに 1 行、始まりの早い順。
+`--sessions` は読む `sessions.jsonl` を替える（既定はデータの場所の `sessions.jsonl`。`report` のどの `--by` でも使える）。`--since` はセッションの `started_at`（UTC）で絞る。`--role` は `hc.role` で絞り、除いた記録の数を stderr に出す（`hc.role` の無い記録も除かれる）。タスクごとに 1 行、始まりの早い順。
 
 | 列（JSON のキー） | 定義 |
 |---|---|
 | `task` | 上の key |
 | `sessions` / `resumed` | セッション数 / そのうち `restart.kind` が `resume_*` の数。`restart` の無い記録だけなら `-`（`null`） |
-| `requests`、`weighted_cost` | セッションの合計 |
-| `restart_ratio` | `resume_*` のセッションの `startup_cost` の合計 ÷ タスクの `weighted_cost` |
-| `subagent_cost_share` | `subagents` scope の重み付きコストの合計 ÷ タスクの `weighted_cost` |
-| `waste_share` | `waste.total.weighted_cost` の合計 ÷ タスクの `weighted_cost`。`waste` の無い記録だけなら `-` |
+| `requests`、`weighted_cost` | セッションの合計。`weighted_cost` は、`total.tokens` のある記録はそのときの重み（既定 < 設定ファイル < `--weights`）で計算し直し、無い古い記録は記録の `total.weighted_cost` を使う（#53） |
+| `recomputed` | `weighted_cost` を計算し直したセッションの数（JSON だけ） |
+| `restart_ratio` | `resume_*` のセッションの `startup_cost` の合計 ÷ `restart` のある記録の `total.weighted_cost`（記録の値）の合計。どちらも記録の時の重み |
+| `subagent_cost_share` | `subagents` scope の重み付きコストの合計 ÷ タスクの `weighted_cost`。トークン数のある記録は、`weighted_cost` と同じ重みで計算し直す |
+| `waste_share` | `waste.total.weighted_cost` の合計 ÷ `waste` のある記録の `total.weighted_cost`（記録の値）の合計。どちらも記録の時の重み。`waste` の無い記録だけなら `-` |
 | `waste_top` | ルール別の重み付きコストの合計が大きい順に 3 件（0 は出さない） |
 | `context_max`、`models` | 本体の文脈の最大、使ったモデルの一覧 |
 | `effort` | セッションの `effort.value` を重複なく `,` で結んだ物（#53）。`effort` の無い古い記録だけなら `-`（`null`） |
@@ -287,7 +293,8 @@ claude-token-metrics report --by task [--since 2026-11-22] [--role worker] [--we
 | `unit_retry` | 同じタスクの前の呼び出しと同じ `unit` の、Unit 委譲の依頼の数（差し戻し）。セッションの始まりの順、セッションの中は `call_order` の順に見る。`call_error` の呼び出しは数えない |
 | `unlinked` | `delegation.unlinked` の合計（JSON だけ）。0 でなければ `unit` を読めなかったサブエージェントがあり、`unit_retry` は少なめに出る |
 | `config_hashes` | 記録に含まれる `waste.config_hash` の一覧。2 つ以上なら表の `waste` 列に `*` を付け、stderr に注意を出す（閾値が違う記録を比べている） |
-| `sessions_without_waste` | `waste` の無い（#46 より前の）記録の数。`waste_share` の分母には入るので、0 でなければ低めに出る |
+| `sessions_without_waste` | `waste` の無い（#46 より前の）記録の数。`waste_share` の分母には入らない。表の `no_waste` 列 |
+| `sessions_without_restart` | `restart` の無い（#47 より前の）記録の数。`restart_ratio` の分母には入らない。表の `no_restart` 列（#53） |
 | `started_at`、`session_ids` | 最初のセッションの開始時刻、セッションの一覧（JSON だけ） |
 
 比較は割合（`waste_share`、`restart_ratio`、`subagent_cost_share`）と、Issue 1 件あたりの `weighted_cost` で行う。
@@ -308,13 +315,35 @@ claude-token-metrics report --by effort [--since 2026-12-05] [--weights cache_re
 ### `rescan`
 
 ```bash
-claude-token-metrics rescan --since 2026-11-14 [--projects <dir>]
+claude-token-metrics rescan --since 2026-11-14 [--projects <dir>] [--dir SUBSTRING]... [--sessions <path>]
 ```
 
-`--since` の日（UTC）以降に更新された本体の transcript（`<projects>/<dir>/*.jsonl`。既定 `~/.claude/projects`）を、今の重みと `waste.json` で集計し直して `sessions.jsonl` に追記する。後の行が使われるので、閾値を変えた後の再集計にも使える。transcript は Claude Code が古いものを消すので、消えたセッションは再集計できない（記録は残る）。
+`--since` の日（UTC）以降に更新された本体の transcript（`<projects>/<dir>/*.jsonl`。既定 `~/.claude/projects`）を、今の重みと `waste.json` で集計し直して `sessions.jsonl` に追記する。`--dir` を付けると、名前にその文字列を含むプロジェクトのフォルダだけを見る（繰り返し可。どれかを含めば対象。他のフォルダのファイルには触れない）。`--sessions` は読み書きする `sessions.jsonl` を替える（既定はデータの場所の `sessions.jsonl`）。後の行が使われるので、閾値を変えた後の再集計にも使える。transcript は Claude Code が古いものを消すので、消えたセッションは再集計できない（記録は残る）。
 
 - `git.branch` は transcript の本体の行で最も多い `gitBranch`、`git.repo` は transcript の `cwd` に git を実行して取る（worktree を消していて取れなければ、同じ `session_id` の既存の記録の値）。
 - `hc`・`ctx_budget`・`reason`・`cwd` は同じ `session_id` の既存の記録から引き継ぐ（無ければ `null`）。`ctx_budget` は `context_bloat` の予算にも使う。
+- `hc.role` が空のときだけ、`role_hint` で埋めて `hc.role_source` に `"transcript"` を書く（#53）。記録の時に分かっていた役割は書き換えない。
 - 追記した行には `"rescanned": true` が付く。1 件の集計に失敗しても他は続け、失敗があれば exit 1。
 
 確認方法（dev）：hc でワーカーを 1 件動かし、SessionEnd 後の `sessions.jsonl` の最後の行に `git.repo`・`git.branch`・`hc.role` = `worker`・`hc.terminal` が入り、`report --by task` にその Issue の行（`<repo>#<番号>`）が出ることを見る。
+
+### 過去の記録を基準に使うときの限界
+
+2026-12-05 に、次のコマンドで過去の記録を集計し直した（#53）。
+
+```bash
+claude-token-metrics rescan --since 2026-11-01 --dir dotfiles --dir mlbot-dev --dir hc-supervisor
+```
+
+- 実行前の記録は `sessions.jsonl` の隣の `sessions.jsonl.backup-2026-12-05` に残した。
+- 追記だけで、前からあった 422 セッションは残り、トークン数の合計は変わらない。記録を始める前のセッション 48 件が足され、2026-11-09 までさかのぼる。
+
+次の物は集計し直しても戻らない。試行の報告では、基準の数字にこの限界を書く。
+
+- hc のラベル（`route`・モデル・effort のラベル）は 2026-12-05 からしか無い。
+- 【再開】の印の無い作り直しは `fresh` に数える。例: mlbot-dev#451 は 8 セッションすべて `fresh` で、そのうち 7 件は handoff を書いて終わっている。
+- transcript が消えたセッションは、前の記録の項目のまま。
+- ほかのプロジェクトのフォルダのセッション（ホームのフォルダで始めたセッションなど）は集計し直しておらず、`hc.role` が無いことがある。
+- 集計し直した行は今の `waste.json` で数えるので、`waste.config_hash` が前と変わる。
+- 手で開いたセッションでも、最初の発言が【再開】で始まればワーカーに数える。
+- Issue の番号の無いブランチの作業は、Issue の表に入らない。
