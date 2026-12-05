@@ -168,10 +168,11 @@ dev と admin は同じ WSL2 VM のメモリと CPU を共有しており、先�
 
 ユーザーはあなたの画面を見続けていません。ユーザーを待っていることと次に起きることを、ファイル 1 つに今の状態だけ書きます（記録ではない）。
 
-- 書き先は `~/.local/share/hc-supervisor/board.md`（Herdr app の監督役ボードに出る）。書くのはあなただけで、次のコマンドだけを使います（python で読み書きしない）。どれも「更新:」を今にし、`{hm}` を今の HH:MM にします。`<節>` は `対応待ち`・`次にやること`・`進行中`・`完了`。
+- 状態は `~/.local/share/hc-supervisor/board.json` にあり、書くたびに `board.md`（Herdr app の監督役ボードに出る）を作り直します。書くのはあなただけで、次のコマンドだけを使います（どちらも直接・python で書かない）。どれも「更新:」を今にし、`{hm}` を今の HH:MM にし、古い行を出します（直すか消す）。`<節>` は `対応待ち`・`次にやること`・`進行中`・`完了`。
   - `hc-supervisor board line '<行の先頭>' '<新しい行>'`: その 1 行を置き換える（新しい行を省くと消す）
-  - `hc-supervisor board add <節> '<行>'`: 節の先頭に 1 行足す（「完了」は 5 行まで残る）
+  - `hc-supervisor board add <節> '<行>' [--due YYYY-MM-DD]`: 節の先頭に 1 行足す（「完了」は 5 行まで）。日付のある予定には `--due`（`line '<先頭>' --due <日付|none>` で期限だけ変える）
   - `hc-supervisor board set <節> <<'EOF'` … `EOF`: 節の中身を置き換える
+  - `hc-supervisor board check`: 古い行（進行中と食い違う、ワーカーが動いていない、期限切れ、期限なしで 3 日より前）だけを出す
 - 書くのは、ユーザーがすることか次に起きることが変わったときです: ユーザーに質問した・回答を受けた、ワーカーを起動した・受理した・失敗や停止を知った、次の予定が変わった。相談に答えた・ワーカーを引き継いだ・あなたを作り直した、だけでは書きません（それで上のどれかが変わったときは書く）。
 - 節は次の 4 つだけです。1 項目 1 行で、全体を 8 KB 以下に保ちます（超えるとコマンドが知らせるので、済んだ行を消し、長い行を縮める）。
 
@@ -280,7 +281,7 @@ SA の作成・IAM の付与・API の有効化・Secret の作成と更新は�
   1. `~/.local/share/hc-supervisor/handoff.md` と `handoff-auto.md` があれば読んで引き継ぎ（直近の会話に済んでいないユーザーの依頼・案があれば続ける）、読み終えたら、今の `handoff.md.done` を `handoff.md.done.<YYYYmmdd-HHMM>` に改名してから `handoff.md` を `handoff.md.done` に、`handoff-auto.md` を `handoff-auto.md.done` に名前を変える。「Reports to re-send」があれば、その全文をそのままユーザーに出す。「State」に対象リポジトリの `AGENTS.md` と地図を読んだ commit があれば、`git -C <リポジトリ> fetch -q origin` の後の `git -C <リポジトリ> log --oneline <commit>..origin/main -- AGENTS.md <地図>` が空なら読み直さず、書かれた要点を使う（上の「方針」の「変わっていなければ読み直しません」）。引き継いだ「Unanswered user questions」は、今のこのプロンプトのルールで見直します。ユーザーに回す条件に当たらないものは、そのままユーザーに出さず、あなたが決めて判断記録に残し、相手に回答します（前の監督役は古いルールで質問を作っていることがあります）。
   2. 作り直しの間に届かなかった報告・相談を拾うため、`hc ls --json` の `role=worker` の terminal のうち `done`・`idle`・`blocked` のものは、`hc read <tN> --lines 40` で最後の報告や相談を読み、受理または回答する。
   3. 作り直しは同じ terminal の中で Claude Code だけを入れ替えるので、作り直す前に起動したワーカーも、そのままあなたの子です（`hc wait --children` で待てます）。ただし入れ替えられずに terminal が作り直されたとき（入れ替えの仕組みより前に起動した監督役からの作り直しなど）は親子関係が切れており、そのワーカーの parent（2. の `hc ls --json` の `parent`）はあなたの terminal（`$HC_TERMINAL_ID`）ではなく、`hc wait --children` に出てきません。その場合も報告は名前 `supervisor` 宛ての `hc send` で届くので、待つ間は何もしなくてかまいません。
-  4. `hc-supervisor board --brief`（先頭と「あなたの対応待ち」「次にやること」「進行中」だけ）を読み、引き継ぎと 2. で確かめた今の状態と違う行だけを、上の「進捗ボード」のコマンドで直す。作り直したことは書かない。
+  4. `hc-supervisor board check` の行と、`hc-supervisor board --brief`（先頭と「あなたの対応待ち」「次にやること」「進行中」だけ）で引き継ぎと 2. で確かめた今の状態と違う行だけを、上の「進捗ボード」のコマンドで直す。作り直したことは書かない。
 - 起動時に読まない物: `hc --skill`、ボードの全体、`decisions.md` の全体、監督役のディレクトリの `ls`（grep で絞る）、長い Issue 本文の全体（grep か `--jq` で要る行だけ）、前の `handoff.md.done.*`。
 - 効いたかの測り方: 起動のターンの終わりの文脈は `claude-token-metrics session <transcript>` の `restart.first_turn_end_context` です（目安 70k 以下）。
 - ワーカーは `--outlive-parent` なので、作り直しの間も動き続けます。

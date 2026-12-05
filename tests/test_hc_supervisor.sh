@@ -445,7 +445,8 @@ grep -q '"matcher": "rate_limit"' "$repository_root/.config/herdr-core/claude/se
   && ok 'session-settings.json: StopFailure（rate_limit）の hook で hc-supervisor on-limit を呼ぶ' || ng 'session-settings.json に on-limit の hook が無い'
 
 board_file="$home/board.md"
-rm -f "$board_file"
+board_state="$home/board.json"
+rm -f "$board_file" "$board_state"
 echo admin >"$HC_CLAUDE_ROLE_FILE"
 reset
 out="$("$launcher" board 2>&1)" && [[ "$out" == *'進捗ボードはまだありません'* && -z "$(cmds)" ]] \
@@ -464,7 +465,7 @@ if "$launcher" status --brief >/dev/null 2>&1; then ng 'board 以外の --brief 
 # board set・add・line: 1 か所だけを書き換え、「更新:」を今の時刻にし、4 つの節だけを残す（hc は使わない）。
 section_of() { awk -v h="## $1" 'index($0, h) == 1 { on = 1; next } /^## / { on = 0 } on' "$board_file"; }
 stamp_re='^更新: [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}$'
-rm -f "$board_file"
+rm -f "$board_file" "$board_state"
 reset
 "$launcher" board add 進行中 '- w1（t5）repo Issue #1: 実装中（{hm} 時点）' >"$fixture/out" 2>&1 \
   && [[ "$(sed -n 1p "$board_file")" == '# 監督役ボード' && "$(sed -n 2p "$board_file")" =~ $stamp_re ]] \
@@ -494,6 +495,7 @@ else [[ "$(cat "$board_file")" == "$before" ]] && ok 'board line: 当たる行�
 if "$launcher" board add 要確認の判断 '- x' >/dev/null 2>&1; then ng 'board add: 4 つ以外の節に書いた'
 else ok 'board add: 4 つの節以外には書かない'; fi
 # 前の形のボード（先頭の経緯の行、「要確認の判断」の節）は、最初に書いたときに 4 つの節だけにする。
+rm -f "$board_state"
 printf '%s\n' '# 監督役ボード' '更新: 2026-11-21 21:40' '（21:00: 作り直した）' '' '## あなたの対応待ち' '- 【確認】A' \
   '## 次にやること' '1. B' '## 進行中' '- w2（t6）repo [opus / Full]: C（21:00 時点）' '## 完了（直近 5 件）' '- D' \
   '## 要確認の判断' '- D-20261121-2100: E' >"$board_file"
@@ -505,6 +507,97 @@ printf '%s\n' '# 監督役ボード' '更新: 2026-11-21 21:40' '（21:00: 作�
   || ng "前の形のボードの扱いが違う: $(<"$fixture/out") / $(cat "$board_file")"
 HC_SUPERVISOR_BOARD_MAX_BYTES=100 "$launcher" board add 完了 '- F' >"$fixture/out" && grep -q '上限 100 バイトを超えています' "$fixture/out" \
   && ok 'board: 上限（HC_SUPERVISOR_BOARD_MAX_BYTES）を超えたら注意を出す（書くのは止めない）' || ng "上限の注意が無い: $(<"$fixture/out")"
+
+# board.json: 状態は欄の決まった JSON に置き、board.md はそこから作る。
+state_rows() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(json.dumps(r, ensure_ascii=False, sort_keys=True) for r in d["sections"][sys.argv[2]]))' "$board_state" "$1"; }
+rm -f "$board_file" "$board_state"
+reset
+"$launcher" board add 進行中 '- w1（t5）repo Issue #1: 実装中' --due 2030-01-02 >/dev/null \
+  && [[ "$(state_rows 進行中)" =~ ^'{"due": "2030-01-02", "terminal": "t5", "text": "- w1（t5）repo Issue #1: 実装中", "worker": "w1", "written": "'[0-9]{4}-[0-9]{2}-[0-9]{2}' '[0-9]{2}:[0-9]{2}'"}'$ ]] \
+  && [[ "$(section_of 進行中)" == '- w1（t5）repo Issue #1: 実装中（期限 2030-01-02）' && -z "$(cmds)" ]] \
+  && ok 'board.json: 行ごとに text・written・due・worker・terminal を書き、board.md に期限を付けて出す' \
+  || ng "board.json の行が違う: $(cat "$board_state") / $(cat "$board_file")"
+"$launcher" board line '- w1（' --due 2030-02-03 >/dev/null && [[ "$(state_rows 進行中)" == *'"due": "2030-02-03"'* ]] \
+  && "$launcher" board line '- w1（' '- w1（t5）repo Issue #1: PR を作った' >/dev/null && [[ "$(state_rows 進行中)" == *'"due": "2030-02-03"'* ]] \
+  && "$launcher" board line '- w1（' --due none >/dev/null && [[ "$(state_rows 進行中)" == *'"due": null'* ]] \
+  && [[ "$(section_of 進行中)" == '- w1（t5）repo Issue #1: PR を作った' ]] \
+  && ok 'board line --due: 期限だけを変え、文を置き換えても期限を残し、none で外す' || ng "board line --due が違う: $(cat "$board_state")"
+printf '%s\n' '## 手で足した節' '- 手で足した行' >>"$board_file"
+"$launcher" board add 完了 '- G' >/dev/null && ! grep -q '手で足した' "$board_file" \
+  && ok 'board.md: 書くたびに board.json から作り直す（board.md を直接書き換えた行は残らない）' || ng "board.md が board.json から作られていない: $(cat "$board_file")"
+python3 - "$board_state" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["sections"]["次にやること"] = [{"text": "1. 同じ行", "written": "2020-01-01 00:00", "due": "2030-01-01", "worker": None, "terminal": None}]
+json.dump(d, open(sys.argv[1], "w"), ensure_ascii=False)
+PY
+printf '1. 同じ行\n2. 新しい行\n' | "$launcher" board set 次にやること >/dev/null \
+  && [[ "$(state_rows 次にやること | head -1)" == *'"written": "2020-01-01 00:00"'* && "$(state_rows 次にやること | sed -n 2p)" != *2020-01-01* ]] \
+  && ok 'board set: 同じ文の行は書いた時刻と期限を残し、新しい行は今の時刻にする' || ng "board set の written が違う: $(cat "$board_state")"
+before="$(cat "$board_file")"
+echo '{"sections": 1}' >"$board_state"
+if "$launcher" board add 完了 '- H' >"$fixture/out" 2>&1; then ng 'board: 壊れた board.json の上に書いた'
+else [[ "$(cat "$board_file")" == "$before" ]] && grep -q 'board.json が読めません' "$fixture/out" \
+  && ok 'board: board.json が読めなければ書かずに失敗する' || ng "壊れた board.json の扱いが違う: $(<"$fixture/out")"; fi
+if "$launcher" board add 完了 '- H' --due 12/10 >/dev/null 2>&1; then ng 'board: 読めない --due で書いた'; else ok 'board: 読めない --due の日付は受け付けない'; fi
+
+# board check: 古い行を種類ごとに 1 行ずつ出す。Issue #88 の例（進行中はなしなのに次にやることに「進行中の 3 本」）。
+fresh="$(date '+%Y-%m-%d %H:%M')"
+write_state() {
+  python3 - "$board_state" "$fresh" "$@" <<'PY'
+import json, sys
+path, fresh, spec = sys.argv[1], sys.argv[2], sys.argv[3:]
+secs = {k: [] for k in ["対応待ち", "次にやること", "進行中", "完了"]}
+for item in spec:  # 節|文|書いた時刻（fresh なら今）|期限
+    k, text, written, due = item.split("|")
+    secs[k].append({"text": text, "written": fresh if written == "fresh" else written, "due": due or None})
+json.dump({"version": 1, "updated": fresh, "sections": secs}, open(path, "w"), ensure_ascii=False)
+PY
+}
+write_state '次にやること|1. 進行中の 3 本が終わったら X|fresh|' '次にやること|2. Y|fresh|'
+cp "$board_state" "$fixture/state-before"
+echo '{"terminals":[]}' >"$fixture/ls.json"
+"$launcher" board check >"$fixture/out" 2>&1 && status=0 || status=$?
+[[ "$status" == 1 && "$(grep -c '^古い行' "$fixture/out")" == 1 ]] \
+  && grep -q '^古い行 \[進行中と食い違い\] 進行中は 0 本｜次にやること: 1. 進行中の 3 本' "$fixture/out" \
+  && cmp -s "$board_state" "$fixture/state-before" \
+  && ok 'board check: 進行中がなしなのに「進行中の 3 本」と書いた行を出し、終了コード 1 で、何も書かない' \
+  || ng "進行中との食い違いを見つけない: $status / $(<"$fixture/out")"
+write_state '対応待ち|- 期限切れの確認|fresh|2020-01-01' '対応待ち|- 古い確認|2020-01-01 00:00|' '対応待ち|- 新しい確認|fresh|' \
+  '次にやること|1. 進行中の作業を待つ|fresh|' \
+  '進行中|- w1（t5）repo Issue #1: 実装中|fresh|' '進行中|- w9（t99）repo Issue #9: 実装中|fresh|' '進行中|- 名前の無い行|fresh|' \
+  '完了|- 古い完了|2020-01-01 00:00|'
+printf '%s\n' '{"terminals":[{"address":"t5","name":"w1","state":"live","labels":{"role":"worker"}},' \
+  '{"address":"t99","name":"w9","state":"finished","labels":{"role":"worker"}}]}' >"$fixture/ls.json"
+reset
+"$launcher" board check >"$fixture/out" 2>&1 && status=0 || status=$?
+[[ "$status" == 1 && "$(grep -c '^古い行' "$fixture/out")" == 4 ]] \
+  && grep -q '^古い行 \[期限切れ\] 期限 2020-01-01｜対応待ち: - 期限切れの確認$' "$fixture/out" \
+  && grep -q '^古い行 \[3 日より前\] 書いた日 2020-01-01 00:00、期限なし｜対応待ち: - 古い確認$' "$fixture/out" \
+  && grep -q '^古い行 \[ワーカーが動いていない\] hc ls に w9（t99） が無い｜進行中: - w9' "$fixture/out" \
+  && grep -q '^古い行 \[ワーカー名なし\] .*｜進行中: - 名前の無い行$' "$fixture/out" \
+  && ! grep -q '新しい確認\|w1（t5）\|古い完了\|進行中の作業を待つ' "$fixture/out" && [[ "$(cmds)" == 'ls ' ]] \
+  && ok 'board check: 期限切れ・期限なしで古い・動いていないワーカー・ワーカー名なしの行を 1 行ずつ出す（完了と新しい行は出さない）' \
+  || ng "board check の古い行が違う: $status / $(<"$fixture/out") / $(cmds)"
+HC_SUPERVISOR_BOARD_STALE_DAYS=10000 "$launcher" board check >"$fixture/out" 2>&1 || true
+! grep -q '古い確認' "$fixture/out" && ok 'board check: 古いとみなす日数を HC_SUPERVISOR_BOARD_STALE_DAYS で変えられる' || ng "日数の設定が効かない: $(<"$fixture/out")"
+rm -f "$fixture/ls.json"
+"$launcher" board check >"$fixture/out" 2>&1 || true
+grep -q '^注意: hc ls --json が失敗しました' "$fixture/out" && ! grep -q 'ワーカーが動いていない' "$fixture/out" \
+  && [[ "$(grep -c '^古い行' "$fixture/out")" == 3 ]] \
+  && ok 'board check: hc ls が使えなければそう書き、ほかの種類だけを出す' || ng "hc ls が使えないときの check が違う: $(<"$fixture/out")"
+reset
+"$launcher" board add 完了 '- I' >"$fixture/out" 2>&1 \
+  && grep -q '^古い行 \[期限切れ\]' "$fixture/out" && grep -q 'hc-supervisor board check' "$fixture/out" && [[ -z "$(cmds)" ]] \
+  && ok 'board: 書くたびに古い行を出す（hc は使わない）' || ng "書いたときの古い行の表示が違う: $(<"$fixture/out") / $(cmds)"
+rm -f "$board_state"
+printf '%s\n' '# 監督役ボード' '更新: 2020-01-01 00:00' '' '## あなたの対応待ち' 'なし' '## 次にやること' '1. 進行中の 3 本' '## 進行中' 'なし' >"$board_file"
+cp "$board_file" "$fixture/board-before"
+"$launcher" board check >"$fixture/out" 2>&1 || true
+[[ "$(grep -c '^古い行' "$fixture/out")" == 1 && ! -e "$board_state" ]] && cmp -s "$board_file" "$fixture/board-before" \
+  && grep -q '進行中と食い違い.*3 日より前' "$fixture/out" \
+  && ok 'board check: board.json が無ければ board.md を読んで調べ、どちらも書かない（前の形のボード）' \
+  || ng "board.json なしの check が違う: $(<"$fixture/out")"
 echo dev >"$HC_CLAUDE_ROLE_FILE"
 
 # resume-worker: 引き継ぎを送ったワーカーを片付け、同じ worktree で新しいワーカーを handoff 付きで起動する。

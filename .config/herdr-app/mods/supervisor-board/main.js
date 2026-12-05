@@ -1,6 +1,7 @@
 // 監督役ボード: Herdr app の Changes パネルの代わりに、監督役の進捗ファイルと、
 // いま人の対応を待っているセッションを 1 か所に出す。
-// 進捗ファイル（~/.local/share/hc-supervisor/board.md）は監督役だけが書く。書き方は
+// 進捗ファイル（~/.local/share/hc-supervisor/board.md）は監督役だけが hc-supervisor board で書く
+// （状態は同じフォルダの board.json にあり、board.md はそこから作られる。ここは board.md だけを読む）。書き方は
 // dotfiles の .config/herdr-core/claude/supervisor-prompt.md の「ボード」、全体像は
 // docs/herdr-core-orchestration.md。dotfiles で管理しているので、直すときは dotfiles 側を編集する。
 import { View, div } from "gpui-kit";

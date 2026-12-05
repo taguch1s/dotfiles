@@ -13,7 +13,8 @@ usage() {
 Usage: hc-supervisor [start] [--cwd DIR] [--model fable|opus]
        hc-supervisor restart [--cwd DIR] [--model fable|opus]
        hc-supervisor status | stop | board [--brief]
-       hc-supervisor board set SECTION < LINES | board add SECTION LINE | board line PREFIX [LINE]
+       hc-supervisor board set SECTION < LINES | board add SECTION LINE [--due DATE]
+       hc-supervisor board line PREFIX [LINE] [--due DATE] | board check
        hc-supervisor check-handoff [PATH]
        hc-supervisor capacity [--json]
        hc-supervisor resume-worker --from WORKER --cwd WORKTREE --handoff PATH [--name NAME] [--model opus|sonnet] REQUEST
@@ -47,10 +48,16 @@ board    監督役の進捗ボード（~/.local/share/hc-supervisor/board.md）�
          set・add・line は監督役が 1 か所だけを書き換える物。SECTION は節の名前（の一部。対応待ち・
          次にやること・進行中・完了）。
          set は節の中身を標準入力の行で置き換え、add は節の先頭に 1 行足し（「完了」は 5 行まで残す）、
-         line は PREFIX で始まる 1 行を LINE に置き換える（LINE が無ければ消す。当たる行が 0 か 2 行以上なら
-         書き換えずに終了コード 1）。どれも「更新:」を今の時刻にし、行の中の {hm} を今の HH:MM にする。
-         ボードが無ければ 4 つの節のひな形から作り、4 つの節の外の行・節は外す。上限
-         （HC_SUPERVISOR_BOARD_MAX_BYTES、既定 8192 バイト）を超えたら注意を出す。
+         line は PREFIX で始まる 1 行を LINE に置き換える（LINE も --due も無ければ消す。--due だけなら期限だけを
+         変える。当たる行が 0 か 2 行以上なら書き換えずに終了コード 1）。--due は行の期限（YYYY-MM-DD、none で外す）。
+         どれも「更新:」を今の時刻にし、行の中の {hm} を今の HH:MM にする。
+         状態は board.json（行ごとに text・written・due・worker・terminal）に置き、書くたびに board.md をそこから
+         作り直す（board.md を直接書き換えても、次に書くときに board.json の内容に戻る）。board.json が無ければ
+         board.md の 4 つの節から作り（書いた時刻は board.md の「更新:」）、4 つの節の外の行・節は外す。上限
+         （HC_SUPERVISOR_BOARD_MAX_BYTES、既定 8192 バイト）を超えたら注意を出し、古い行を 1 行ずつ出す。
+         check は古い行を 1 行ずつ理由付きで出す（書かない。古い行があれば終了コード 1）: 進行中の本数と
+         食い違う行、ワーカー名の無い進行中の行、hc ls に動いていないワーカーの進行中の行、期限を過ぎた行、
+         期限が無く HC_SUPERVISOR_BOARD_STALE_DAYS（既定 3）日より前に書いた行（完了の節は見ない）。
 check-handoff
          監督役の引き継ぎ（既定 ~/.local/share/hc-supervisor/handoff.md）が、ひな形の題・見出し・順番を守り、
          上限（HC_SUPERVISOR_HANDOFF_MAX_BYTES、既定 6144 バイト）以下で、スクリプトが書く物（## Workers）を
@@ -676,63 +683,188 @@ resume_worker() {
 }
 
 # 進捗ボードの 1 か所だけを書き換える（監督役が python で毎回ファイル全体を読み書きしないため）。
-# set <節>（標準入力で節の中身を置き換える）・add <節> <行>（節の先頭に足す）・line <先頭> [<行>]
-# （<先頭> で始まる 1 行を置き換える。<行> が無ければ消す）。どれも「更新:」を今の時刻にし、行の中の
-# {hm} を今の HH:MM にする。「完了」の節は 5 行まで残す。4 つの節の外の行（前の形の先頭の経緯の行や
-# 「要確認の判断」の節）は外す。書いた後のバイト数を出し、上限を超えたら注意を出す。
+# 状態は board.json（欄の決まったファイル。このコマンドだけが書く）に置き、書くたびに board.md（ユーザーと
+# Herdr app が読む物）をそこから作り直す。board.json が無ければ board.md の 4 つの節から作る（前の形からの移行）。
+# set <節>（標準入力で節の中身を置き換える）・add <節> <行> [--due 日付]（節の先頭に足す）・
+# line <先頭> [<行>] [--due 日付]（<先頭> で始まる 1 行を置き換える。<行> も --due も無ければ消す）・
+# check（古い行を 1 行ずつ出す。書かない）。書くときは「更新:」を今の時刻にし、行の中の {hm} を今の HH:MM にする。
+# 「完了」の節は 5 行まで残す。4 つの節の外の行は外す。書いた後のバイト数と古い行を出し、上限を超えたら注意を出す。
 board_edit() {
   local action="${1:-}"
   case "$action" in
-    set) (($# == 2)) || { usage >&2; exit 2; } ;;
-    add) (($# == 3)) || { usage >&2; exit 2; } ;;
-    line) (($# == 2 || $# == 3)) || { usage >&2; exit 2; } ;;
+    set|add|line|check) ;;
     *) usage >&2; exit 2 ;;
   esac
-  local stdin_file=""
+  local stdin_file="" ls_json="" ls_error=""
   if [[ "$action" == set ]]; then
     stdin_file="$(mktemp)"
     cat >"$stdin_file"
   fi
-  mkdir -p "$(dirname "$board")"
+  if [[ "$action" == check ]]; then
+    # ワーカーが動いているかは check のときだけ hc ls で確かめる（書き換えは hc を使わない。admin でも使える）。
+    if ! command -v hc >/dev/null 2>&1; then
+      ls_error='hc が PATH にありません'
+    elif ! ls_json="$(hc ls --json 2>/dev/null)"; then
+      ls_error='hc ls --json が失敗しました'
+      ls_json=""
+    fi
+  else
+    mkdir -p "$(dirname "$board")"
+  fi
   local status=0
-  HC_BOARD="$board" HC_BOARD_STDIN="$stdin_file" HC_BOARD_MAX="$board_max_bytes" python3 - "$@" <<'PY' || status=$?
-import datetime, os, sys
+  HC_BOARD="$board" HC_BOARD_STATE="$board_state" HC_BOARD_STDIN="$stdin_file" HC_BOARD_MAX="$board_max_bytes" \
+    HC_BOARD_LS="$ls_json" HC_BOARD_LS_ERROR="$ls_error" python3 - "$@" <<'PY' || status=$?
+import datetime, json, os, re, sys
 
-path, limit = os.environ["HC_BOARD"], int(os.environ["HC_BOARD_MAX"])
-action, args = sys.argv[1], sys.argv[2:]
-now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+env = os.environ
+path, state_path, limit = env["HC_BOARD"], env["HC_BOARD_STATE"], int(env["HC_BOARD_MAX"])
+clock = datetime.datetime.now()
+now = clock.strftime("%Y-%m-%d %H:%M")
 fill = lambda s: s.replace("{hm}", now[-5:])
 # ボードの節（順番もこのとおり）。ほかの節と、題・「更新:」以外の先頭の行は書くときに外す（ボードは記録ではない）。
 names = ["あなたの対応待ち", "次にやること", "進行中", "完了（直近 5 件）"]
 keys = ["対応待ち", "次にやること", "進行中", "完了"]
+# 行の先頭の「<名前>（tN）」。進行中の行のワーカーを board.json の worker・terminal に入れる。
+worker_re = re.compile(r"^\s*(?:[-*]|\d+\.)?\s*([^\s（(]+?)\s*[（(](t[0-9a-z]+)[）)]")
 
 
-def fail(msg):
+def fail(msg, code=1):
     print(f"hc-supervisor: {msg}", file=sys.stderr)
-    sys.exit(1)
+    sys.exit(code)
+
+
+def stale_days():
+    raw = env.get("HC_SUPERVISOR_BOARD_STALE_DAYS", "")
+    try:
+        return max(0, int(raw)) if raw else 3
+    except ValueError:
+        return 3
+
+
+# 引数: --due は add・line にだけ付く。残りの数は節ごとに決まっている。
+action, rest, due = sys.argv[1], [], None
+argv = sys.argv[2:]
+i = 0
+while i < len(argv):
+    if argv[i] == "--due" and action in ("add", "line"):
+        if i + 1 >= len(argv):
+            fail("--due に日付（YYYY-MM-DD、外すなら none）を指定してください。", 2)
+        due = argv[i + 1]
+        i += 2
+    else:
+        rest.append(argv[i])
+        i += 1
+counts = {"set": (1, 1), "add": (2, 2), "line": (1, 2), "check": (0, 0)}[action]
+if not counts[0] <= len(rest) <= counts[1]:
+    fail("引数の数が違います（hc-supervisor --help を見てください）。書き換えていません。", 2)
+if due is not None and due != "none":
+    try:
+        datetime.date.fromisoformat(due)
+    except ValueError:
+        fail(f"--due の日付が読めません: {due}（YYYY-MM-DD か none）。書き換えていません。", 2)
+
+
+def row(text, written=None, due=None):
+    m = worker_re.match(text)
+    return {"text": text, "written": written or now, "due": due,
+            "worker": m.group(1) if m else None, "terminal": m.group(2) if m else None}
 
 
 def clean(rows, key):
     # 空行と「なし」を除く。完了は 5 行まで。
-    rows = [r for r in rows if r.strip() and r.strip() != "なし"]
+    rows = [r for r in rows if r["text"].strip() and r["text"].strip() != "なし"]
     return rows[:5] if key == "完了" else rows
 
 
-body = {k: [] for k in keys}
-dropped = 0
-cur = None
-try:
-    text = open(path, encoding="utf-8").read()
-except FileNotFoundError:
-    text = ""
-for line in text.split("\n"):
-    if line.startswith("## "):
-        cur = next((k for k in keys if k in line), None)
-        dropped += cur is None
-    elif cur:
-        body[cur].append(line)
-    elif line.strip() and not line.startswith("# ") and not line.startswith("更新:"):
-        dropped += 1
+def load():
+    # board.json を読む。無ければ board.md の 4 つの節から作る（書いた時刻は board.md の「更新:」）。
+    if os.path.exists(state_path):
+        try:
+            data = json.load(open(state_path, encoding="utf-8"))
+            secs = data["sections"]
+            for k in keys:
+                if not all(isinstance(r, dict) and isinstance(r.get("text"), str) for r in secs[k]):
+                    raise ValueError(f"節「{k}」の行の形が違います")
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            fail(f"{state_path} が読めません（{e}）。書き換えていません。直すか消してください"
+                 "（消すと board.md から作り直します）。", 2)
+        return secs, 0
+    try:
+        text = open(path, encoding="utf-8").read()
+    except FileNotFoundError:
+        text = ""
+    m = re.search(r"^更新: (\d{4}-\d{2}-\d{2} \d{2}:\d{2})$", text, re.M)
+    written = m.group(1) if m else now
+    secs, dropped, cur = {k: [] for k in keys}, 0, None
+    for line in text.split("\n"):
+        if line.startswith("## "):
+            cur = next((k for k in keys if k in line), None)
+            dropped += cur is None
+        elif cur:
+            secs[cur].append(row(line, written))
+        elif line.strip() and not line.startswith("# ") and not line.startswith("更新:"):
+            dropped += 1
+    return {k: clean(v, k) for k, v in secs.items()}, dropped
+
+
+def stale(secs, live):
+    # 古い行を (節, 理由, 行) で返す。live は動いている terminal の名前と tN の集合（None なら確かめない）。
+    out, today, days = [], clock.date(), stale_days()
+    running = secs["進行中"]
+    for k in keys[:3]:
+        for r in secs[k]:
+            why = []
+            if k != "進行中":
+                m = re.search(r"進行中の\s*(\d+)\s*本", r["text"])
+                if m and int(m.group(1)) != len(running):
+                    why.append(f"[進行中と食い違い] 進行中は {len(running)} 本")
+                elif not running and "進行中" in r["text"]:
+                    why.append("[進行中と食い違い] 進行中はなし")
+            elif not (m := worker_re.match(r["text"])):
+                why.append("[ワーカー名なし] 行の先頭に <名前>（tN） が無い")
+            elif live is not None and m.group(1) not in live and m.group(2) not in live:
+                why.append(f"[ワーカーが動いていない] hc ls に {m.group(1)}（{m.group(2)}） が無い")
+            if r.get("due"):
+                try:
+                    if datetime.date.fromisoformat(r["due"]) < today:
+                        why.append(f"[期限切れ] 期限 {r['due']}")
+                except ValueError:
+                    why.append(f"[期限切れ] 期限が読めない: {r['due']}")
+            else:
+                try:
+                    age = clock - datetime.datetime.strptime(r.get("written") or "", "%Y-%m-%d %H:%M")
+                except ValueError:
+                    age = None
+                if age is None or age > datetime.timedelta(days=days):
+                    why.append(f"[{days} 日より前] 書いた日 {r.get('written') or '不明'}、期限なし")
+            if why:
+                out.append(f"古い行 {' '.join(why)}｜{k}: {r['text'][:80]}")
+    return out
+
+
+secs, dropped = load()
+
+if action == "check":
+    if not os.path.exists(state_path) and not os.path.exists(path):
+        print(f"進捗ボードはまだありません（監督役が {path} に書きます）")
+        sys.exit(0)
+    live = None
+    if env.get("HC_BOARD_LS_ERROR"):
+        print(f"注意: {env['HC_BOARD_LS_ERROR']}。ワーカーが動いているかは確かめていません")
+    else:
+        try:
+            data = json.loads(env.get("HC_BOARD_LS", ""))
+            if isinstance(data, dict):
+                data = data.get("terminals", data.get("items"))
+            if not isinstance(data, list):
+                raise ValueError
+            live = {t.get(f) for t in data if isinstance(t, dict) and t.get("state", "live") != "finished"
+                    for f in ("name", "address")} - {None}
+        except ValueError:
+            print("注意: hc ls --json の形が想定と違います。ワーカーが動いているかは確かめていません")
+    lines = stale(secs, live)
+    print("\n".join(lines) if lines else "古い行はありません")
+    sys.exit(1 if lines else 0)
 
 
 def pick(arg):
@@ -740,33 +872,57 @@ def pick(arg):
     return key or fail(f"節「{arg}」はありません（{'・'.join(names)} のどれか）。書き換えていません。")
 
 
+new_due = None if due == "none" else due
 if action == "set":
-    key = pick(args[0])
-    body[key] = [fill(l) for l in open(os.environ["HC_BOARD_STDIN"], encoding="utf-8").read().split("\n")]
+    key = pick(rest[0])
+    old = {r["text"]: r for r in secs[key]}
+    texts = [fill(l) for l in open(env["HC_BOARD_STDIN"], encoding="utf-8").read().split("\n")]
+    # 同じ文の行は、書いた時刻と期限をそのまま残す。
+    secs[key] = clean([old.get(t) or row(t) for t in texts], key)
 elif action == "add":
-    key = pick(args[0])
-    body[key] = [fill(args[1])] + clean(body[key], key)
+    key = pick(rest[0])
+    secs[key] = clean([row(fill(rest[1]), due=new_due)] + secs[key], key)
 else:
-    hits = [(k, i) for k in keys for i, l in enumerate(body[k]) if args[0] and l.startswith(args[0])]
+    hits = [(k, i) for k in keys for i, r in enumerate(secs[k]) if rest[0] and r["text"].startswith(rest[0])]
     if not hits:
-        fail(f"「{args[0]}」で始まる行がボードの節にありません。書き換えていません。")
+        fail(f"「{rest[0]}」で始まる行がボードの節にありません。書き換えていません。")
     if len(hits) > 1:
-        fail(f"「{args[0]}」で始まる行が {len(hits)} 行あります。先頭を長くしてください。書き換えていません。")
+        fail(f"「{rest[0]}」で始まる行が {len(hits)} 行あります。先頭を長くしてください。書き換えていません。")
     k, i = hits[0]
-    body[k][i:i + 1] = [fill(args[1])] if len(args) > 1 and args[1] else []
+    old = secs[k][i]
+    if len(rest) > 1 and rest[1]:
+        secs[k][i:i + 1] = [row(fill(rest[1]), due=old.get("due") if due is None else new_due)]
+    elif due is not None:
+        # 文はそのままで期限だけを変える（書いた時刻も変えない）。
+        old["due"] = new_due
+    else:
+        del secs[k][i]
+    secs[k] = clean(secs[k], k)
+
+
+def write(target, text):
+    tmp = target + ".tmp"
+    open(tmp, "w", encoding="utf-8").write(text)
+    os.replace(tmp, target)
+
+
+write(state_path, json.dumps({"version": 1, "updated": now, "sections": secs}, ensure_ascii=False, indent=1) + "\n")
 out = ["# 監督役ボード", "更新: " + now, ""]
 for k, n in zip(keys, names):
-    out += ["## " + n] + (clean(body[k], k) or ["なし"])
+    out += ["## " + n] + ([r["text"] + (f"（期限 {r['due']}）" if r.get("due") else "") for r in secs[k]] or ["なし"])
 text = "\n".join(out) + "\n"
-tmp = path + ".tmp"
-open(tmp, "w", encoding="utf-8").write(text)
-os.replace(tmp, path)
+write(path, text)
 size = len(text.encode("utf-8"))
 print(f"ボードを書きました（{now}、{size} バイト）")
 if dropped:
     print(f"4 つの節の外にあった {dropped} 行・節を外しました（経緯は decisions.md と監督役の会話に残っています）")
 if size > limit:
     print(f"注意: ボードが上限 {limit} バイトを超えています。済んだ行を消し、長い行を 1 行に縮めてください")
+# 書くたびに古い行を出す（ワーカーが動いているかは hc を使わないので、board check で確かめる）。
+lines = stale(secs, None)
+if lines:
+    print("\n".join(lines))
+    print("上の行を直すか消してください（board line）。ワーカーが動いているかも含めた一覧は hc-supervisor board check")
 PY
   [[ -z "$stdin_file" ]] || rm -f "$stdin_file"
   return "$status"
@@ -945,6 +1101,8 @@ handoff="$state_dir/handoff.md"
 # 作り直しのときにこのスクリプトが書く引き継ぎ（write_handoff_auto）。
 handoff_auto="$state_dir/handoff-auto.md"
 board="$state_dir/board.md"
+# ボードの状態（欄の決まった JSON。board の書き換えコマンドだけが書き、board.md はここから作る）。
+board_state="$state_dir/board.json"
 # ボードの上限。4 つの節に今の状態だけを書けば収まる大きさ（記録ではないので、超えたら古い行を消す）。
 board_max_bytes="${HC_SUPERVISOR_BOARD_MAX_BYTES:-8192}"
 restart_log="$state_dir/restart.log"
