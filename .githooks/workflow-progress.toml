@@ -105,3 +105,7 @@ reason = "Issue の無い小さな直し"
 [[issue_branch]]
 branch = "docs/issue-71-fetch-deploy-from-dev"
 handoff = "issue-71-fetch-deploy-from-dev.md"
+
+[[issue_branch]]
+branch = "feature/issue-88-reply-no-records"
+handoff = "issue-88-reply-no-records.md"
