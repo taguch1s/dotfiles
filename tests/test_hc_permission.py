@@ -3,13 +3,54 @@
 import importlib.machinery
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / ".local" / "bin" / "hc-permission"
+
+# 偽の hc（socket を使わない）。hc get <名前> --json だけに答え、呼ばれた引数を記録する。
+# 本物の hc の session に問い合わせないよう、PATH の先頭に置く（テストの子プロセスにも効く）。
+FAKE_DIR = tempfile.mkdtemp(prefix="hc-permission-test-")
+FAKE_LOG = Path(FAKE_DIR) / "calls.log"
+FAKE_HC = f"""#!{sys.executable}
+import json, sys, time
+with open({str(FAKE_LOG)!r}, "a") as f:
+    f.write(" ".join(sys.argv[1:]) + "\\n")
+if sys.argv[1:2] != ["get"] or sys.argv[3:] != ["--json"]:
+    sys.exit(2)
+shell = {{"status": None, "foreground": {{"argv": ["/usr/bin/zsh"]}}, "argv": ["sh", "-c", "hc-claude x"]}}
+targets = {{
+    "bare": shell,
+    "t9": shell,
+    "login": {{"status": None, "foreground": {{"argv": ["-bash"]}}}},
+    "wrapped": {{"terminal": shell}},
+    "toplevel-argv": {{"status": None, "foreground": None, "argv": ["bash"]}},
+    "supervisor": {{"status": {{"app": "claude-code", "state": "working"}}, "foreground": {{"argv": ["zsh"]}}}},
+    "agent": {{"status": {{"app": "claude-code", "state": "idle"}}, "foreground": {{"argv": ["sh", "-c", "hc-claude w"]}}}},
+    "booting": {{"status": None, "foreground": {{"argv": ["bash", "/home/x/.local/bin/hc-claude", "w"]}}}},
+    "program": {{"status": None, "foreground": {{"argv": ["sleep", "100"]}}}},
+    "shell-args": {{"status": None, "foreground": {{"argv": ["zsh", "-c", "x"]}}}},
+}}
+name = sys.argv[2]
+if name == "slow":
+    time.sleep(30)
+if name == "garbage":
+    print("not json")
+    sys.exit(0)
+if name not in targets:
+    print(json.dumps({{"error": {{"kind": "not_found"}}}}))
+    sys.exit(3)
+print(json.dumps(targets[name]))
+"""
+(Path(FAKE_DIR) / "hc").write_text(FAKE_HC)
+(Path(FAKE_DIR) / "hc").chmod(0o755)
+os.environ["PATH"] = FAKE_DIR + os.pathsep + os.environ.get("PATH", "")
 LOADER = importlib.machinery.SourceFileLoader("hc_permission", str(SCRIPT))
 SPEC = importlib.util.spec_from_loader("hc_permission", LOADER)
 GUARD = importlib.util.module_from_spec(SPEC)
@@ -48,6 +89,16 @@ DENIED = [
     "uv publish",
     "rm -rf ~",
     "rm -rf $HOME",
+    # 引用符付きのホーム（シェルが展開するので、引用符なしと同じ）。
+    'rm -rf "$HOME"',
+    'rm -rf "$HOME/"',
+    'rm -rf "$HOME"/',
+    'rm -rf "${HOME}"',
+    'rm -rf "${HOME}/"',
+    'rm -fr "${HOME}"/',
+    'rm -r -f "$HOME" && echo done',
+    'rm --recursive --force "$HOME"',
+    'cd /tmp; rm -rf "$HOME"',
     "rm -rf /",
     "rm -rf .",
     "rm -rf *",
@@ -141,10 +192,47 @@ FALSE_POSITIVES = [
     "echo '再起動: reboot'",
 ]
 
-# 意図して広げた例外: hc send の文面は、相手がシェルの terminal なら実行されるが、照合しない。
-# hc の terminal は慣習としてエージェントを動かすため（閉じるには、相手がエージェントのときだけ外す必要がある）。
-KNOWN_WIDENING = [
+# hc send の文面は照合しないが、送り先がシェルだけの terminal（エージェントの状態が無く、前面が引数なしの
+# シェル）なら、文面にかかわらず送ること自体を止める（文面がコマンドとして実行されるため）。
+SEND_TO_BARE_SHELL = [
     "hc send t9 'sudo halt'",
+    'hc send bare "【完了】w5: done"',
+    "hc send bare ok",
+    "hc send --wait bare 'x y'",
+    "hc send --if idle bare 'x y'",
+    "hc send --timeout=30 --wait bare 'x y'",
+    "hc send --timeout 30 bare 'x y'",
+    "hc send 'bare' 'x y'",
+    "hc send login 'x y'",
+    "hc send wrapped 'x y'",
+    "hc send toplevel-argv 'x y'",
+    "git status && hc send bare 'x y'",
+    "hc send agent 'a'; hc send bare 'b'",
+    # 文字列全体で照合する形（文面にコマンド置換がある、パスで呼ぶ）でも止める。
+    'hc send bare "x $(date)"',
+    "/home/x/.local/bin/hc send bare 'x y'",
+    "hc --json send bare 'x y'",  # hc の全体のオプション
+    "hc send bare -- 'x y'",
+    "hc send -- bare 'x y'",
+    "(hc send bare 'x y')",
+    "echo 'hc send bare x' | sh",  # 文面がシェルに渡る（文字列全体で照合する）
+    "python3 x.py; hc send bare 'x y'",
+]
+
+# 送り先がシェルだけと確かでなければ、今までどおり（文面は照合しない）。
+SEND_ALLOWED = [
+    "hc send supervisor 'sudo halt'",  # エージェントの状態がある（前面が zsh でも）
+    "hc send agent 'git push -f'",
+    "hc send booting 'x y'",  # 状態は無いが、シェルだけではない（起動の途中）
+    "hc send program 'x y'",
+    "hc send shell-args 'x y'",
+    "hc send missing 'x y'",  # 調べられない
+    "hc send garbage 'x y'",
+    "hc send $T 'x y'",  # 送り先が実行時に決まる
+    "echo 'hc send bare x'",  # 文面の中の hc send
+    "grep -n 'hc send bare' f",
+    "hc get bare --json",
+    "hc read bare",
 ]
 
 ALLOWED = [
@@ -169,11 +257,17 @@ ALLOWED = [
     "printenv PATH",
     "cat .env.example",
     "pseudo-command --suite",
-    # 今は止めない（未 commit の変更や引用符付きのホームを消すが、止めるかはユーザーの判断待ち）。
+    # 止めない（ユーザーの判断、2026-12-06）。
     "git restore .",
     "git checkout -- .",
     "git worktree remove --force /x",
-    'rm -rf "$HOME"',
+    # 引用符の中のチルダ・'$HOME' はシェルが展開しない（その名前のファイルを消すだけ）。
+    "rm -rf '~'",
+    'rm -rf "~"',
+    "rm -rf '$HOME'",
+    'rm -rf "$HOME/build"',
+    'rm -rf "${HOME}/.cache/x"',
+    'rm -rf "$HOMEDIR"',
 ]
 
 
@@ -199,11 +293,39 @@ class RuleTest(unittest.TestCase):
                 self.assertTrue(raw_match(command))  # 文字列全体で照合すると止まる
                 self.assertIsNone(GUARD.deny_reason(command))
 
-    def test_known_widening(self):
-        for command in KNOWN_WIDENING:
+    def test_send_to_bare_shell_denied(self):
+        for command in SEND_TO_BARE_SHELL:
             with self.subTest(command=command):
-                self.assertTrue(raw_match(command))
+                reason = GUARD.deny_reason(command)
+                self.assertIsNotNone(reason)
+                self.assertIn("シェル", reason)
+
+    def test_send_otherwise_unchanged(self):
+        for command in SEND_ALLOWED:
+            with self.subTest(command=command):
                 self.assertIsNone(GUARD.deny_reason(command))
+
+    def test_lookup_only_for_hc_send(self):
+        FAKE_LOG.write_text("")
+        others = [c for c in ALLOWED + DENIED + FALSE_POSITIVES if "hc send" not in c]
+        for command in others + ["hc get bare --json", "echo 'hc send bare x'", "grep 'hc send t9' f"]:
+            GUARD.deny_reason(command)
+        self.assertEqual(FAKE_LOG.read_text(), "")
+        GUARD.deny_reason("hc send --wait agent 'x'")
+        self.assertEqual(FAKE_LOG.read_text(), "get agent --json\n")
+
+    def test_lookup_timeout(self):
+        start = time.monotonic()
+        self.assertIsNone(GUARD.deny_reason("hc send slow 'x y'"))
+        self.assertLess(time.monotonic() - start, GUARD.LOOKUP_TIMEOUT + 2)
+
+    def test_hc_not_found(self):
+        path = os.environ["PATH"]
+        os.environ["PATH"] = "/nonexistent"
+        try:
+            self.assertIsNone(GUARD.deny_reason("hc send bare 'x y'"))
+        finally:
+            os.environ["PATH"] = path
 
     def test_unparsable_text_is_checked_whole(self):
         for command in ("echo 'sudo halt", 'hc send x "sudo halt', "cat <<\nsudo halt"):
@@ -229,6 +351,25 @@ class HookTest(unittest.TestCase):
         self.assertEqual(output["hookEventName"], "PreToolUse")
         self.assertEqual(output["permissionDecision"], "deny")
         self.assertIn("force push", output["permissionDecisionReason"])
+
+    def test_deny_send_to_bare_shell(self):
+        payload = {"tool_name": "Bash", "tool_input": {"command": "hc send bare '【完了】done'"}}
+        result = self.run_hook("hook", stdin=json.dumps(payload))
+        self.assertEqual(result.returncode, 0)
+        output = json.loads(result.stdout)["hookSpecificOutput"]
+        self.assertEqual(output["permissionDecision"], "deny")
+        reason = output["permissionDecisionReason"]
+        self.assertIn("bare", reason)
+        self.assertIn("コマンドとして実行", reason)
+        self.assertIn("最後の発言として画面に書き", reason)  # worker-prompt.md の決まりと同じ
+        self.assertNotIn("hc send supervisor）に判断を依頼", reason)
+
+    def test_no_decision_for_send_to_agent(self):
+        for target in ("supervisor", "booting", "missing"):
+            with self.subTest(target=target):
+                payload = {"tool_name": "Bash", "tool_input": {"command": f"hc send {target} 'sudo halt'"}}
+                result = self.run_hook("hook", stdin=json.dumps(payload))
+                self.assertEqual((result.returncode, result.stdout), (0, ""))
 
     def test_no_decision_for_harmless_command(self):
         payload = {"tool_name": "Bash", "tool_input": {"command": "git status"}}

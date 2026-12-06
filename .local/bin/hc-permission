@@ -18,8 +18,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import shlex
+import signal
+import subprocess
 import sys
+import time
 
 _SEG = r"[^;&|\n]*"  # 同じ単純コマンドの中だけを見る
 _START = r"(^|[\s;&|(`])"  # コマンドの先頭
@@ -55,7 +60,9 @@ DENY_RULES: list[tuple[str, str]] = [
     (r"\b(npm|pnpm|yarn|bun)\s+publish\b|\bcargo\s+publish\b|\btwine\s+upload\b|\buv\s+publish\b|\bdocker\s+push\b",
      "パッケージ・イメージの公開"),
     # ファイルシステムとシステム。
-    (rf"\brm\b{_SEG}\s(/|/\*|~|~/|~/\*|\$HOME|\$HOME/|\$\{{HOME\}}|\.\.?/?|\*)(?=\s|$|;|&|\|)",
+    # 引用符付きの "$HOME"・"${HOME}" もシェルが展開する（引用符の中の ~ や '$HOME' は展開されないので止めない）。
+    (rf"\brm\b{_SEG}\s(/|/\*|~|~/|~/\*|\$HOME|\$HOME/|\$\{{HOME\}}|\"\$(HOME|\{{HOME\}})/?\"/?|\.\.?/?|\*)"
+     r"(?=\s|$|;|&|\|)",
      "ルート・ホーム・カレントディレクトリ全体の削除"),
     (r"\b(curl|wget)\b[^;&\n]*\|\s*(sudo\s+)?(ba|z|da)?sh\b", "ダウンロードしたスクリプトの実行"),
     (rf"{_START}(mkfs(\.\w+)?|shutdown|reboot|poweroff|halt|fdisk|parted)\b", "システム操作"),
@@ -89,8 +96,8 @@ _GIT_EXEC_OPTIONS = ("--upload-pack", "--receive-pack", "--exec")
 # rg のうち、渡したプログラムを実行するオプション（rg --help の COMMAND を取るもの）。
 _RG_EXEC_OPTIONS = ("--pre", "--hostname-bin")
 _GH_SUBCOMMANDS = frozenset({"api", "auth", "issue", "label", "pr", "release", "repo", "run", "search"})
-# hc send の文面は、相手がシェルの terminal なら実行される。相手は慣習としてエージェントなので
-# 外す（意図して広げた例外。テストにも記録してある）。run・keys・exec などは文字を実行に回すので外さない。
+# hc send の文面は、相手がシェルの terminal なら実行される。文面は外し、代わりに送り先を調べて、
+# シェルだけの terminal への送信そのものを止める（send_deny_reason）。run・keys・exec などは文字を実行に回すので外さない。
 _HC_SUBCOMMANDS = frozenset({"send", "ls", "get", "read", "kill", "rm", "label", "wait", "interrupt"})
 _KEYWORDS = frozenset({"{", "}", "!", "if", "then", "else", "elif", "fi", "do", "done", "while", "until",
                        "time", "[[", "]]"})
@@ -342,8 +349,10 @@ class _DataSpans:
                 raise _KeepAll
             return quoted
         if name == "hc" and args and args[0] in _HC_SUBCOMMANDS:
-            if args[0] == "send" and len(args) > 1:
-                return quoted + [(words[k + 2][1], words[-1][2])]
+            target = _send_target_index(args[1:]) if args[0] == "send" else None
+            # 送り先より後ろ（文面）を外す。送り先は残し、send_targets が読む。
+            if target is not None and k + 3 + target < len(words):
+                return quoted + [(words[k + 3 + target][1], words[-1][2])]
             return quoted
         raise _KeepAll
 
@@ -368,12 +377,128 @@ def checked_text(command: str) -> str:
     return "".join(out)
 
 
-def deny_reason(command: str) -> str | None:
+# --- hc send の送り先 ------------------------------------------------------------------
+#
+# 送り先が「シェルだけの terminal」（エージェントの状態が無く、前面が引数なしのシェル。Claude Code が
+# 終わった --keep の terminal）なら、送った文面はシェルがコマンドとして実行する。文面にかかわらず止める。
+# 判定は hc-supervisor の bare_shell と同じ。調べられない（hc が無い、失敗、時間切れ、読めない）ときと、
+# それ以外の状態の無い terminal（起動の途中など）は今までどおり通す。
+
+LOOKUP_TIMEOUT = 2.0  # hc get 全体の秒数（hook を止めない）
+_SHELLS = frozenset({"sh", "bash", "zsh", "fish", "dash", "ksh", "nu"})
+_SEND_VALUE_OPTIONS = ("--if", "--timeout")
+# 文字列全体で照合する形では、引用符の中（sh -c 'hc send …' など）も読む。
+_SEND = re.compile(r"(?<![^\s;&|(`'\"])(?:[^\s;&|(`'\"]*/)?hc(?:\s+-[-\w=]*)*\s+send\b(?P<rest>[^;&|\n()`]*)")
+_SEND_ADVICE = (
+    "送らないでください。監督役（supervisor）に送れないときは、送ろうとした報告・相談をそのまま最後の発言として"
+    "画面に書き、ターンを終えてください（作り直した監督役が画面を読みに来ます。別の方法で届けようとしないでください）。"
+    "ほかの送り先なら、hc read で様子を確かめ、エージェントを起動し直してから送ってください。")
+_DEFAULT_ADVICE = "別の方法で進めるか、必要なら監督役（hc send supervisor）に判断を依頼してください。"
+
+
+def _send_target_index(args: list[str]) -> int | None:
+    """hc send の引数（send の後ろ）のうち、送り先の位置。"""
+    j = 0
+    while j < len(args):
+        a = args[j]
+        if a == "--":
+            return j + 1 if j + 1 < len(args) else None
+        if a in _SEND_VALUE_OPTIONS:
+            j += 2
+        elif a.startswith("-") and a != "-":
+            j += 1
+        else:
+            return j
+    return None
+
+
+def send_targets(text: str) -> list[str]:
+    """照合に使う文字列の中の hc send の送り先（実行時に決まるものは除く）。"""
+    targets: list[str] = []
+    for match in _SEND.finditer(text):
+        rest = match.group("rest")
+        try:
+            args = shlex.split(rest)
+        except ValueError:
+            args = rest.split()
+        j = _send_target_index(args)
+        if j is None:
+            continue
+        target = args[j]
+        if target and not any(c in target for c in "$`*?[{~\\'\"") and target not in targets:
+            targets.append(target)
+    return targets
+
+
+def _bare_shell(data: object) -> bool:
+    if isinstance(data, dict) and isinstance(data.get("terminal"), dict):
+        data = data["terminal"]
+    if not isinstance(data, dict) or data.get("status"):
+        return False
+    foreground = data.get("foreground")
+    argv = (foreground.get("argv") if isinstance(foreground, dict) else None) or data.get("argv") or []
+    return (isinstance(argv, list) and len(argv) == 1 and isinstance(argv[0], str)
+            and os.path.basename(argv[0]).lstrip("-") in _SHELLS)
+
+
+def _lookup(target: str, timeout: float) -> object:
+    """hc get <target> --json の結果。調べられなければ None。"""
+    try:
+        proc = subprocess.Popen(["hc", "get", target, "--json"], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return None
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            pass
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        return json.loads(out)
+    except ValueError:
+        return None
+
+
+def send_deny_reason(text: str) -> str | None:
+    if "send" not in text:
+        return None
+    deadline = time.monotonic() + LOOKUP_TIMEOUT
+    for target in send_targets(text):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            bare = _bare_shell(_lookup(target, remaining))
+        except Exception:  # 調べられないときは今までどおり（hook を失敗させない）
+            bare = False
+        if bare:
+            return (f"送り先 {target} はエージェントが動いていない、シェルだけの terminal です"
+                    "（送った文面はシェルがコマンドとして実行します）")
+    return None
+
+
+def decide(command: str) -> tuple[str, str] | None:
+    """(理由, 次にすること)。止めないなら None。"""
     text = checked_text(command)
     for pattern, reason in DENY_RULES:
         if re.search(pattern, text):
-            return reason
-    return None
+            return reason, _DEFAULT_ADVICE
+    reason = send_deny_reason(text)
+    return (reason, _SEND_ADVICE) if reason else None
+
+
+def deny_reason(command: str) -> str | None:
+    decision = decide(command)
+    return decision[0] if decision else None
 
 
 def hook() -> int:
@@ -386,16 +511,15 @@ def hook() -> int:
     command = (payload.get("tool_input") or {}).get("command")
     if not isinstance(command, str):
         return 0
-    reason = deny_reason(command)
-    if reason is None:
+    decision = decide(command)
+    if decision is None:
         return 0
+    reason, advice = decision
     print(json.dumps({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
-            "permissionDecisionReason": (
-                f"事故よけの hook が止めました: {reason}。"
-                "別の方法で進めるか、必要なら監督役（hc send supervisor）に判断を依頼してください。"),
+            "permissionDecisionReason": f"事故よけの hook が止めました: {reason}。{advice}",
         }
     }, ensure_ascii=False))
     return 0
