@@ -72,7 +72,7 @@ python3 /home/issei/dotfiles-main/.bin/topic-trial-compare.py --weights cache_re
 
 この変更は、Herdr app のタブのコマンドを替えるまで何も変えません（hook は `hc-claude topic` の下のセッションでしか働かない）。
 
-- 切り替え: `.config/herdr-app/programs.json`（`dotfiles.toml` で `~/.config/herdr-app/programs.json` へリンク）が、Herdr の組み込みのプログラムの表の `claude` の起動コマンドを `["hc-claude","topic"]` に上書きします。main に入ると `dotfiles-autosync`（`link --missing-only`）でリンクされ、Herdr app はこのファイルを開き直さずに読み直します（入っているかの確かめは最長 1 分の控えがある）。確かめ方: 新しい「Claude Code」タブで目標を設定すると、Herdr app のラベルに `goal` が出て、監督役ボードの「トピック」に載る（素の `claude` で起動したタブでは hook が働かず、出ない）。
+- 切り替え: `.config/herdr-app/programs.json`（`dotfiles.toml` で `~/.config/herdr-app/programs.json` へリンク）が、Herdr の組み込みのプログラムの表の `claude` の起動コマンドを `["/home/issei/.local/bin/hc-claude","topic"]` に上書きします（PATH に頼らない絶対パス。Herdr が入っているかを確かめるシェルの PATH は確かめていないため。ホームが `/home/issei` でないマシンでは書き替える）。`hc-claude topic` は dev ディストリかどうかを見ず、hc の外では `claude` に置き換わるので、`hc-claude` がリンクされていればどの環境でもタブは起動します。main に入ると `dotfiles-autosync`（`link --missing-only`）でリンクされ、Herdr app はこのファイルを開き直さずに読み直します（入っているかの確かめは最長 1 分の控えがある）。確かめ方: 新しい「Claude Code」タブで目標を設定すると、Herdr app のラベルに `goal` が出て、監督役ボードの「トピック」に載る（素の `claude` で起動したタブでは hook が働かず、出ない）。
 - `~/.config/herdr-app/shared.json` の `new-menu.agents` は書き替えても効きません。`new-menu` の mod はメニューを開くたびに `knownAgents()`（組み込みの表 ＋ `programs.json`）で一覧を取り直して、そこへ書き戻すためです（Issue #99。#95 の最初の手順はここを書き替えていた）。
 - 戻し方: `programs.json` から `claude` の項目を外す（またはリンクを外す）。進行中の目標の記録は `~/.local/state/hc-claude/topic/` に残るだけで、動きには影響しません。
 - hook の登録（`.claude/settings.json`）は、main に入ると `make sync`（`dotfiles-autosync`）で `~/.claude/settings.json` に入ります。

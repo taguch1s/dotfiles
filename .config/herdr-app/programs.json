@@ -1,5 +1,5 @@
 {
   "programs": {
-    "claude": { "run": ["hc-claude", "topic"] }
+    "claude": { "run": ["/home/issei/.local/bin/hc-claude", "topic"] }
   }
 }
