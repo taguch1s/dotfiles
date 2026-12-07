@@ -518,7 +518,8 @@ DEFAULT_WASTE = {
     "supervisor_handoff_paths": ["hc-supervisor/handoff.md"],
     "startup_cap": 20,
     "handoff_tail": 10,
-    "handoff_write_paths": ["codex-handoffs/", "hc-supervisor/handoff.md"],
+    # agent-handoffs/ は agent-handoff-dir の保存先、codex-handoffs/ は移行前の保存先（#97）
+    "handoff_write_paths": ["agent-handoffs/", "codex-handoffs/", "hc-supervisor/handoff.md"],
     # タスク（Issue）単位の集計（report --by task、#48）。最初のグループを Issue の番号とみなす
     "task_branch_pattern": r"(?:^|/)(?:issue|epic)-(\d+)",
     # ブランチの無い記録は cwd の最後のフォルダ名（worktree は / を - にしたブランチ名）に当てる（#53）

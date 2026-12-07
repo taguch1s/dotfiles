@@ -270,8 +270,8 @@
       "name": "restart_resume_worker",
       "note": "最初の人の発言が 【再開】 で始まれば resume_worker。最初の Write までの 2 リクエストが startup",
       "events": [
-        {"user": "【再開】/x/codex-handoffs/h.md を読んで続けて"},
-        {"req": "A", "u": [0, 1000, 0, 10], "tools": [["t1", "Read", {"file_path": "/x/codex-handoffs/h.md"}]]},
+        {"user": "【再開】/h/.local/state/agent-handoffs/r/w/h.md を読んで続けて"},
+        {"req": "A", "u": [0, 1000, 0, 10], "tools": [["t1", "Read", {"file_path": "/h/.local/state/agent-handoffs/r/w/h.md"}]]},
         {"res": "t1", "fill": "h", "bytes": 300},
         {"req": "B", "u": [0, 100, 1000, 10], "tools": [["t2", "Bash", {"command": "git status"}]]},
         {"res": "t2", "fill": "g", "bytes": 100},
@@ -285,7 +285,7 @@
       "name": "restart_resume_worker_wrapped",
       "note": "hc の実際の経路では最初の人の発言が <pasted_content> と <hc …> で包まれ、【再開】 は 3 行目以降にある。それでも resume_worker",
       "events": [
-        {"user": "<pasted_content id=\"1\">\n<hc from=\"s supervisor\">依頼</hc>\n\n【再開】/x/codex-handoffs/h.md\n</pasted_content id=\"1\">"},
+        {"user": "<pasted_content id=\"1\">\n<hc from=\"s supervisor\">依頼</hc>\n\n【再開】/h/.local/state/agent-handoffs/r/w/h.md\n</pasted_content id=\"1\">"},
         {"req": "A", "u": [0, 1000, 0, 10]}
       ],
       "expected": {"restart": {"kind": "resume_worker"}, "rules": {}}
@@ -356,18 +356,31 @@
     },
     {
       "name": "restart_fresh_with_commit_and_handoff",
-      "note": "どちらでもなければ fresh。git commit を含む Bash が startup の終わり。最後の 10 リクエストの中で codex-handoffs/ への Write があれば ended_with_handoff",
+      "note": "どちらでもなければ fresh。git commit を含む Bash が startup の終わり。最後の 10 リクエストの中で agent-handoffs/（agent-handoff-dir の保存先）への Write があれば ended_with_handoff",
       "events": [
         {"user": "実装して"},
         {"req": "A", "u": [0, 1000, 0, 10], "tools": [["t1", "Bash", {"command": "ls"}]]},
         {"res": "t1", "fill": "h", "bytes": 100},
         {"req": "B", "u": [0, 100, 1000, 10], "tools": [["t2", "Bash", {"command": "git commit -m x"}]]},
         {"res": "t2", "fill": "g", "bytes": 100},
-        {"req": "C", "u": [0, 100, 1100, 10], "tools": [["t3", "Write", {"file_path": "/r/.git/codex-handoffs/h.md"}]]},
+        {"req": "C", "u": [0, 100, 1100, 10], "tools": [["t3", "Write", {"file_path": "/h/.local/state/agent-handoffs/r/w/h.md"}]]},
         {"res": "t3", "fill": "k", "bytes": 100},
         {"req": "D", "u": [0, 0, 1200, 10]}
       ],
       "expected": {"restart": {"kind": "fresh", "startup_requests": 1, "startup_cost": 1300, "ended_with_handoff": true}, "rules": {}}
+    },
+    {
+      "name": "restart_fresh_with_legacy_handoff",
+      "note": "移行前の codex-handoffs/ への Write も ended_with_handoff（#97）",
+      "events": [
+        {"user": "実装して"},
+        {"req": "A", "u": [0, 1000, 0, 10], "tools": [["t1", "Edit", {"file_path": "/r/a.py"}]]},
+        {"res": "t1", "fill": "h", "bytes": 100},
+        {"req": "B", "u": [0, 100, 1000, 10], "tools": [["t2", "Write", {"file_path": "/r/.git/codex-handoffs/h.md"}]]},
+        {"res": "t2", "fill": "k", "bytes": 100},
+        {"req": "C", "u": [0, 0, 1100, 10]}
+      ],
+      "expected": {"restart": {"kind": "fresh", "ended_with_handoff": true}, "rules": {}}
     },
     {
       "name": "restart_startup_cap_and_handoff_tail",

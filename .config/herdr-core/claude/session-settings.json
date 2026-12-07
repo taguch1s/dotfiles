@@ -5,7 +5,8 @@
     "additionalDirectories": [
       "~/.claude/projects",
       "~/.local/share/claude-token-metrics",
-      "~/.local/share/hc-supervisor"
+      "~/.local/share/hc-supervisor",
+      "~/.local/state/agent-handoffs"
     ]
   },
   "skillOverrides": {

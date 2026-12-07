@@ -43,13 +43,14 @@
 ## プロンプトの指紋
 
 ```
-supervisor-prompt.md sha256=e6e834aa4b958ea23fefe89cba0edbc8e0e35e87fd864a8ac072e7fd9f0f9de7
-worker-prompt.md sha256=5ffb28179bade403077878fd21d159cae5a589156b462471711ab884a6d5e89d
+supervisor-prompt.md sha256=eaef367ed7c5a8e03c919a069cd2fc81881010010eee355b3cfa72885e07ec55
+worker-prompt.md sha256=96a718389836cf8cd0e32c90942cc6169eb453cce1384a9ced870893c4208142
 ```
 
 ## 見直しの記録
 
 - 2026-12-05（Issue #88 作業 5、初回）: 外した物と候補は下の各行の「状態」と、作業の報告に書いた。
+- 2026-12-08（Issue #97）: 決まりは足さず外さず、handoff の置き場所の書き方だけを `agent-handoff-dir` に変えた（監督役の resume-worker の拒否理由、ワーカーの details と handoff の置き場所、作業ディレクトリに足した場所の一覧）。
 
 ## 台帳の読み方
 

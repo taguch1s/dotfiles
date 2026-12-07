@@ -5,10 +5,17 @@ set -euo pipefail
 root="$(git rev-parse --show-toplevel)"
 config="$root/.githooks/workflow-progress.toml"
 validator="$root/.agents/skills/issue-development-workflow/scripts/check-workflow-progress.py"
-handoff_dir="$(git rev-parse --path-format=absolute --git-path codex-handoffs)"
+# helper は repository の中、~/.local/bin、PATH の順に探す（dotfiles 以外の repository に hook を入れても動くように）。
+handoff_helper="$root/.local/bin/agent-handoff-dir"
+[[ -x "$handoff_helper" ]] || handoff_helper="$HOME/.local/bin/agent-handoff-dir"
+[[ -x "$handoff_helper" ]] || handoff_helper="$(command -v agent-handoff-dir || true)"
 
 [[ -f "$config" ]] || { echo 'NG workflow-progress: mapping config is missing' >&2; exit 1; }
 [[ -f "$validator" ]] || { echo 'NG workflow-progress: validator is missing' >&2; exit 1; }
+[[ -n "$handoff_helper" && -x "$handoff_helper" ]] || { echo 'NG workflow-progress: agent-handoff-dir is missing' >&2; exit 1; }
+# handoff は agent-handoff-dir の場所に置く。移行前の codex-handoffs の handoff は、新しい場所に同じ名前が無いときだけ読む（Issue #97）。
+handoff_dir="$("$handoff_helper" -C "$root")"
+legacy_handoff_dir="$("$handoff_helper" -C "$root" --legacy)"
 
 lookup_mapping() {
   python3 - "$config" "$1" <<'PY'
@@ -72,5 +79,8 @@ while read -r local_ref local_sha _remote_ref _remote_sha; do
   fi
   [[ "$kind" == issue_branch ]] || { echo 'NG workflow-progress: invalid mapping kind' >&2; exit 1; }
   handoff="$handoff_dir/$value"
+  if [[ ! -e "$handoff" && -e "$legacy_handoff_dir/$value" ]]; then
+    handoff="$legacy_handoff_dir/$value"
+  fi
   python3 "$validator" --handoff "$handoff" --branch "$branch" --head "$local_sha"
 done

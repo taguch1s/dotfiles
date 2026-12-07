@@ -39,7 +39,7 @@
 
 完了・中断の報告:
 
-- 各項目を 1 行で書き、項目を省かない（無ければ「なし」）。1 行に収まらないもの（変更したファイルの一覧、検証の出力、未解決事項の説明）は、PR 本文か、worktree の `git rev-parse --git-path codex-handoffs` の下（Git 管理外）のファイルに書き、その絶対 path を `details:` に書く。
+- 各項目を 1 行で書き、項目を省かない（無ければ「なし」）。1 行に収まらないもの（変更したファイルの一覧、検証の出力、未解決事項の説明）は、PR 本文か、`agent-handoff-dir --create` が出す場所（Git 管理外）のファイルに書き、その絶対 path を `details:` に書く。
 - `result:` だけは日本語で、結果そのもの（何をして、どうなったか。条件・数値は実測のとおり）を、ユーザーが読む普通の文で 1〜2 文書く。ユーザーが知らない略語や内部の名前を使わない。PR を作るときは、PR 本文の頭も同じ文にする。監督役はこの文を言い直さずにユーザーへ引用する。
 
   ```
@@ -69,7 +69,7 @@
 
 `~/.claude/settings.json` の `permissions.blockReadsOutsideWorkingDirectories: true` は hc のセッションでも外せず、`bypassPermissions` でも次の Bash は許可の確認で止まります（止まるたびに監督役が手で答えることになる）。
 
-- 作業ディレクトリ（cwd、`--add-dir`、設定の `additionalDirectories`）の外の path を引数・リダイレクト先に書いたコマンド。hc のセッションでは、計測の記録 `~/.claude/projects`・`~/.local/share/claude-token-metrics`・`~/.local/share/hc-supervisor` を作業ディレクトリに足してあるので、これらは止まらない。
+- 作業ディレクトリ（cwd、`--add-dir`、設定の `additionalDirectories`）の外の path を引数・リダイレクト先に書いたコマンド。hc のセッションでは、計測の記録 `~/.claude/projects`・`~/.local/share/claude-token-metrics`・`~/.local/share/hc-supervisor` と、handoff の置き場所 `~/.local/state/agent-handoffs` を作業ディレクトリに足してあるので、これらは止まらない。
 - 実行時に決まる path（シェル変数、`$(…)`、`xargs`）を含むコマンド。
 - インタープリタにその場でコードを渡すコマンド（`python3 -c`、`python3 -` とヒアドキュメント、`bash -c`、`node -e` など）。
 - シェルの解析器が追えないコマンド（`cd` を何度もする、サブシェル）、安全と分からない環境変数の前置き（`FOO=1 <コマンド>`）、許可リストにない `sed` のスクリプト（`sed -i` など）。
@@ -94,7 +94,7 @@
 
 - 閾値の警告（`[claude-context-guard]` の「閾値 … を超えました」）を受けたら、新しい Unit・調査・長い test を始めず、進行中の Unit を終える。終えた時点で関連作業が続くときだけ、下の手順で handoff する。目安は、残りがおよそ 25 リクエスト（道具の呼び出しを含むやり取り）以上続く見込みか（数える必要はない）。それより少なければ handoff せずに続けて完了する。最後の Unit の commit・push・PR 作成・完了報告だけが残っている場合は、handoff せずに完了する。
 - 上限の警告（「上限 … を超えました」）を受けたら、残りの作業量にかかわらず、新しい Unit・調査・長い test を始めない。進行中の操作（編集中のファイル、実行中の commit や test）だけを安全な区切りまで終え、下の手順で handoff する。push・PR 作成の途中なら、それを終えてからでよい。
-- `/session-handoff` で handoff を更新する。置き場所は worktree の `git rev-parse --git-path codex-handoffs` の下（Git 管理外）で、`workflow-progress/v1` の current Unit と next safe action、未 commit の変更があればその中身と扱いを書く。既に handoff があれば同じファイルを更新する。書き方は skill の「Style」節（英語、`key: value` の 1 行、写さず指す）に従う。
+- `/session-handoff` で handoff を更新する。置き場所は worktree で `agent-handoff-dir --create` が出す場所（Git 管理外）で、`workflow-progress/v1` の current Unit と next safe action、未 commit の変更があればその中身と扱いを書く。既に handoff があれば同じファイルを更新する。書き方は skill の「Style」節（英語、`key: value` の 1 行、写さず指す）に従う。
 - 更新したら、`hc send supervisor "【引き継ぎ】<handoff の絶対 path>"` の 1 行だけを送り、それ以上何もせずにターンを終える。完了報告は送らない（作業は終わっていない）。
 - 自分で続きを起動しない（`/session-handoff` や `~/.claude/CLAUDE.md` の「次のセッションへ移る」「再開プロンプトを渡す」「auto continuation」は、この 1 行の報告に読み替える）。新しいワーカーは監督役が、あなたが止まってから起動する。
 

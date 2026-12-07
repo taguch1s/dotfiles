@@ -321,8 +321,9 @@ assert permissions["additionalDirectories"] == [
     "~/.claude/projects",
     "~/.local/share/claude-token-metrics",
     "~/.local/share/hc-supervisor",
+    "~/.local/state/agent-handoffs",
 ], permissions["additionalDirectories"]
-# 読み取りを広げるのは上の 3 つだけ。block を false にする（効かない上に誤解を招く）・allow で広げることはしない。
+# 読み取りを広げるのは上の 4 つだけ。block を false にする（効かない上に誤解を招く）・allow で広げることはしない。
 assert set(permissions) == {"defaultMode", "additionalDirectories"}, sorted(permissions)
 # 手動セッションの正本（リポジトリ版 .claude/settings.json）は、外の読み取りを止めたまま、読める範囲を足さない。
 assert user["permissions"]["blockReadsOutsideWorkingDirectories"] is True

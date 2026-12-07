@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# 今の worktree の handoff ディレクトリ（Git 管理外）の絶対 path を出す。
+#
+#   ${XDG_STATE_HOME:-$HOME/.local/state}/agent-handoffs/<リポジトリ名>/<worktree のディレクトリ名>
+#
+# どのリポジトリの外にも置き、worktree ごとに分けて、並行するセッションが衝突しないようにする
+# （Claude Code の worktree 隔離では .git の下に書けないため。Issue #97）。
+# リポジトリ名は origin の URL の末尾（.git を除く）、origin が無ければ共通の git dir から決める。
+#
+# 使い方: agent-handoff-dir [-C <path>] [--create] [--legacy]
+#   -C <path>  その path の worktree について出す（既定は今のディレクトリ）
+#   --create   ディレクトリが無ければ作る（mode 700）
+#   --legacy   移行前の保存先（git rev-parse --git-path codex-handoffs）を出す。読むためだけに使う
+set -euo pipefail
+
+usage() { sed -n '10,13p' "$0" | sed 's/^# \{0,1\}//' >&2; }
+die() { printf 'agent-handoff-dir: %s\n' "$1" >&2; exit 1; }
+
+dir=.
+create=0
+legacy=0
+while (($#)); do
+  case "$1" in
+    -C) [[ $# -ge 2 ]] || die '-C には path が要ります'; dir="$2"; shift 2 ;;
+    --create) create=1; shift ;;
+    --legacy) legacy=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage; exit 2 ;;
+  esac
+done
+
+toplevel="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)" || die "git の worktree ではありません: $dir"
+
+if ((legacy)); then
+  git -C "$dir" rev-parse --path-format=absolute --git-path codex-handoffs
+  exit 0
+fi
+
+repo_name=''
+if url="$(git -C "$dir" remote get-url origin 2>/dev/null)" && [[ -n "$url" ]]; then
+  url="${url%/}"
+  repo_name="${url##*/}"
+  repo_name="${repo_name##*:}"
+  repo_name="${repo_name%.git}"
+fi
+if [[ -z "$repo_name" ]]; then
+  common="$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir)"
+  common="${common%/}"
+  if [[ "${common##*/}" == .git ]]; then
+    common="${common%/.git}"
+  fi
+  repo_name="${common##*/}"
+  repo_name="${repo_name%.git}"
+fi
+[[ -n "$repo_name" && "$repo_name" != . && "$repo_name" != .. ]] || die "リポジトリ名が決まりません: $toplevel"
+
+worktree_name="${toplevel##*/}"
+state_home="${XDG_STATE_HOME:-}"
+[[ "$state_home" == /* ]] || state_home="$HOME/.local/state"
+out="$state_home/agent-handoffs/$repo_name/$worktree_name"
+
+if ((create)); then
+  mkdir -p -m 700 "$out"
+fi
+printf '%s\n' "$out"

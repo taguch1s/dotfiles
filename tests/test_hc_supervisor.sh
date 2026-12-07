@@ -808,8 +808,13 @@ echo dev >"$HC_CLAUDE_ROLE_FILE"
 # resume-worker: 引き継ぎを送ったワーカーを片付け、同じ worktree で新しいワーカーを handoff 付きで起動する。
 repo="$fixture/repo"
 git init -q "$repo"
-handoff_dir="$(git -C "$repo" rev-parse --path-format=absolute --git-path codex-handoffs)"
-mkdir -p "$handoff_dir"
+export XDG_STATE_HOME="$fixture/state"
+handoff_dir="$("$repository_root/.local/bin/agent-handoff-dir" -C "$repo" --create)"
+[[ "$handoff_dir" == "$fixture/state/agent-handoffs/repo/repo" ]] \
+  && ok 'agent-handoff-dir: origin が無ければ共通の git dir と worktree のディレクトリ名から、XDG_STATE_HOME の下を出す' \
+  || ng "agent-handoff-dir の出力が違う: $handoff_dir"
+legacy_dir="$(git -C "$repo" rev-parse --path-format=absolute --git-path codex-handoffs)"
+mkdir -p "$legacy_dir"
 worker_handoff="$handoff_dir/issue-31.md"
 echo '# Handoff' >"$worker_handoff"
 resume() { "$launcher" resume-worker "$@" >"$fixture/out" 2>"$fixture/err"; }
@@ -940,9 +945,28 @@ for bad in "$fixture/stray.md" "$handoff_dir/missing.md" "issue-31.md"; do
   worker_ready
   if resume --from w1 --cwd "$repo" --handoff "$bad" '依頼'; then ng "不正な handoff を受け付けた: $bad"; continue; fi
   [[ -z "$(cmds)" && "$(grep -c $'^get' "$fixture/hc.log" || true)" == 0 ]] \
-    && ok "resume-worker: handoff が codex-handoffs の下の既存ファイル（絶対 path）でなければ、hc に触れず拒否: ${bad#"$fixture/"}" \
+    && ok "resume-worker: handoff が agent-handoff-dir の下の既存ファイル（絶対 path）でなければ、hc に触れず拒否: ${bad#"$fixture/"}" \
     || ng "不正な handoff で hc を操作した: $bad / $(cmds)"
 done
+echo '# Legacy handoff' >"$legacy_dir/issue-31.md"
+worker_ready
+if resume --from w1 --cwd "$repo" --handoff "$legacy_dir/issue-31.md" '依頼'; then
+  [[ "$(runs)" == *"【再開】$legacy_dir/issue-31.md"* ]] \
+    && ok 'resume-worker: 移行前の codex-handoffs の下の handoff も受け付ける' || ng "codex-handoffs の handoff の起動が違う: $(runs)"
+else
+  ng "codex-handoffs の handoff を拒否した: $(<"$fixture/err")"
+fi
+git -C "$repo" remote add origin 'git@github.com:owner/example-repo.git'
+[[ "$("$repository_root/.local/bin/agent-handoff-dir" -C "$repo")" == "$fixture/state/agent-handoffs/example-repo/repo" ]] \
+  && ok 'agent-handoff-dir: origin があれば、その URL の末尾（.git を除く）をリポジトリ名にする' \
+  || ng "origin からのリポジトリ名が違う: $("$repository_root/.local/bin/agent-handoff-dir" -C "$repo")"
+other_repo="$fixture/other/repo"
+git init -q "$other_repo"
+git -C "$other_repo" remote add origin 'https://github.com/owner/other-repo.git'
+[[ "$("$repository_root/.local/bin/agent-handoff-dir" -C "$other_repo")" == "$fixture/state/agent-handoffs/other-repo/repo" ]] \
+  && ok 'agent-handoff-dir: 別のリポジトリの同じ名前の worktree は、別の場所になる' \
+  || ng "別のリポジトリの同名 worktree の場所が違う: $("$repository_root/.local/bin/agent-handoff-dir" -C "$other_repo")"
+git -C "$repo" remote remove origin
 worker_ready
 if resume --from w1 --cwd "$fixture/home" --handoff "$worker_handoff" '依頼'; then ng 'git でない --cwd を受け付けた'; fi
 [[ -z "$(cmds)" ]] && ok 'resume-worker: --cwd が git の worktree でなければ拒否' || ng "git でない --cwd の扱いが違う: $(cmds)"

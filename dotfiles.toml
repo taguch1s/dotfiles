@@ -42,6 +42,13 @@ mode = "link"
 executable = true
 
 [[config]]
+name = "handoff の保存先（agent-handoff-dir）"
+source = ".local/bin/agent-handoff-dir"
+target = ".local/bin/agent-handoff-dir"
+mode = "link"
+executable = true
+
+[[config]]
 name = "herdr-core 監督役の起動"
 source = ".local/bin/hc-supervisor"
 target = ".local/bin/hc-supervisor"

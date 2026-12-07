@@ -51,7 +51,7 @@ upstream の鮮度が必要な場合だけ `git fetch --prune` を行う。自�
 
 ## Unit Ledger
 
-会話だけを正本にしない。Issue、PR、または `git rev-parse --git-path codex-handoffs` 配下の task handoff に次を保存する。小規模で1 turnに完結する変更では新規 handoff を作らなくてよい。
+会話だけを正本にしない。Issue、PR、または `agent-handoff-dir --create` が出す directory 配下の task handoff（`$session-handoff` の保存先） に次を保存する。小規模で1 turnに完結する変更では新規 handoff を作らなくてよい。
 
 ```markdown
 ## Cycle Goal

@@ -28,7 +28,7 @@ git branch --show-current
 git diff --stat
 ```
 
-保存先は `git rev-parse --git-path codex-handoffs` 配下の `<task-slug>.md` とする。tracked `docs/` や session ごとの新規ファイルは使わず、1 file 50 KiB 未満を目安に同じ handoff を更新する。
+保存先は `agent-handoff-dir --create` が出す directory（`${XDG_STATE_HOME:-$HOME/.local/state}/agent-handoffs/<repo 名>/<worktree の directory 名>`、どの repository の外）配下の `<task-slug>.md` とする。worktree 隔離の sandbox では `.git` 配下に書けないため、`git rev-parse --git-path codex-handoffs` には新しく書かない（移行前の handoff は読むだけ。`agent-handoff-dir --legacy` がその場所を出す）。tracked `docs/` や session ごとの新規ファイルは使わず、1 file 50 KiB 未満を目安に同じ handoff を更新する。
 
 ## workflow-progress/v1
 
