@@ -960,6 +960,12 @@ git -C "$repo" remote add origin 'git@github.com:owner/example-repo.git'
 [[ "$("$repository_root/.local/bin/agent-handoff-dir" -C "$repo")" == "$fixture/state/agent-handoffs/example-repo/repo" ]] \
   && ok 'agent-handoff-dir: origin があれば、その URL の末尾（.git を除く）をリポジトリ名にする' \
   || ng "origin からのリポジトリ名が違う: $("$repository_root/.local/bin/agent-handoff-dir" -C "$repo")"
+other_repo="$fixture/other/repo"
+git init -q "$other_repo"
+git -C "$other_repo" remote add origin 'https://github.com/owner/other-repo.git'
+[[ "$("$repository_root/.local/bin/agent-handoff-dir" -C "$other_repo")" == "$fixture/state/agent-handoffs/other-repo/repo" ]] \
+  && ok 'agent-handoff-dir: 別のリポジトリの同じ名前の worktree は、別の場所になる' \
+  || ng "別のリポジトリの同名 worktree の場所が違う: $("$repository_root/.local/bin/agent-handoff-dir" -C "$other_repo")"
 git -C "$repo" remote remove origin
 worker_ready
 if resume --from w1 --cwd "$fixture/home" --handoff "$worker_handoff" '依頼'; then ng 'git でない --cwd を受け付けた'; fi

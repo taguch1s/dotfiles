@@ -92,6 +92,24 @@ fi
 rm "$handoff_dir/issue-10.md"
 git -C "$repo" push origin feature/issue-10-legacy >/dev/null 2>&1
 
+# repository に helper が無ければ、PATH の agent-handoff-dir を使う。どこにも無ければ止まる。
+rm "$repo/.local/bin/agent-handoff-dir"
+mkdir -p "$fixture/bin" "$fixture/home"
+cp "$source_helper" "$fixture/bin/agent-handoff-dir"
+printf 'path helper\n' >>"$repo/README"
+git -C "$repo" commit -am 'path helper' >/dev/null
+write_handoff "$legacy_dir/issue-10.md" feature/issue-10-legacy "$(git -C "$repo" rev-parse HEAD)"
+HOME="$fixture/home" PATH="$fixture/bin:$PATH" git -C "$repo" push origin feature/issue-10-legacy >/dev/null 2>&1
+printf 'no helper\n' >>"$repo/README"
+git -C "$repo" commit -am 'no helper' >/dev/null
+write_handoff "$legacy_dir/issue-10.md" feature/issue-10-legacy "$(git -C "$repo" rev-parse HEAD)"
+if HOME="$fixture/home" PATH="/usr/local/bin:/usr/bin:/bin" git -C "$repo" push origin feature/issue-10-legacy >"$fixture/nohelper.out" 2>&1; then
+  echo 'push without agent-handoff-dir unexpectedly passed' >&2
+  exit 1
+fi
+rg -F 'NG workflow-progress: agent-handoff-dir is missing' "$fixture/nohelper.out" >/dev/null
+cp "$source_helper" "$repo/.local/bin/agent-handoff-dir"
+
 git -C "$repo" checkout -b feature/no-issue/local-test >/dev/null
 printf 'no issue\n' >>"$repo/README"
 git -C "$repo" commit -am 'no issue' >/dev/null
