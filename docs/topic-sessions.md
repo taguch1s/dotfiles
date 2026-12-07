@@ -19,8 +19,8 @@ Issue #95 です。Herdr app で手で開いたトピックごとの Claude Code
 - Claude が目標を設定する道具は、無い環境があります（Claude Code 2.1.337 では設定 `modelProposedGoals` とサーバー側の提供で出し入れされ、既定の `auto` のままでも無いことがある。Issue #99）。そのときは、ユーザーは何も送らなくてよい（Issue #101）:
   1. hook が `/topic X` の依頼文を `<tN>.topic-request` に控える。
   2. skill は目標を作らずに「起動し直して目標を設定する」と書いてターンを終える。
-  3. ターンの終わり（Stop）に目標がまだ無ければ、hook が `<tN>.restart`（`/goal X（ただし、…止まる）`）と `<tN>.restart-resume`（いまの session id）を書いて claude を止める。
-  4. `hc-claude topic` が同じタブで `claude --resume <id> "/goal …"` として起動し直す。同じ会話のまま、最初の依頼文の `/goal` で組み込みの目標が設定され、道具で設定したときと同じ記録（transcript の `goal_status`）が残る（`claude -p` のスクラッチで、同じ session id のまま `goal_status` が残り hook が目標を記録することを確認、2026-12-08。対話の画面での確認はまだ）。
+  3. ターンの終わり（Stop）に、そのターンで目標が設定されていなければ、hook が `<tN>.restart`（`/goal X（ただし、…止まる）`）と `<tN>.restart-resume`（いまの session id）を書いて claude を止める。設定されたかは、`/topic` を送った後の transcript に、新しく設定した印（`sentinel`）付きか、空白・改行を詰めると条件が同じ `goal_status` があるかで見る（道具には改行を替えずに渡すため、文字列のままでは比べない）。
+  4. `hc-claude topic` が同じタブで `claude --resume <id> "/goal …"` として起動し直す。会話は始めた場所ごとに保存されるので、transcript の置き場所に合う作業ディレクトリ（ターンを終えた場所とその親、タブの作業ディレクトリ）がタブの作業ディレクトリと違えば、hook が `<tN>.restart-cwd` に書き、その中で起動する。同じ会話のまま、最初の依頼文の `/goal` で組み込みの目標が設定され、道具で設定したときと同じ記録（transcript の `goal_status`）が残る（`claude -p` のスクラッチで、同じ session id のまま `goal_status` が残り hook が目標を記録することを確認、2026-12-08。対話の画面での確認はまだ）。
 - 起動し直せなかったとき（`hc-claude topic` の外など）だけ、skill が出す `/goal …` の 1 行を手で打って送ります。貼り付けると、長い文は「貼り付けた文」として扱われ、`/goal` のコマンドとして動きません（Issue #101 の発端。目標・記録・作り直しのどれも働かなかった）。
 - 1 文を足すのは、組み込みの目標だけでは、ユーザーの選択が要る場面で止まれないためです（`claude -p`・haiku の実測: 条件だけでは 9 ターン止まらずに打ち切り、1 文を足すと 2 ターンでユーザーに聞いて止まった）。
 - 組み込みの `/goal X` を直接書いても目標として扱います。そのときは 1 文が無いので、hook が「目標を一時停止してユーザーに聞いて止まる」よう知らせます（予備）。

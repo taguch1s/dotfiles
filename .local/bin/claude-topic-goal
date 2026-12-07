@@ -392,18 +392,72 @@ def topic_condition(prompt):
     return words + STOP_SENTENCE if words else None
 
 
+def transcript_size(transcript):
+    try:
+        return os.path.getsize(transcript)
+    except (OSError, TypeError):
+        return 0
+
+
+def squash(text):
+    return " ".join(text.split()) if isinstance(text, str) else ""
+
+
+def goal_set_since(transcript, offset, condition):
+    """transcript の offset バイト目より後に、目標を新しく設定した goal_status があるか。
+    新しく設定した印（sentinel）があるもの、または空白・改行を詰めると条件が同じもの（道具に渡す条件は
+    改行を替えないので、文字列のままでは比べない）。前からの目標の評価の goal_status は数えない。"""
+    wanted = squash(condition)
+    try:
+        with open(transcript, "rb") as stream:
+            stream.seek(offset)
+            for raw in stream:
+                if b"goal_status" not in raw:
+                    continue
+                try:
+                    entry = json.loads(raw)
+                except ValueError:
+                    continue
+                attachment = entry.get("attachment") if isinstance(entry, dict) else None
+                if entry.get("type") == "attachment" and isinstance(attachment, dict) \
+                        and attachment.get("type") == "goal_status" \
+                        and (attachment.get("sentinel") or squash(attachment.get("condition")) == wanted):
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def project_key(path):
+    """Claude Code が ~/.claude/projects/ の下に会話を置くディレクトリ名（英数字以外を - にしたもの）。"""
+    return re.sub(r"[^A-Za-z0-9]", "-", path)
+
+
+def resume_place(home, cwd, transcript):
+    """--resume する作業ディレクトリ。会話はそれを始めた場所ごとに保存されるので、transcript の置き場所に
+    合う方（ターンを終えたときの作業ディレクトリとその親、タブの作業ディレクトリ）を選ぶ。分からなければ cwd、無ければ home。"""
+    folder = Path(transcript).parent.name
+    places = [str(p) for p in (Path(cwd), *Path(cwd).parents)] if isinstance(cwd, str) and cwd.startswith("/") else []
+    for place in [*places, home]:
+        if isinstance(place, str) and place and project_key(place) == folder:
+            return place
+    return cwd if isinstance(cwd, str) and cwd and os.path.isdir(cwd) else home
+
+
 def note_topic_request(env, payload):
     """`/topic X` を控える（そのターンで目標が設定されなければ、Stop で /goal を付けて起動し直す）。
+    控えにはそのときの transcript の大きさを入れ、Stop でそれより後に目標が設定されたかを見る。
     それ以外の依頼文なら、前の控えを消す（控えはその 1 ターンだけ）。"""
     path = topic_dir(env) / f"{env['HC_TERMINAL_ID']}.topic-request"
     condition = topic_condition(payload.get("prompt"))
     if condition is None:
         path.unlink(missing_ok=True)
         return
-    write_text(path, json.dumps({"session": payload["session_id"], "condition": condition}, ensure_ascii=False) + "\n")
+    write_text(path, json.dumps({"session": payload["session_id"], "condition": condition,
+                                 "offset": transcript_size(payload.get("transcript_path"))}, ensure_ascii=False) + "\n")
 
 
-def set_goal_by_restart(env, payload, status):
+def set_goal_by_restart(env, payload):
     """`/topic X` のターンで目標が設定されなかったら、同じ会話を `/goal <条件>` 付きで起動し直す。
     起動し直したら Stop の出力を、そうでなければ None を返す。控えは一度で消す（起動し直しを繰り返さない）。"""
     terminal = env["HC_TERMINAL_ID"]
@@ -413,14 +467,20 @@ def set_goal_by_restart(env, payload, status):
         return None
     Path(f"{base}.topic-request").unlink(missing_ok=True)
     condition = request.get("condition")
-    if not isinstance(condition, str) or not condition:
+    offset = request.get("offset")
+    if not isinstance(condition, str) or not condition or not isinstance(offset, int):
         return None
-    if status is not None and status.get("condition") == condition:
+    transcript = payload["transcript_path"]
+    if goal_set_since(transcript, offset, condition):
         return None  # 道具で設定できた
+    home = env.get("HC_CLAUDE_TOPIC_HOME", "")
+    place = resume_place(home, payload.get("cwd"), transcript)
+    if place and place != home:
+        write_text(Path(f"{base}.restart-cwd"), place)
     write_text(Path(f"{base}.restart-resume"), payload["session_id"])
     write_text(Path(f"{base}.restart"), f"/goal {condition}")
     if not stop_claude(env):
-        for suffix in (".restart", ".restart-resume"):
+        for suffix in (".restart", ".restart-resume", ".restart-cwd"):
             Path(f"{base}{suffix}").unlink(missing_ok=True)
         return json.dumps({"decision": "block", "reason": (
             f"{HEAD}目標を設定するための起動し直しができませんでした。目標は設定されていません。"
@@ -465,7 +525,7 @@ def run(stdin_text, env):
         note_topic_request(env, payload)
     status = last_goal_status(transcript)
     if event == "Stop":
-        restarted = set_goal_by_restart(env, payload, status)
+        restarted = set_goal_by_restart(env, payload)
         if restarted:
             return restarted
     record, _ = sync_record(env, env["HC_TERMINAL_ID"], session_id, transcript, status)
