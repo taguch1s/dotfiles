@@ -16,7 +16,12 @@ Issue #95 です。Herdr app で手で開いたトピックごとの Claude Code
 ### `/topic` と組み込みの `/goal`
 
 - `/topic X` は skill（`.agents/skills/topic`）で、Claude が組み込みの目標を「X ＋ 止まる 1 文」で設定します。止まる 1 文は「ただし、ユーザーにしか決められない判断（方針、お金、外部への操作）が要るときは、そこでユーザーに聞いて止まる」です。
-- Claude が目標を設定する道具は、無い環境があります（Claude Code 2.1.337 では設定 `modelProposedGoals` とサーバー側の提供で出し入れされ、既定の `auto` のままでも無いことがある。Issue #99）。そのときは、skill が `/goal X（ただし、…止まる）` の 1 行をコードブロックで出して止まるので、その行をそのまま送ってください。ユーザーが打つ `/goal` はいつも使え、道具で設定したときと同じ記録（transcript の `goal_status`）が残るので、hook の動きは同じです（`claude -p` で確認、2026-12-08）。
+- Claude が目標を設定する道具は、無い環境があります（Claude Code 2.1.337 では設定 `modelProposedGoals` とサーバー側の提供で出し入れされ、既定の `auto` のままでも無いことがある。Issue #99）。そのときは、ユーザーは何も送らなくてよい（Issue #101）:
+  1. hook が `/topic X` の依頼文を `<tN>.topic-request` に控える。
+  2. skill は目標を作らずに「起動し直して目標を設定する」と書いてターンを終える。
+  3. ターンの終わり（Stop）に目標がまだ無ければ、hook が `<tN>.restart`（`/goal X（ただし、…止まる）`）と `<tN>.restart-resume`（いまの session id）を書いて claude を止める。
+  4. `hc-claude topic` が同じタブで `claude --resume <id> "/goal …"` として起動し直す。同じ会話のまま、最初の依頼文の `/goal` で組み込みの目標が設定され、道具で設定したときと同じ記録（transcript の `goal_status`）が残る（`claude -p` のスクラッチで、同じ session id のまま `goal_status` が残り hook が目標を記録することを確認、2026-12-08。対話の画面での確認はまだ）。
+- 起動し直せなかったとき（`hc-claude topic` の外など）だけ、skill が出す `/goal …` の 1 行を手で打って送ります。貼り付けると、長い文は「貼り付けた文」として扱われ、`/goal` のコマンドとして動きません（Issue #101 の発端。目標・記録・作り直しのどれも働かなかった）。
 - 1 文を足すのは、組み込みの目標だけでは、ユーザーの選択が要る場面で止まれないためです（`claude -p`・haiku の実測: 条件だけでは 9 ターン止まらずに打ち切り、1 文を足すと 2 ターンでユーザーに聞いて止まった）。
 - 組み込みの `/goal X` を直接書いても目標として扱います。そのときは 1 文が無いので、hook が「目標を一時停止してユーザーに聞いて止まる」よう知らせます（予備）。
 - あとの確認で、組み込みの `/goal` だけでも確実に止まると分かったら、`/topic` は外してよい。
@@ -25,8 +30,8 @@ Issue #95 です。Herdr app で手で開いたトピックごとの Claude Code
 
 | 部品 | 役目 |
 | --- | --- |
-| `hc-claude topic` | タブから起動する入口。hc の外では `claude` に置き換わる。hc の中では claude を子として動かし、`~/.local/state/hc-claude/topic/<tN>.restart` があれば同じタブのまま起動し直す（監督役と同じ仕組み）。権限・設定は手動のまま |
-| `claude-topic-goal`（hook） | `hc-claude topic` の下のセッションだけで働く（環境変数 `HC_CLAUDE_TOPIC_PID`）。目標の記録、形の割り当て、文脈の閾値での知らせ、作り直し、止まるときの知らせ |
+| `hc-claude topic` | タブから起動する入口。hc の外では `claude` に置き換わる。hc の中では claude を子として動かし、`~/.local/state/hc-claude/topic/<tN>.restart` があれば同じタブのまま起動し直す（監督役と同じ仕組み。`<tN>.restart-resume` があれば `--resume <id>` で同じ会話を続ける）。権限・設定は手動のまま |
+| `claude-topic-goal`（hook） | `hc-claude topic` の下のセッションだけで働く（環境変数 `HC_CLAUDE_TOPIC_PID`）。目標の記録、形の割り当て、文脈の閾値での知らせ、作り直し、止まるときの知らせ、目標の道具が無いときの `/topic` の起動し直し |
 | `claude-context-guard` | トピックの目標が進行中のセッションでは、自分の知らせを出さない（`claude-topic-goal` が形に合った知らせを出す） |
 | `.agents/skills/topic` | `/topic X` |
 | 監督役ボード | `role=topic` のラベルのセッションを「トピック」に出す（目標・形・作り直しの回数・状態） |
@@ -39,7 +44,7 @@ Issue #95 です。Herdr app で手で開いたトピックごとの Claude Code
 4. 作り直しが 3 回に達していたら、起動し直さず、handoff を書いてスマホに知らせて止まる。そのあと同じセッションで話し続けても、回数は 0 に戻らない（同じ条件・同じセッションは新しい目標として数えない）。
 5. claude を止める直前に、その pid の親がまだ `hc-claude topic` かを確かめる。止められなかったときは、作り直しの印と再開の知らせを消す。
 
-`hc-claude topic` は起動時に、前の起動の目標（`<tN>.goal`）と再開の知らせ（`<tN>.resume`）を消す。文脈の知らせを `claude-context-guard` から `claude-topic-goal` に任せるのは、目標の記録にそのセッションが入っているときだけで、目標の無いセッションは今まで通り `claude-context-guard` が知らせる。
+`hc-claude topic` は起動時に、前の起動の目標（`<tN>.goal`）と再開の知らせ（`<tN>.resume`）、`/topic` の控え（`<tN>.topic-request`）を消す。文脈の知らせを `claude-context-guard` から `claude-topic-goal` に任せるのは、目標の記録にそのセッションが入っているときだけで、目標の無いセッションは今まで通り `claude-context-guard` が知らせる。
 
 hook は sandbox の外で動くので、ユーザーの操作も権限の確認も要りません。
 
