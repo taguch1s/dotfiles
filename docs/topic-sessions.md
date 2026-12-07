@@ -16,6 +16,7 @@ Issue #95 です。Herdr app で手で開いたトピックごとの Claude Code
 ### `/topic` と組み込みの `/goal`
 
 - `/topic X` は skill（`.agents/skills/topic`）で、Claude が組み込みの目標を「X ＋ 止まる 1 文」で設定します。止まる 1 文は「ただし、ユーザーにしか決められない判断（方針、お金、外部への操作）が要るときは、そこでユーザーに聞いて止まる」です。
+- Claude が目標を設定する道具は、無い環境があります（Claude Code 2.1.337 では設定 `modelProposedGoals` とサーバー側の提供で出し入れされ、既定の `auto` のままでも無いことがある。Issue #99）。そのときは、skill が `/goal X（ただし、…止まる）` の 1 行をコードブロックで出して止まるので、その行をそのまま送ってください。ユーザーが打つ `/goal` はいつも使え、道具で設定したときと同じ記録（transcript の `goal_status`）が残るので、hook の動きは同じです（`claude -p` で確認、2026-12-08）。
 - 1 文を足すのは、組み込みの目標だけでは、ユーザーの選択が要る場面で止まれないためです（`claude -p`・haiku の実測: 条件だけでは 9 ターン止まらずに打ち切り、1 文を足すと 2 ターンでユーザーに聞いて止まった）。
 - 組み込みの `/goal X` を直接書いても目標として扱います。そのときは 1 文が無いので、hook が「目標を一時停止してユーザーに聞いて止まる」よう知らせます（予備）。
 - あとの確認で、組み込みの `/goal` だけでも確実に止まると分かったら、`/topic` は外してよい。
@@ -71,6 +72,7 @@ python3 /home/issei/dotfiles-main/.bin/topic-trial-compare.py --weights cache_re
 
 この変更は、Herdr app のタブのコマンドを替えるまで何も変えません（hook は `hc-claude topic` の下のセッションでしか働かない）。
 
-- 切り替え: `~/.config/herdr-app/shared.json` の `new-menu.agents` の `"key":"claude"` の `"run":["claude"]` を `"run":["/home/issei/.local/bin/hc-claude","topic"]` に替え、Herdr app を開き直す。
-- 戻し方: 同じ場所を `"run":["claude"]` に戻す。進行中の目標の記録は `~/.local/state/hc-claude/topic/` に残るだけで、動きには影響しません。
+- 切り替え: `.config/herdr-app/programs.json`（`dotfiles.toml` で `~/.config/herdr-app/programs.json` へリンク）が、Herdr の組み込みのプログラムの表の `claude` の起動コマンドを `["/home/issei/.local/bin/hc-claude","topic"]` に上書きします（PATH に頼らない絶対パス。Herdr が入っているかを確かめるシェルの PATH は確かめていないため。ホームが `/home/issei` でないマシンでは書き替える）。`hc-claude topic` は dev ディストリかどうかを見ず、hc の外では `claude` に置き換わるので、`hc-claude` がリンクされていればどの環境でもタブは起動します。main に入ると `dotfiles-autosync`（`link --missing-only`）でリンクされ、Herdr app はこのファイルを開き直さずに読み直します（入っているかの確かめは最長 1 分の控えがある）。確かめ方: 新しい「Claude Code」タブで目標を設定すると、Herdr app のラベルに `goal` が出て、監督役ボードの「トピック」に載る（素の `claude` で起動したタブでは hook が働かず、出ない）。
+- `~/.config/herdr-app/shared.json` の `new-menu.agents` は書き替えても効きません。`new-menu` の mod はメニューを開くたびに `knownAgents()`（組み込みの表 ＋ `programs.json`）で一覧を取り直して、そこへ書き戻すためです（Issue #99。#95 の最初の手順はここを書き替えていた）。
+- 戻し方: `programs.json` から `claude` の項目を外す（またはリンクを外す）。進行中の目標の記録は `~/.local/state/hc-claude/topic/` に残るだけで、動きには影響しません。
 - hook の登録（`.claude/settings.json`）は、main に入ると `make sync`（`dotfiles-autosync`）で `~/.claude/settings.json` に入ります。

@@ -117,3 +117,7 @@ handoff = "issue-95-topic-session-rollover.md"
 [[issue_branch]]
 branch = "feature/handoff-location"
 handoff = "issue-97-handoff-location.md"
+
+[[issue_branch]]
+branch = "fix/topic-goal-fallback"
+handoff = "issue-99-topic-goal-fallback.md"
