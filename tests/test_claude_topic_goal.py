@@ -109,6 +109,21 @@ class TopicGoalTest(unittest.TestCase):
     def test_skill_sentence_matches_hook(self):
         self.assertIn(TOPIC.STOP_SENTENCE, SKILL.read_text(encoding="utf-8"))
 
+    def test_skill_gives_goal_line_without_tool(self):
+        # 目標の道具が無い環境では、ユーザーが送る /goal の 1 行を出す（Issue #99）。
+        text = SKILL.read_text(encoding="utf-8")
+        self.assertIn("/goal <ARGUMENTS><上の 1 文>", text)
+        self.assertIn("一覧に無い", text)
+
+    def test_typed_goal_with_sentence_records_user_words(self):
+        # ユーザーが打った /goal は sentinel 付きの goal_status を残す（claude -p で確認、2026-12-08）。
+        path = self.transcript("s", [goal_status("#618 から始めて、実験の結果が出るまで" + TOPIC.STOP_SENTENCE, sentinel=True),
+                                     assistant(1000)])
+        self.call("UserPromptSubmit", "s1", path)
+        record = self.record()
+        self.assertEqual(record["goal"], "#618 から始めて、実験の結果が出るまで")
+        self.assertTrue(record["stop_rule"])
+
     def test_mode_a_rolls_over_with_handoff(self):
         condition = "PR を作る" + TOPIC.STOP_SENTENCE
         path = self.transcript("s", [goal_status(condition, sentinel=True), assistant(1000)])

@@ -117,6 +117,13 @@ source = ".config/herdr-app/mods/supervisor-board/mod.json"
 target = ".config/herdr-app/mods/supervisor-board/mod.json"
 mode = "link"
 
+# 新しいタブのメニューの「Claude Code」を hc-claude topic で起動する（docs/topic-sessions.md、Issue #99）。
+[[config]]
+name = "Herdr app のプログラムの表（Claude Code のタブの起動コマンド）"
+source = ".config/herdr-app/programs.json"
+target = ".config/herdr-app/programs.json"
+mode = "link"
+
 # main レイアウトの複製で、Changes パネルの中身だけを監督役ボードにしたもの。
 [[config]]
 name = "Herdr app レイアウト board"
