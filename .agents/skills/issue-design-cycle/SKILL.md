@@ -27,7 +27,7 @@ Draft / Revise は `issue-implementation-design`、反証は `adversarial-review
 - 同じ親 Issue の既存設計 artifact を検索し、重複作成しない。
 - GitHub への作成・更新は、ユーザーが明示的に依頼した場合だけ行う。
 
-GitHub 更新が許可されない場合は、後続実装が必要なときだけ Git 管理外 handoff に保存する。保存先は `git rev-parse --git-path codex-handoffs` 配下とし、絶対 path を返す。設計本文だけの依頼なら ready-to-paste artifact を返してよい。
+GitHub 更新が許可されない場合は、後続実装が必要なときだけ Git 管理外 handoff に保存する。保存先は `agent-handoff-dir --create` が出す directory 配下（`$session-handoff` の保存先）とし、絶対 path を返す。設計本文だけの依頼なら ready-to-paste artifact を返してよい。
 
 ## Artifact Contract
 

@@ -230,9 +230,9 @@ claude-token-metrics report --by task --since "$(date +%F)"   # <repo>#<n> の�
 ```
 
 - 手順の正本はプロンプトです。ワーカー側は [worker-prompt.md](../.config/herdr-core/claude/worker-prompt.md) の「文脈の区切りと引き継ぎ」、監督役側は [supervisor-prompt.md](../.config/herdr-core/claude/supervisor-prompt.md) の「ワーカーの引き継ぎ（文脈の区切り）」。
-- handoff は `issue-development-workflow` / `session-handoff` の形式（`workflow-progress/v1`）のまま、worktree の `git rev-parse --git-path codex-handoffs` の下（Git 管理外）に置きます。引き継ぐたびに同じファイルを更新します。
+- handoff は `issue-development-workflow` / `session-handoff` の形式（`workflow-progress/v1`）のまま、worktree で `agent-handoff-dir --create` が出す場所（`${XDG_STATE_HOME:-~/.local/state}/agent-handoffs/<リポジトリ名>/<worktree のディレクトリ名>`、Git 管理外）に置きます（#97。それまでの `git rev-parse --git-path codex-handoffs` は、Claude Code の worktree 隔離で書けなかった）。引き継ぐたびに同じファイルを更新します。
 - 同じ worktree を 2 つのワーカーが同時に編集しないよう、`resume-worker` は前のワーカーを止めて消えたことを確かめてから起動します。前のワーカーがまだ `working`、`role=worker` でない、見つからない（回数が分からない）ときは、何も止めず起動もしません。
-- `resume-worker` は handoff が `--cwd` の `codex-handoffs` の下にある既存ファイルの絶対 path であることを確かめます。中身（branch・HEAD・next safe action）が今の worktree と合うかは、新しいワーカーが確かめ、合わなければ推測で再開せず監督役に相談します。
+- `resume-worker` は handoff が `--cwd` の `agent-handoff-dir` の下（移行前の `codex-handoffs` の下も可）にある既存ファイルの絶対 path であることを確かめます。中身（branch・HEAD・next safe action）が今の worktree と合うかは、新しいワーカーが確かめ、合わなければ推測で再開せず監督役に相談します。
 - 引き継ぎ回数は新しいワーカーのラベル `handoffs` に残り、Herdr app の監督役ボードがワーカーの行に出します（`resume-worker` は前のワーカーのラベル `model`・`route` も引き継ぐ）。3 回を超える（4 回目の）引き継ぎは起動せず、監督役がユーザーに報告します。上限は `HC_SUPERVISOR_MAX_WORKER_HANDOFFS`（監督役の環境）で変えられます。
 - 起動し直したワーカーの閾値は、テンプレート（`claude-worker` / `claude-worker-sonnet`）どおり既定（閾値 180000、上限 225000）です。
 - 起動し直したワーカーのモデルは、前のワーカーのラベル `model` と同じです（下記「ワーカーのモデル」）。

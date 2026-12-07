@@ -83,8 +83,8 @@ capacity 今あと何個ワーカーを起動してよいか（slots）と、効
 resume-worker
          「【引き継ぎ】<handoff>」を送ったワーカー（--from、名前か tN）を片付け、同じ worktree（--cwd）で
          新しいワーカーを起動する。依頼文は「【再開】<handoff>」の行の後に REQUEST（前のワーカーへの依頼と同じ）を
-         付けたもの。handoff は --cwd の `git rev-parse --git-path codex-handoffs` の下にある既存ファイルの
-         絶対 path に限る。前のワーカーが role=worker でない、まだ動いている（working）、見つからないときは、
+         付けたもの。handoff は --cwd の `agent-handoff-dir` の下（移行前の codex-handoffs の下も可）にある
+         既存ファイルの絶対 path に限る。前のワーカーが role=worker でない、まだ動いている（working）、見つからないときは、
          何も止めず起動もしない。引き継ぎ回数をラベル handoffs に残し、上限
          （HC_SUPERVISOR_MAX_WORKER_HANDOFFS、既定 3）を超えるなら起動しない（ユーザーに報告する）。
          新しいワーカーの名前は --name、無ければ前のワーカーと同じ名前。
@@ -768,18 +768,24 @@ resume_worker() {
   ((!model_given)) || is_worker_model "$model" || die "--model は ${worker_models[*]} のどれかにしてください: $model"
   ((!effort_given)) || is_worker_effort "$effort" || die "--effort は ${worker_efforts[*]} のどれかにしてください: $effort"
 
-  # handoff は Git 管理外の codex-handoffs の下に限る（session-handoff の保存先）。
+  # handoff は Git 管理外の agent-handoff-dir の下に限る（session-handoff の保存先）。
+  # 移行前の codex-handoffs（agent-handoff-dir --legacy）の下も受け付ける（Issue #97）。
   [[ -d "$worktree" ]] || die "worktree がありません: $worktree"
-  local handoff_dir
-  handoff_dir="$(git -C "$worktree" rev-parse --path-format=absolute --git-path codex-handoffs 2>/dev/null)" \
+  local handoff_helper handoff_dir legacy_dir
+  handoff_helper="$(dirname "$(realpath -e "${BASH_SOURCE[0]}")")/agent-handoff-dir"
+  [[ -x "$handoff_helper" ]] || die "agent-handoff-dir がありません: $handoff_helper"
+  handoff_dir="$("$handoff_helper" -C "$worktree" 2>/dev/null)" \
+    || die "git の worktree ではありません: $worktree"
+  legacy_dir="$("$handoff_helper" -C "$worktree" --legacy 2>/dev/null)" \
     || die "git の worktree ではありません: $worktree"
   [[ "$handoff_path" == /* ]] || die "handoff は絶対 path で指定してください: $handoff_path"
   [[ -f "$handoff_path" && -s "$handoff_path" ]] || die "handoff がないか空です: $handoff_path"
-  local real_handoff real_dir
+  local real_handoff real_dir real_legacy
   real_handoff="$(realpath -e "$handoff_path")"
   real_dir="$(realpath -m "$handoff_dir")"
-  [[ "$real_handoff" == "$real_dir"/* ]] \
-    || die "handoff が $handoff_dir の下にありません（ワーカーの handoff は git rev-parse --git-path codex-handoffs に置きます）: $handoff_path"
+  real_legacy="$(realpath -m "$legacy_dir")"
+  [[ "$real_handoff" == "$real_dir"/* || "$real_handoff" == "$real_legacy"/* ]] \
+    || die "handoff が $handoff_dir の下にありません（ワーカーの handoff は agent-handoff-dir の出す場所に置きます）: $handoff_path"
 
   local json
   json="$(hc get "$from" --json 2>/dev/null)" \

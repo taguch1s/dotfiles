@@ -168,7 +168,7 @@ claude-token-metrics waste --waste-config ./waste.json --weights cache_read=0.1 
 | `supervisor_handoff_paths` | `["hc-supervisor/handoff.md"]` | 文字列の配列 |
 | `startup_cap` | 20 | 1 以上の整数 |
 | `handoff_tail` | 10 | 1 以上の整数 |
-| `handoff_write_paths` | `["codex-handoffs/", "hc-supervisor/handoff.md"]` | 文字列の配列 |
+| `handoff_write_paths` | `["agent-handoffs/", "codex-handoffs/", "hc-supervisor/handoff.md"]`（`agent-handoffs/` は `agent-handoff-dir` の保存先、`codex-handoffs/` は移行前の保存先。#97） | 文字列の配列 |
 | `task_branch_pattern` | `(?:^\|/)(?:issue\|epic)-(\d+)` | グループを 1 つ以上持つ正規表現（Python `re`）。最初のグループを Issue の番号とみなす（下の「タスク単位の集計」） |
 | `task_cwd_pattern` | `(?:^\|-)(?:issue\|epic)-(\d+)` | 同じ形の正規表現。ブランチの無い記録で、`cwd` の最後のフォルダ名に当てる（#53。下の「タスクの key」） |
 
