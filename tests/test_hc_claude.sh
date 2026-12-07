@@ -224,12 +224,17 @@ echo dev >"$HC_CLAUDE_ROLE_FILE"
 cat >"$fixture/bin/claude-topic" <<'EOF'
 #!/usr/bin/env bash
 dir="$(dirname "$0")"
-printf '%s|%s|%s|%s\n' "$PWD" "$*" "${HC_CLAUDE_ROLE-unset}" "${HC_CLAUDE_TOPIC_PID:+pid}" >>"$dir/topic-runs"
+printf '%s|%s|%s|%s|%s\n' "$PWD" "$*" "$#" "${HC_CLAUDE_ROLE-unset}" "${HC_CLAUDE_TOPIC_PID:+pid}" >>"$dir/topic-runs"
 base="$HC_CLAUDE_STATE_DIR/topic/t8"
 case "$(wc -l <"$dir/topic-runs")" in
   1) [[ -f "$base.pid" ]] || echo 'no pid file' >>"$dir/topic-runs"
      printf 'wt-a' >"$base.restart-worktree"; printf '/goal 目標' >"$base.restart" ;;
   2) printf '%s' "$TOPIC_OTHER" >"$base.restart-cwd"; printf '/goal 目標' >"$base.restart" ;;
+  # 目標の道具が無い /topic（Issue #101）: 同じ会話を --resume で続ける。worktree の印より優先する。
+  3) printf 'sess-1' >"$base.restart-resume"; printf 'wt-a' >"$base.restart-worktree"; printf '/goal 目標' >"$base.restart" ;;
+  # 会話を保存した場所（hook が書く <tN>.restart-cwd）で --resume する。引用符・$・` を含む条件も 1 引数のまま渡す。
+  4) printf 'sess-2' >"$base.restart-resume"; printf '%s' "$TOPIC_OTHER" >"$base.restart-cwd"
+     printf '%s' '/goal 目標 "q" $HOME `b`' >"$base.restart" ;;
 esac
 exit 4
 EOF
@@ -239,18 +244,22 @@ other="$fixture/other-worktree"
 mkdir -p "$topic_home" "$other" "$state/topic"
 echo old-goal >"$state/topic/t8.goal"
 echo old-resume >"$state/topic/t8.resume"
+echo old-request >"$state/topic/t8.topic-request"
 status=0
 (cd "$topic_home" && TOPIC_OTHER="$other" HC_TERMINAL_ID=t8 HC_CLAUDE_STATE_DIR="$state" \
   HC_CLAUDE_BIN="$fixture/bin/claude-topic" "$launcher" topic >/dev/null) || status=$?
-expected_runs="$topic_home||topic|pid
-$topic_home|-w wt-a /goal 目標|topic|pid
-$other|/goal 目標|topic|pid"
+expected_runs="$topic_home||0|topic|pid
+$topic_home|-w wt-a /goal 目標|3|topic|pid
+$other|/goal 目標|1|topic|pid
+$topic_home|--resume sess-1 /goal 目標|3|topic|pid
+$other|--resume sess-2 /goal 目標 \"q\" \$HOME \`b\`|3|topic|pid"
 [[ "$(cat "$fixture/bin/topic-runs")" == "$expected_runs" ]] \
-  && ok 'トピック: 作り直しの印があれば、同じタブのまま -w <名前> か worktree の中で起動し直す' \
+  && ok 'トピック: 作り直しの印があれば、同じタブのまま -w <名前>・worktree の中・--resume <id> で起動し直す' \
   || ng "トピックの起動し直しが違う: $(cat "$fixture/bin/topic-runs")"
 [[ "$status" == 4 && ! -e "$state/topic/t8.pid" && ! -e "$state/topic/t8.restart" ]] \
   && ok 'トピック: 印が無ければ claude の終了コードで終わり、印を片付ける' || ng "トピックの終わり方が違う: status=$status"
-[[ ! -e "$state/topic/t8.goal" && ! -e "$state/topic/t8.resume" ]] \
+[[ ! -e "$state/topic/t8.goal" && ! -e "$state/topic/t8.resume" && ! -e "$state/topic/t8.topic-request" \
+  && ! -e "$state/topic/t8.restart-resume" ]] \
   && ok 'トピック: 起動時に前の起動の目標と再開の知らせを消す' || ng 'トピック: 前の起動の目標・再開の知らせが残った'
 
 # 起動し直しでモデルが替われば、切り替え先もそのモデルに合わせる（fable → opus → fable）。

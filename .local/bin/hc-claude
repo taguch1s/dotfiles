@@ -42,16 +42,19 @@ EOF
 # 目標の途中で文脈の閾値を超えたときに書く <状態>/topic/<tN>.restart（新しい claude への最初の依頼文）が
 # あれば、同じタブのまま起動し直す。<tN>.restart-worktree があれば -w <名前>（タブの作業ディレクトリの
 # .claude/worktrees/<名前> に入り直す）、<tN>.restart-cwd があればその worktree の中で起動する。
+# <tN>.restart-resume（session id）があれば、--resume <id> を付けて同じ会話を続ける（<tN>.restart-cwd が
+# あればその中で。目標の道具が無い環境の /topic で、最初の依頼文の /goal で目標を設定するため）。
 run_topic() {
   if [[ -z "${HC_TERMINAL_ID:-}" ]]; then
     exec "${HC_CLAUDE_BIN:-claude}" "$@"
   fi
   local dir="${HC_CLAUDE_STATE_DIR:-$HOME/.local/state/hc-claude}/topic"
-  local base="$dir/$HC_TERMINAL_ID" home status request worktree cwd
+  local base="$dir/$HC_TERMINAL_ID" home status request worktree cwd resume
   home="$PWD"
   mkdir -p "$dir"
   # 前の起動の印を消す（古い目標・再開の知らせを、新しいセッションに持ち込まない）。
-  rm -f "$base.restart" "$base.restart-worktree" "$base.restart-cwd" "$base.goal" "$base.resume"
+  rm -f "$base.restart" "$base.restart-worktree" "$base.restart-cwd" "$base.restart-resume" \
+    "$base.topic-request" "$base.goal" "$base.resume"
   echo "$$" >"$base.pid"
   trap 'rm -f "'"$base.pid"'"' EXIT
   # hook が、この起動の仕組みの下のセッションだと分かるように（無ければ hook は何もしない）。
@@ -66,15 +69,24 @@ run_topic() {
     request="$(<"$base.restart")"
     worktree="$(cat "$base.restart-worktree" 2>/dev/null || true)"
     cwd="$(cat "$base.restart-cwd" 2>/dev/null || true)"
-    rm -f "$base.restart" "$base.restart-worktree" "$base.restart-cwd"
+    resume="$(cat "$base.restart-resume" 2>/dev/null || true)"
+    rm -f "$base.restart" "$base.restart-worktree" "$base.restart-cwd" "$base.restart-resume"
     args=()
-    if [[ "$worktree" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    if [[ "$resume" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]; then
+      # 会話はそれを始めた場所ごとに保存されるので、hook が選んだ場所（<tN>.restart-cwd）で続ける。
+      [[ -z "$cwd" || ! -d "$cwd" ]] || cd "$cwd"
+      args=(--resume "$resume")
+    elif [[ "$worktree" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
       args=(-w "$worktree")
     elif [[ -n "$cwd" && -d "$cwd" ]]; then
       cd "$cwd"
     fi
     [[ -z "$request" ]] || args+=("$request")
-    printf '\nhc-claude: 目標の途中なので、Claude Code を起動し直します（同じタブ %s のまま）。\n' "$HC_TERMINAL_ID"
+    if [[ -n "$resume" ]]; then
+      printf '\nhc-claude: 目標を設定するため、同じ会話のまま Claude Code を起動し直します（同じタブ %s のまま）。\n' "$HC_TERMINAL_ID"
+    else
+      printf '\nhc-claude: 目標の途中なので、Claude Code を起動し直します（同じタブ %s のまま）。\n' "$HC_TERMINAL_ID"
+    fi
   done
 }
 

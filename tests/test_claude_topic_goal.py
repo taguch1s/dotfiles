@@ -111,12 +111,121 @@ class TopicGoalTest(unittest.TestCase):
         self.assertIn(TOPIC.STOP_SENTENCE, SKILL.read_text(encoding="utf-8"))
 
     def test_skill_gives_goal_line_without_tool(self):
-        # 目標の道具が無い環境では、ユーザーが送る /goal の 1 行を出す（Issue #99）。
+        # 目標の道具が無い環境では、起動し直しを知らせ、最後の手段として手で打つ /goal の 1 行を出す（Issue #99・#101）。
         text = SKILL.read_text(encoding="utf-8")
         # 条件の 1 文は 1 か所だけにあり、/goal の行はその 1 文を空白なしで ARGUMENTS の直後に置く。
         self.assertEqual(text.count(TOPIC.STOP_SENTENCE), 1)
         self.assertRegex(text, r"(?m)^\s*/goal <ARGUMENTS><上の 1 文>$")
         self.assertIn("一覧に無い", text)
+        self.assertIn("同じ会話のまま Claude Code を起動し直して", text)
+        self.assertIn("手で打って", text)
+
+    def topic_turn(self, prompt, entries, session="s1", before=(), path=None, **stop_extra):
+        """`prompt` を送ったターン: before までの transcript で UserPromptSubmit を呼び、entries を足して
+        Stop を呼び、Stop の出力を返す。"""
+        path = path or str(self.root / f"{session}.jsonl")
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in before), encoding="utf-8")
+        self.call("UserPromptSubmit", session, path, prompt=prompt)
+        with open(path, "a", encoding="utf-8") as stream:
+            stream.write("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries))
+        return self.call("Stop", session, path, **stop_extra)
+
+    def test_topic_condition(self):
+        sentence = TOPIC.STOP_SENTENCE
+        self.assertEqual(TOPIC.topic_condition("/topic PR を作る"), "PR を作る" + sentence)
+        self.assertEqual(TOPIC.topic_condition("/topic  1 行目\n2 行目 "), "1 行目 2 行目" + sentence)
+        for prompt in ("/topic", "/topic   ", "/topics x", "PR を作る", "/goal x", None):
+            self.assertIsNone(TOPIC.topic_condition(prompt), prompt)
+
+    def test_topic_without_goal_tool_restarts_with_goal_in_same_session(self):
+        # 道具が無く目標が設定されないまま /topic のターンが終わったら、同じ会話を /goal 付きで起動し直す（Issue #101）。
+        out = self.topic_turn("/topic Issue #12 の PR を作る", [assistant(1000, "起動し直して目標を設定します。")])
+        self.assertFalse(out["continue"])
+        self.assertEqual(self.stopped, [True])
+        base = self.root / "state" / "topic" / "t9"
+        self.assertEqual(Path(f"{base}.restart").read_text(), "/goal Issue #12 の PR を作る" + TOPIC.STOP_SENTENCE)
+        self.assertEqual(Path(f"{base}.restart-resume").read_text(), "s1")
+        self.assertFalse(Path(f"{base}.topic-request").exists())
+        self.assertFalse(Path(f"{base}.restart-worktree").exists())
+        # 起動し直した会話（同じ session）で /goal が goal_status を残すと、ユーザーの言葉で記録する。
+        path = self.transcript("s1", [assistant(1000), goal_status("Issue #12 の PR を作る" + TOPIC.STOP_SENTENCE,
+                                                                   sentinel=True), assistant(1000)])
+        self.call("UserPromptSubmit", "s1", path, prompt="/goal Issue #12 の PR を作る" + TOPIC.STOP_SENTENCE)
+        self.assertEqual(self.record()["goal"], "Issue #12 の PR を作る")
+        self.assertEqual(self.record()["sessions"], ["s1"])
+        # 同じ控えで起動し直しを繰り返さない。
+        self.assertIsNone(self.call("Stop", "s1", path))
+        self.assertEqual(self.stopped, [True])
+
+    def test_topic_with_goal_tool_does_not_restart(self):
+        condition = "PR を作る" + TOPIC.STOP_SENTENCE
+        out = self.topic_turn("/topic PR を作る", [goal_status(condition, sentinel=True), assistant(1000)])
+        self.assertIsNone(out)
+        self.assertEqual(self.stopped, [])
+        self.assertEqual(self.record()["goal"], "PR を作る")
+        self.assertFalse((self.root / "state" / "topic" / "t9.restart").exists())
+        self.assertFalse((self.root / "state" / "topic" / "t9.topic-request").exists())
+
+    def test_topic_with_goal_tool_multiline_does_not_restart(self):
+        # 道具には改行を替えずに渡す。hook の条件（改行を空白に）と文字列が違っても、設定できたと分かる（レビュー F1）。
+        out = self.topic_turn("/topic 1 行目\n2 行目", [goal_status("1 行目\n2 行目" + TOPIC.STOP_SENTENCE), assistant(1000)])
+        self.assertIsNone(out)
+        self.assertEqual(self.stopped, [])
+        self.assertEqual(self.record()["goal"], "1 行目\n2 行目")
+        # 印（sentinel）付きなら、条件の言い回しが変わっていても設定できたとみなす。
+        out = self.topic_turn("/topic 別の目標", [goal_status("別の目標です" + TOPIC.STOP_SENTENCE, sentinel=True),
+                                                   assistant(1000)], session="s2")
+        self.assertIsNone(out)
+        self.assertEqual(self.stopped, [])
+
+    def test_earlier_goal_evaluation_does_not_count_as_set(self):
+        # 前からの目標の評価（印なし・別の条件）がターンの中にあっても、/topic の目標は設定されていない。
+        old = goal_status("前の目標")
+        out = self.topic_turn("/topic 新しい目標", [old, assistant(1000)], before=[old, assistant(1000)])
+        self.assertFalse(out["continue"])
+        self.assertEqual(self.stopped, [True])
+        # /topic の前に同じ条件の目標があっても、このターンの物ではないので数えない。
+        same = goal_status("目標" + TOPIC.STOP_SENTENCE, sentinel=True)
+        out = self.topic_turn("/topic 目標", [assistant(1000)], session="s3", before=[same, assistant(1000)])
+        self.assertFalse(out["continue"])
+
+    def test_topic_restart_resumes_where_the_session_is_stored(self):
+        # 会話は始めた場所ごとに保存されるので、transcript の置き場所に合う作業ディレクトリで --resume する（レビュー F2）。
+        worktree = self.home + "/.claude/worktrees/wt-a"
+        os.makedirs(worktree)
+        path = str(self.root / "projects" / TOPIC.project_key(worktree) / "s1.jsonl")
+        out = self.topic_turn("/topic PR を作る", [assistant(1000)], path=path, cwd=worktree + "/sub")
+        self.assertFalse(out["continue"])
+        base = self.root / "state" / "topic" / "t9"
+        self.assertEqual(Path(f"{base}.restart-cwd").read_text(), worktree)
+        # タブの作業ディレクトリで始めた会話なら、worktree に入っていてもタブの作業ディレクトリで続ける。
+        Path(f"{base}.restart-cwd").unlink()
+        path = str(self.root / "projects" / TOPIC.project_key(self.home) / "s2.jsonl")
+        self.topic_turn("/topic PR を作る", [assistant(1000)], session="s2", path=path, cwd=worktree)
+        self.assertFalse(Path(f"{base}.restart-cwd").exists())
+        self.assertEqual(Path(f"{base}.restart-resume").read_text(), "s2")
+
+    def test_topic_request_is_for_that_turn_only(self):
+        path = self.transcript("s1", [assistant(1000)])
+        self.call("UserPromptSubmit", "s1", path, prompt="/topic PR を作る")
+        self.call("UserPromptSubmit", "s1", path, prompt="やっぱりやめて")
+        self.assertIsNone(self.call("Stop", "s1", path))
+        # 別のセッションの控えでは起動し直さない。
+        self.call("UserPromptSubmit", "s1", path, prompt="/topic PR を作る")
+        self.assertIsNone(self.call("Stop", "s2", self.transcript("s2", [assistant(1000)])))
+        self.assertEqual(self.stopped, [])
+
+    def test_topic_restart_failure_asks_user_to_type_goal(self):
+        TOPIC.stop_claude = lambda env: False
+        out = self.topic_turn("/topic PR を作る", [assistant(1000)])
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("/goal PR を作る" + TOPIC.STOP_SENTENCE, out["reason"])
+        self.assertIn("手で打って", out["reason"])
+        base = self.root / "state" / "topic" / "t9"
+        for suffix in (".restart", ".restart-resume", ".restart-cwd", ".topic-request"):
+            self.assertFalse(Path(f"{base}{suffix}").exists(), suffix)
+        self.assertIsNone(self.call("Stop", "s1", self.transcript("s1", [assistant(1000)]), stop_hook_active=True))
 
     def test_herdr_tab_runs_hc_claude_topic(self):
         # Herdr の新しいタブの「Claude Code」は programs.json の run で起動する（Issue #99）。
