@@ -110,7 +110,7 @@ hc のセッションでの扱い:
 | `hc-claude` の引数に `--add-dir` | 採らない | 対話セッションで信頼されていないフォルダを足すと、先に信頼の確認を出す（permissions の Working directories の注、v2.1.326 以降）。ワーカーが起動時に止まりうる。足したフォルダの `.claude/skills` なども読み込む |
 | hc のセッションで sandbox を有効にする | 採らない | #26 の判断（上記「なぜ sandbox をやめたか」）と逆になる |
 
-足したのは `~/.claude/projects`（transcript）、`~/.local/share/claude-token-metrics`（トークン記録）、`~/.local/share/hc-supervisor`（監督役の判断・ボード・handoff）の 3 つです。ユーザー設定（リポジトリ版 `.claude/settings.json`）は変えないので、手動で開いたセッションの読み取りの制限は弱まりません。`tests/test_hc_claude.sh` が、`session-settings.json` の `additionalDirectories` がこの 3 つだけであること、ユーザー設定の block が `true` のままであることを検査します（`hc-claude` が `--add-dir` を渡さないことは、起動引数の完全一致の検査で確かめています）。
+足したのは `~/.claude/projects`（transcript）、`~/.local/share/claude-token-metrics`（トークン記録）、`~/.local/share/hc-supervisor`（監督役の判断・ボード・handoff）、`~/.local/state/agent-handoffs`（ワーカーの handoff。`agent-handoff-dir` の保存先、#97）の 4 つです。ユーザー設定（リポジトリ版 `.claude/settings.json`）は変えないので、手動で開いたセッションの読み取りの制限は弱まりません。`tests/test_hc_claude.sh` が、`session-settings.json` の `additionalDirectories` がこの 4 つだけであること、ユーザー設定の block が `true` のままであることを検査します（`hc-claude` が `--add-dir` を渡さないことは、起動引数の完全一致の検査で確かめています）。
 
 `additionalDirectories` では、実行時に決まる path・その場のコード・解析器が追えないコマンドの確認は消えません。ワーカーには [worker-prompt.md](../.config/herdr-core/claude/worker-prompt.md) の「作業ディレクトリの外を読む」で、集計を scratchpad のスクリプト 1 本にして変数も `cd` もない 1 コマンドで実行する、`sed -i` ではなく Edit ツールを使う、などの書き方を指示しています。スクリプトで読むのも作業ディレクトリと上の 3 つだけにし、それ以外の外を読む必要があるときは監督役に相談させます。
 

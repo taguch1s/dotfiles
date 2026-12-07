@@ -69,7 +69,7 @@
 
 `~/.claude/settings.json` の `permissions.blockReadsOutsideWorkingDirectories: true` は hc のセッションでも外せず、`bypassPermissions` でも次の Bash は許可の確認で止まります（止まるたびに監督役が手で答えることになる）。
 
-- 作業ディレクトリ（cwd、`--add-dir`、設定の `additionalDirectories`）の外の path を引数・リダイレクト先に書いたコマンド。hc のセッションでは、計測の記録 `~/.claude/projects`・`~/.local/share/claude-token-metrics`・`~/.local/share/hc-supervisor` を作業ディレクトリに足してあるので、これらは止まらない。
+- 作業ディレクトリ（cwd、`--add-dir`、設定の `additionalDirectories`）の外の path を引数・リダイレクト先に書いたコマンド。hc のセッションでは、計測の記録 `~/.claude/projects`・`~/.local/share/claude-token-metrics`・`~/.local/share/hc-supervisor` と、handoff の置き場所 `~/.local/state/agent-handoffs` を作業ディレクトリに足してあるので、これらは止まらない。
 - 実行時に決まる path（シェル変数、`$(…)`、`xargs`）を含むコマンド。
 - インタープリタにその場でコードを渡すコマンド（`python3 -c`、`python3 -` とヒアドキュメント、`bash -c`、`node -e` など）。
 - シェルの解析器が追えないコマンド（`cd` を何度もする、サブシェル）、安全と分からない環境変数の前置き（`FOO=1 <コマンド>`）、許可リストにない `sed` のスクリプト（`sed -i` など）。
