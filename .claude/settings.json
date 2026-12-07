@@ -34,6 +34,11 @@
             "type": "command",
             "command": "~/.local/bin/dotfiles-autosync || true",
             "timeout": 30
+          },
+          {
+            "type": "command",
+            "command": "~/.local/bin/claude-topic-goal",
+            "timeout": 10
           }
         ]
       }
@@ -49,6 +54,11 @@
             "type": "command",
             "command": "~/.local/bin/claude-context-guard",
             "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "~/.local/bin/claude-topic-goal",
+            "timeout": 10
           }
         ]
       }
@@ -59,6 +69,11 @@
           {
             "type": "command",
             "command": "~/.local/bin/claude-context-guard",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "~/.local/bin/claude-topic-goal",
             "timeout": 10
           }
         ]
@@ -80,6 +95,11 @@
           {
             "type": "command",
             "command": "~/.local/bin/awake-hook off"
+          },
+          {
+            "type": "command",
+            "command": "~/.local/bin/claude-topic-goal",
+            "timeout": 10
           }
         ]
       }

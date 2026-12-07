@@ -232,6 +232,23 @@ def trial_compaction(payload, env, session_id):
     return json.dumps(output, ensure_ascii=False)
 
 
+def topic_goal_active(env):
+    """手動のトピックのセッション（hc-claude topic）で目標が進行中か。そのときの文脈の知らせは
+    claude-topic-goal が形（作り直す・自動要約で続ける）に合わせて出すので、ここでは出さない（Issue #95）。"""
+    terminal = env.get("HC_TERMINAL_ID", "")
+    if not env.get("HC_CLAUDE_TOPIC_PID") or not re.fullmatch(r"[A-Za-z0-9_-]+", terminal):
+        return False
+    base = Path(env.get("HC_CLAUDE_STATE_DIR") or Path.home() / ".local" / "state" / "hc-claude") / "topic"
+    try:
+        goal_id = (base / f"{terminal}.goal").read_text(encoding="utf-8").strip()
+        if not re.fullmatch(r"[A-Za-z0-9-]+", goal_id):
+            return False
+        record = json.loads((base / "goals" / f"{goal_id}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(record, dict) and record.get("status") == "active"
+
+
 def run(stdin_text, env):
     """hook の出力（JSON 文字列）を返す。何も出さないときは空文字列。"""
     payload = json.loads(stdin_text)
@@ -243,6 +260,8 @@ def run(stdin_text, env):
     if payload.get("agent_id") or event not in SUPPORTED_EVENTS | {"SessionStart"}:
         return ""
     if not isinstance(session_id, str) or not SESSION_ID.fullmatch(session_id):
+        return ""
+    if event != "SessionStart" and topic_goal_active(env):
         return ""
     trial = is_trial(env, transcript)
     if event == "SessionStart":

@@ -1,0 +1,194 @@
+"""claude-topic-goal（手動のトピックのセッションの目標と作り直し、Issue #95）を検証する。"""
+
+import importlib.machinery
+import importlib.util
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / ".local" / "bin" / "claude-topic-goal"
+LOADER = importlib.machinery.SourceFileLoader("claude_topic_goal", str(SCRIPT))
+SPEC = importlib.util.spec_from_loader("claude_topic_goal", LOADER)
+TOPIC = importlib.util.module_from_spec(SPEC)
+sys.modules["claude_topic_goal"] = TOPIC
+LOADER.exec_module(TOPIC)
+
+GUARD_SCRIPT = ROOT / ".local" / "bin" / "claude-context-guard"
+GUARD_LOADER = importlib.machinery.SourceFileLoader("claude_context_guard_for_topic", str(GUARD_SCRIPT))
+GUARD_SPEC = importlib.util.spec_from_loader("claude_context_guard_for_topic", GUARD_LOADER)
+GUARD = importlib.util.module_from_spec(GUARD_SPEC)
+GUARD_LOADER.exec_module(GUARD)
+
+SKILL = ROOT / ".agents" / "skills" / "topic" / "SKILL.md"
+
+
+def assistant(tokens, text="作業中"):
+    return {"type": "assistant", "message": {"content": [{"type": "text", "text": text}], "usage": {
+        "input_tokens": tokens, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 1}}}
+
+
+def goal_status(condition, **extra):
+    return {"type": "attachment", "attachment": {"type": "goal_status", "condition": condition, "met": False, **extra}}
+
+
+class TopicGoalTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+        self.home = str(self.root / "repo")
+        self.env = {"HC_CLAUDE_TOPIC_PID": "4242", "HC_TERMINAL_ID": "t9", "HC_CLAUDE_STATE_DIR": str(self.root / "state"),
+                    "HC_CLAUDE_TOPIC_HOME": self.home}
+        self.labels = []
+        self.stopped = []
+        self.saved = (TOPIC.set_labels, TOPIC.stop_claude)
+        TOPIC.set_labels = lambda terminal, record: self.labels.append(dict(record))
+        TOPIC.stop_claude = lambda env: self.stopped.append(True) or True
+        self.handoff = self.root / "handoff.md"
+        self.handoff.write_text("handoff\n")
+
+    def tearDown(self):
+        TOPIC.set_labels, TOPIC.stop_claude = self.saved
+        self.directory.cleanup()
+
+    def transcript(self, name, entries):
+        path = self.root / f"{name}.jsonl"
+        path.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries), encoding="utf-8")
+        return str(path)
+
+    def call(self, event, session, transcript, env=None, **extra):
+        payload = {"hook_event_name": event, "session_id": session, "transcript_path": transcript, **extra}
+        output = TOPIC.run(json.dumps(payload), self.env if env is None else env)
+        return json.loads(output) if output else None
+
+    def record(self):
+        return TOPIC.current_record(self.env, "t9")
+
+    def test_outside_topic_sessions_does_nothing(self):
+        path = self.transcript("s", [goal_status("x"), assistant(300_000)])
+        for env in ({}, {"HC_TERMINAL_ID": "t9"}, {"HC_CLAUDE_TOPIC_PID": "1"}):
+            self.assertIsNone(self.call("PostToolUse", "s1", path, env=env))
+        self.assertFalse((self.root / "state").exists())
+
+    def test_no_goal_does_nothing(self):
+        path = self.transcript("s", [assistant(300_000)])
+        self.assertIsNone(self.call("PostToolUse", "s1", path))
+        self.assertIsNone(self.call("Stop", "s1", path))
+        self.assertIsNone(self.record())
+
+    def test_topic_goal_is_recorded_verbatim_and_rules_sent_once(self):
+        path = self.transcript("s", [goal_status("Issue #12 の PR を作る" + TOPIC.STOP_SENTENCE, sentinel=True), assistant(1000)])
+        out = self.call("PostToolUse", "s1", path)
+        record = self.record()
+        self.assertEqual(record["goal"], "Issue #12 の PR を作る")
+        self.assertTrue(record["stop_rule"])
+        self.assertEqual(record["mode"], "A")
+        self.assertIn("PushNotification", out["hookSpecificOutput"]["additionalContext"])
+        self.assertNotIn("一時停止", out["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(self.labels[-1]["goal"], "Issue #12 の PR を作る")
+        self.assertIsNone(self.call("PostToolUse", "s1", path))
+
+    def test_builtin_goal_without_stop_sentence_gets_fallback_rule(self):
+        path = self.transcript("s", [goal_status("テストを通す"), assistant(1000)])
+        out = self.call("UserPromptSubmit", "s1", path)
+        self.assertFalse(self.record()["stop_rule"])
+        self.assertIn("一時停止", out["hookSpecificOutput"]["additionalContext"])
+
+    def test_modes_alternate_per_new_goal(self):
+        modes = []
+        for index in range(3):
+            path = self.transcript(f"s{index}", [goal_status(f"目標 {index}"), assistant(1000)])
+            self.call("PostToolUse", f"s{index}", path)
+            modes.append(self.record()["mode"])
+        self.assertEqual(modes, ["A", "B", "A"])
+
+    def test_skill_sentence_matches_hook(self):
+        self.assertIn(TOPIC.STOP_SENTENCE, SKILL.read_text(encoding="utf-8"))
+
+    def test_mode_a_rolls_over_with_handoff(self):
+        condition = "PR を作る" + TOPIC.STOP_SENTENCE
+        path = self.transcript("s", [goal_status(condition, sentinel=True), assistant(1000)])
+        self.call("PostToolUse", "s1", path)
+        path = self.transcript("s", [goal_status(condition, sentinel=True), assistant(210_000)])
+        out = self.call("PostToolUse", "s1", path)
+        self.assertIn(TOPIC.HANDOFF_PREFIX, out["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(self.record()["pending"], "s1")
+        # handoff の行が無ければ、一度だけ止まらせない。
+        blocked = self.call("Stop", "s1", path)
+        self.assertEqual(blocked["decision"], "block")
+        self.assertIsNone(self.call("Stop", "s1", path, stop_hook_active=True))
+        self.assertEqual(self.stopped, [])
+        done = self.call("Stop", "s1", path, cwd=self.home + "/.claude/worktrees/topic-a/sub",
+                         last_assistant_message=f"書きました。\n{TOPIC.HANDOFF_PREFIX} {self.handoff}")
+        self.assertFalse(done["continue"])
+        self.assertEqual(self.stopped, [True])
+        base = self.root / "state" / "topic" / "t9"
+        self.assertEqual(Path(f"{base}.restart").read_text(), "/goal " + condition)
+        self.assertEqual(Path(f"{base}.restart-worktree").read_text(), "topic-a")
+        self.assertFalse(Path(f"{base}.restart-cwd").exists())
+        self.assertEqual(self.record()["rollovers"], 1)
+        # 起動し直した claude: SessionStart で handoff を知らせ、同じ目標の記録に session を足す。
+        start = self.call("SessionStart", "s2", "", source="startup")
+        self.assertIn(str(self.handoff), start["hookSpecificOutput"]["additionalContext"])
+        self.assertIsNone(self.call("SessionStart", "s2", "", source="startup"))
+        path2 = self.transcript("s2", [goal_status(condition, sentinel=True), assistant(1000)])
+        self.call("PostToolUse", "s2", path2)
+        self.assertEqual(self.record()["sessions"], ["s1", "s2"])
+        self.assertEqual(self.record()["mode"], "A")
+
+    def test_worktree_outside_home_restarts_in_cwd(self):
+        self.assertEqual(TOPIC.restart_place("/r", "/r/.claude/worktrees/x"), ("x", None))
+        self.assertEqual(TOPIC.restart_place("/r", "/other/wt"), (None, "/other/wt"))
+        self.assertEqual(TOPIC.restart_place("/r", "/r"), (None, None))
+
+    def test_rollover_cap_stops_without_restart(self):
+        path = self.transcript("s", [goal_status("目標"), assistant(1000)])
+        self.call("PostToolUse", "s1", path)
+        record = self.record()
+        record["rollovers"] = TOPIC.MAX_ROLLOVERS
+        TOPIC.save_record(self.env, record)
+        path = self.transcript("s", [goal_status("目標"), assistant(210_000)])
+        out = self.call("PostToolUse", "s1", path)
+        self.assertIn("上限", out["hookSpecificOutput"]["additionalContext"])
+        done = self.call("Stop", "s1", path, last_assistant_message=f"{TOPIC.HANDOFF_PREFIX} {self.handoff}")
+        self.assertFalse(done["continue"])
+        self.assertEqual(self.stopped, [])
+        self.assertEqual(self.record()["status"], "capped")
+        self.assertFalse((self.root / "state" / "topic" / "t9.restart").exists())
+
+    def test_mode_b_keeps_going(self):
+        self.call("PostToolUse", "s0", self.transcript("s0", [goal_status("最初"), assistant(1000)]))
+        path = self.transcript("s", [goal_status("目標"), assistant(1000)])
+        self.call("PostToolUse", "s1", path)
+        self.assertEqual(self.record()["mode"], "B")
+        path = self.transcript("s", [goal_status("目標"), assistant(210_000)])
+        out = self.call("PostToolUse", "s1", path)
+        self.assertIn("handoff も書かずに", out["hookSpecificOutput"]["additionalContext"])
+        self.assertIsNone(self.record()["pending"])
+        self.assertIsNone(self.call("Stop", "s1", path))
+
+    def test_goal_met_asks_for_notification_once(self):
+        path = self.transcript("s", [goal_status("目標"), assistant(1000)])
+        self.call("PostToolUse", "s1", path)
+        path = self.transcript("s", [goal_status("目標"), assistant(1000), goal_status("目標", met=True)])
+        out = self.call("Stop", "s1", path)
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("PushNotification", out["reason"])
+        self.assertEqual(self.record()["status"], "reached")
+        self.assertIsNone(self.call("Stop", "s1", path))
+
+    def test_context_guard_defers_to_topic_while_goal_active(self):
+        path = self.transcript("s", [goal_status("目標"), assistant(1000)])
+        self.call("PostToolUse", "s1", path)
+        self.assertTrue(GUARD.topic_goal_active(self.env))
+        self.assertFalse(GUARD.topic_goal_active({**self.env, "HC_CLAUDE_TOPIC_PID": ""}))
+        record = self.record()
+        record["status"] = "reached"
+        TOPIC.save_record(self.env, record)
+        self.assertFalse(GUARD.topic_goal_active(self.env))
+
+
+if __name__ == "__main__":
+    unittest.main()
