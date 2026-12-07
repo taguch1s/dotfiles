@@ -35,7 +35,10 @@ Issue #95 です。Herdr app で手で開いたトピックごとの Claude Code
 1. 文脈が閾値（手動のセッションは 200k）を超えると、hook がセッションに知らせる: 進行中の作業単位を終え、`/session-handoff` で handoff を書き、最後の行に `TOPIC-HANDOFF: <handoff の絶対 path>` を書いてターンを終える。
 2. ターンを終えるとき（Stop）、hook がその行と handoff のファイルを確かめ、`<tN>.restart`（`/goal <条件>`）と再開の知らせ（`<tN>.resume`）を書いて、claude を SIGTERM で止める。行が無ければ、一度だけ止まらせずに書くよう知らせる。
 3. `hc-claude topic` が同じタブで claude を起動し直す。最初の依頼文の `/goal <条件>` で同じ目標が設定され、SessionStart で handoff の path と回数が知らされる。
-4. 作り直しが 3 回に達していたら、起動し直さず、handoff を書いてスマホに知らせて止まる。
+4. 作り直しが 3 回に達していたら、起動し直さず、handoff を書いてスマホに知らせて止まる。そのあと同じセッションで話し続けても、回数は 0 に戻らない（同じ条件・同じセッションは新しい目標として数えない）。
+5. claude を止める直前に、その pid の親がまだ `hc-claude topic` かを確かめる。止められなかったときは、作り直しの印と再開の知らせを消す。
+
+`hc-claude topic` は起動時に、前の起動の目標（`<tN>.goal`）と再開の知らせ（`<tN>.resume`）を消す。文脈の知らせを `claude-context-guard` から `claude-topic-goal` に任せるのは、目標の記録にそのセッションが入っているときだけで、目標の無いセッションは今まで通り `claude-context-guard` が知らせる。
 
 hook は sandbox の外で動くので、ユーザーの操作も権限の確認も要りません。
 

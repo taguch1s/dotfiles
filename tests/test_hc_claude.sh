@@ -236,7 +236,9 @@ EOF
 chmod +x "$fixture/bin/claude-topic"
 topic_home="$fixture/topic-home"
 other="$fixture/other-worktree"
-mkdir -p "$topic_home" "$other"
+mkdir -p "$topic_home" "$other" "$state/topic"
+echo old-goal >"$state/topic/t8.goal"
+echo old-resume >"$state/topic/t8.resume"
 status=0
 (cd "$topic_home" && TOPIC_OTHER="$other" HC_TERMINAL_ID=t8 HC_CLAUDE_STATE_DIR="$state" \
   HC_CLAUDE_BIN="$fixture/bin/claude-topic" "$launcher" topic >/dev/null) || status=$?
@@ -248,6 +250,8 @@ $other|/goal 目標|topic|pid"
   || ng "トピックの起動し直しが違う: $(cat "$fixture/bin/topic-runs")"
 [[ "$status" == 4 && ! -e "$state/topic/t8.pid" && ! -e "$state/topic/t8.restart" ]] \
   && ok 'トピック: 印が無ければ claude の終了コードで終わり、印を片付ける' || ng "トピックの終わり方が違う: status=$status"
+[[ ! -e "$state/topic/t8.goal" && ! -e "$state/topic/t8.resume" ]] \
+  && ok 'トピック: 起動時に前の起動の目標と再開の知らせを消す' || ng 'トピック: 前の起動の目標・再開の知らせが残った'
 
 # 起動し直しでモデルが替われば、切り替え先もそのモデルに合わせる（fable → opus → fable）。
 cat >"$fixture/bin/claude-switch-model" <<'EOF'

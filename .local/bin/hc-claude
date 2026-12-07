@@ -50,7 +50,8 @@ run_topic() {
   local base="$dir/$HC_TERMINAL_ID" home status request worktree cwd
   home="$PWD"
   mkdir -p "$dir"
-  rm -f "$base.restart" "$base.restart-worktree" "$base.restart-cwd"
+  # 前の起動の印を消す（古い目標・再開の知らせを、新しいセッションに持ち込まない）。
+  rm -f "$base.restart" "$base.restart-worktree" "$base.restart-cwd" "$base.goal" "$base.resume"
   echo "$$" >"$base.pid"
   trap 'rm -f "'"$base.pid"'"' EXIT
   # hook が、この起動の仕組みの下のセッションだと分かるように（無ければ hook は何もしない）。

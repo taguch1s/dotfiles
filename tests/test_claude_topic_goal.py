@@ -3,6 +3,8 @@
 import importlib.machinery
 import importlib.util
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -182,12 +184,71 @@ class TopicGoalTest(unittest.TestCase):
     def test_context_guard_defers_to_topic_while_goal_active(self):
         path = self.transcript("s", [goal_status("目標"), assistant(1000)])
         self.call("PostToolUse", "s1", path)
-        self.assertTrue(GUARD.topic_goal_active(self.env))
-        self.assertFalse(GUARD.topic_goal_active({**self.env, "HC_CLAUDE_TOPIC_PID": ""}))
+        self.assertTrue(GUARD.topic_goal_active(self.env, "s1"))
+        self.assertFalse(GUARD.topic_goal_active({**self.env, "HC_CLAUDE_TOPIC_PID": ""}, "s1"))
+        # 目標を捨てて開き直した、目標の無いセッションには今まで通り知らせる。
+        self.assertFalse(GUARD.topic_goal_active(self.env, "s-other"))
         record = self.record()
         record["status"] = "reached"
         TOPIC.save_record(self.env, record)
-        self.assertFalse(GUARD.topic_goal_active(self.env))
+        self.assertFalse(GUARD.topic_goal_active(self.env, "s1"))
+
+    def test_capped_goal_is_not_restarted_in_same_session(self):
+        path = self.transcript("s", [goal_status("目標"), assistant(1000)])
+        self.call("PostToolUse", "s1", path)
+        record = self.record()
+        record["status"] = "capped"
+        record["rollovers"] = TOPIC.MAX_ROLLOVERS
+        TOPIC.save_record(self.env, record)
+        self.call("PostToolUse", "s1", path)
+        after = self.record()
+        self.assertEqual((after["id"], after["status"], after["rollovers"]),
+                         (record["id"], "capped", TOPIC.MAX_ROLLOVERS))
+
+    def test_failed_stop_clears_restart_and_resume(self):
+        TOPIC.stop_claude = lambda env: False
+        condition = "PR を作る"
+        path = self.transcript("s", [goal_status(condition), assistant(1000)])
+        self.call("PostToolUse", "s1", path)
+        path = self.transcript("s", [goal_status(condition), assistant(210_000)])
+        self.call("PostToolUse", "s1", path)
+        self.assertIsNone(self.call("Stop", "s1", path, cwd="/elsewhere",
+                                    last_assistant_message=f"{TOPIC.HANDOFF_PREFIX} {self.handoff}"))
+        base = self.root / "state" / "topic" / "t9"
+        for suffix in (".restart", ".restart-cwd", ".resume"):
+            self.assertFalse(Path(f"{base}{suffix}").exists(), suffix)
+
+    def test_guard_is_not_loaded_outside_topic_sessions(self):
+        script = (f"import importlib.machinery,importlib.util,json\n"
+                  f"l=importlib.machinery.SourceFileLoader('t',{str(SCRIPT)!r})\n"
+                  f"m=importlib.util.module_from_spec(importlib.util.spec_from_loader('t',l)); l.exec_module(m)\n"
+                  f"m.GUARD_PATH='/nonexistent'\n"
+                  f"print(repr(m.run(json.dumps({{'hook_event_name':'PostToolUse','session_id':'s'}}), {{}})), m.GUARD)\n")
+        helper = self.root / "helper.py"
+        helper.write_text(script)
+        out = subprocess.run([sys.executable, str(helper)], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(out.strip(), "'' None")
+
+    def test_stop_claude_kills_the_child_of_the_wrapper(self):
+        # 実 process で: この test（wrapper）→ sh（claude の代わり）→ python（hook）。hook が sh を止める。
+        helper = self.root / "stop.py"
+        helper.write_text(
+            "import importlib.machinery,importlib.util,os,sys\n"
+            f"l=importlib.machinery.SourceFileLoader('t',{str(SCRIPT)!r})\n"
+            "m=importlib.util.module_from_spec(importlib.util.spec_from_loader('t',l)); l.exec_module(m)\n"
+            "print(m.claude_pid(os.environ), m.stop_claude(os.environ), flush=True)\n")
+        env = {**os.environ, "HC_CLAUDE_TOPIC_PID": str(os.getpid())}
+        child = subprocess.Popen(["sh", "-c", f"{sys.executable} {helper}; sleep 30"], env=env,
+                                 stdout=subprocess.PIPE, text=True)
+        try:
+            line = child.stdout.readline().split()
+            self.assertEqual(line, [str(child.pid), "True"])
+            self.assertEqual(child.wait(timeout=10), -15)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+            child.stdout.close()
 
 
 if __name__ == "__main__":
