@@ -109,3 +109,7 @@ handoff = "issue-71-fetch-deploy-from-dev.md"
 [[issue_branch]]
 branch = "feature/issue-88-reply-no-records"
 handoff = "issue-88-reply-no-records.md"
+
+[[issue_branch]]
+branch = "feature/topic-session-rollover"
+handoff = "issue-95-topic-session-rollover.md"
