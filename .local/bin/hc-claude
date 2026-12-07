@@ -18,6 +18,10 @@ usage() {
 Usage: hc-claude supervisor [claude の引数...]
        hc-claude supervisor [--model fable|opus] [claude の引数...]
        hc-claude worker [--model opus|sonnet] [--effort low|medium|high|xhigh|max] [claude の引数...]
+       hc-claude topic [claude の引数...]
+
+topic は手動のトピックのセッション（Herdr app のタブから起動する）。権限・設定は手動のままで、
+目標（/topic）の途中で文脈の閾値を超えたら、同じタブのまま起動し直す（docs/topic-sessions.md）。
 
 役割のシステムプロンプトと hc 用の settings を付けて、claude を権限確認なしで起動する。
 dev ディストリ（/etc/dotfiles-role が dev）でだけ動く。
@@ -31,8 +35,52 @@ effort は監督役 high、ワーカーは既定 medium で、ワーカーだけ
 EOF
 }
 
+# 手動のトピックのセッション（Herdr app の「Claude Code」タブから起動する。docs/topic-sessions.md）。
+# 権限・sandbox・設定は手動のまま（~/.claude/settings.json）で、bypassPermissions・役割のプロンプト・
+# hc 用 settings を付けない。権限を広げないので dev ディストリの確認もしない。
+# hc の外では claude に置き換わる。hc の中では claude を子として動かし、claude-topic-goal hook が
+# 目標の途中で文脈の閾値を超えたときに書く <状態>/topic/<tN>.restart（新しい claude への最初の依頼文）が
+# あれば、同じタブのまま起動し直す。<tN>.restart-worktree があれば -w <名前>（タブの作業ディレクトリの
+# .claude/worktrees/<名前> に入り直す）、<tN>.restart-cwd があればその worktree の中で起動する。
+run_topic() {
+  if [[ -z "${HC_TERMINAL_ID:-}" ]]; then
+    exec "${HC_CLAUDE_BIN:-claude}" "$@"
+  fi
+  local dir="${HC_CLAUDE_STATE_DIR:-$HOME/.local/state/hc-claude}/topic"
+  local base="$dir/$HC_TERMINAL_ID" home status request worktree cwd
+  home="$PWD"
+  mkdir -p "$dir"
+  # 前の起動の印を消す（古い目標・再開の知らせを、新しいセッションに持ち込まない）。
+  rm -f "$base.restart" "$base.restart-worktree" "$base.restart-cwd" "$base.goal" "$base.resume"
+  echo "$$" >"$base.pid"
+  trap 'rm -f "'"$base.pid"'"' EXIT
+  # hook が、この起動の仕組みの下のセッションだと分かるように（無ければ hook は何もしない）。
+  # HC_CLAUDE_ROLE は claude-token-metrics が hc.role に記録し、トピックのセッションを分けて数える。
+  export HC_CLAUDE_TOPIC_PID="$$" HC_CLAUDE_TOPIC_HOME="$home" HC_CLAUDE_ROLE=topic
+  local args=("$@")
+  while :; do
+    status=0
+    "${HC_CLAUDE_BIN:-claude}" "${args[@]}" || status=$?
+    cd "$home"
+    [[ -f "$base.restart" ]] || exit "$status"
+    request="$(<"$base.restart")"
+    worktree="$(cat "$base.restart-worktree" 2>/dev/null || true)"
+    cwd="$(cat "$base.restart-cwd" 2>/dev/null || true)"
+    rm -f "$base.restart" "$base.restart-worktree" "$base.restart-cwd"
+    args=()
+    if [[ "$worktree" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+      args=(-w "$worktree")
+    elif [[ -n "$cwd" && -d "$cwd" ]]; then
+      cd "$cwd"
+    fi
+    [[ -z "$request" ]] || args+=("$request")
+    printf '\nhc-claude: 目標の途中なので、Claude Code を起動し直します（同じタブ %s のまま）。\n' "$HC_TERMINAL_ID"
+  done
+}
+
 role="${1:-}"
 case "$role" in
+  topic) shift; run_topic "$@" ;;
   supervisor|worker) shift ;;
   -h|--help) usage; exit 0 ;;
   *) usage >&2; exit 2 ;;

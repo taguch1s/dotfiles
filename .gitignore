@@ -69,6 +69,7 @@
 !/.local/bin/awake-hook
 !/.local/bin/awake-keeper
 !/.local/bin/claude-context-guard
+!/.local/bin/claude-topic-goal
 !/.local/bin/claude-token-metrics
 !/.local/bin/claude-statusline
 !/.local/bin/dotfiles-autosync

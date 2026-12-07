@@ -293,6 +293,7 @@ export default class SupervisorBoard extends View {
     const live = terminals().filter((x) => x.state === "live");
     const supervisor = live.find((x) => x.name === "supervisor");
     const workers = live.filter((x) => x.labels?.role === "worker");
+    const topics = live.filter((x) => x.labels?.role === "topic");
     const blocked = waiting();
     const updated = updatedAt(this.text);
     const stale = updated && (this.now - updated) / 60000 > STALE_MINUTES && workers.some((w) => w.status === "working");
@@ -319,7 +320,15 @@ export default class SupervisorBoard extends View {
           address: w.address, name: w.name || w.address, status: w.status,
           detail: [w.address, workerLabel(w.labels)].filter(Boolean).join("・"),
         }, t))
-        : [div().px(8).py(2).text_size(12).text_color(t.dim).child("動いているワーカーはいません")]));
+        : [div().px(8).py(2).text_size(12).text_color(t.dim).child("動いているワーカーはいません")]))
+      // 手動のトピックのセッション（hc-claude topic、Issue #95）。目標・形・作り直しの回数は claude-topic-goal が付けるラベル。
+      .when(topics.length > 0, (el) => el
+        .child(this.section("トピック", topics.length, null, t))
+        .child(v_flex().px(6).children(topics.map((w, i) => this.row(`topic-${i}`, {
+          address: w.address, name: w.labels?.goal || w.address, status: w.status,
+          detail: [w.address, w.labels?.["topic-mode"], `作り直し ${w.labels?.["topic-rollovers"] ?? 0}`,
+            w.labels?.["topic-state"]].filter(Boolean).join("・"),
+        }, t)))));
 
     let body;
     if (this.error) {

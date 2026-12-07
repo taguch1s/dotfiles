@@ -309,6 +309,7 @@ hook_commands = [
   "~/.local/bin/awake-hook on",
   "~/.local/bin/awake-hook off",
   "~/.local/bin/claude-context-guard",
+  "~/.local/bin/claude-topic-goal",
   "~/.local/bin/claude-token-metrics record || true",
   "~/.local/bin/dotfiles-autosync || true",
 ]
@@ -336,6 +337,14 @@ source = ".config/hc-remote/config.toml"
 target = ".config/hc-remote/config.toml"
 mode = "link"
 
+# hc-claude topic（手動のトピックのセッション）の目標と作り直し。説明は docs/topic-sessions.md（Issue #95）
+[[config]]
+name = "Claude トピックの目標 hook"
+source = ".local/bin/claude-topic-goal"
+target = ".local/bin/claude-topic-goal"
+mode = "link"
+executable = true
+
 [[config]]
 name = "Claude 文脈予算 hook"
 source = ".local/bin/claude-context-guard"
@@ -362,6 +371,13 @@ mode = "link"
 name = "Adversarial review skill (Claude)"
 source = ".agents/skills/adversarial-review"
 target = ".claude/skills/adversarial-review"
+mode = "link"
+
+# 手動のトピックのセッションの目標（/topic）。Claude Code の組み込みの目標を使うので Claude にだけ置く（Issue #95）。
+[[config]]
+name = "トピックの目標 skill (Claude)"
+source = ".agents/skills/topic"
+target = ".claude/skills/topic"
 mode = "link"
 
 [[config]]

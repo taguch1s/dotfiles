@@ -215,6 +215,44 @@ rm -f "$fixture/bin/runs" "$fixture/bin/restarted"
 HC_TERMINAL_ID=t6 HC_CLAUDE_STATE_DIR="$state" HC_CLAUDE_BIN="$fixture/bin/claude-restart-once" "$launcher" worker x >/dev/null || true
 [[ ! -e "$state/t6.pid" ]] && ok 'ワーカーは入れ替えの仕組みを使わない（exec で claude に置き換わる）' || ng 'ワーカーが pid の印を書いた'
 
+# 手動のトピックのセッション（Issue #95）: 権限・設定は手動のまま。dev ディストリでなくても起動する。
+echo admin >"$HC_CLAUDE_ROLE_FILE"
+"$launcher" topic '依頼文'
+[[ "$(args)" == '依頼文' ]] && ok 'トピック: hc の外では引数をそのまま claude に渡す（権限・設定・プロンプトを付けない）' \
+  || ng "トピックの引数が違う: $(args)"
+echo dev >"$HC_CLAUDE_ROLE_FILE"
+cat >"$fixture/bin/claude-topic" <<'EOF'
+#!/usr/bin/env bash
+dir="$(dirname "$0")"
+printf '%s|%s|%s|%s\n' "$PWD" "$*" "${HC_CLAUDE_ROLE-unset}" "${HC_CLAUDE_TOPIC_PID:+pid}" >>"$dir/topic-runs"
+base="$HC_CLAUDE_STATE_DIR/topic/t8"
+case "$(wc -l <"$dir/topic-runs")" in
+  1) [[ -f "$base.pid" ]] || echo 'no pid file' >>"$dir/topic-runs"
+     printf 'wt-a' >"$base.restart-worktree"; printf '/goal 目標' >"$base.restart" ;;
+  2) printf '%s' "$TOPIC_OTHER" >"$base.restart-cwd"; printf '/goal 目標' >"$base.restart" ;;
+esac
+exit 4
+EOF
+chmod +x "$fixture/bin/claude-topic"
+topic_home="$fixture/topic-home"
+other="$fixture/other-worktree"
+mkdir -p "$topic_home" "$other" "$state/topic"
+echo old-goal >"$state/topic/t8.goal"
+echo old-resume >"$state/topic/t8.resume"
+status=0
+(cd "$topic_home" && TOPIC_OTHER="$other" HC_TERMINAL_ID=t8 HC_CLAUDE_STATE_DIR="$state" \
+  HC_CLAUDE_BIN="$fixture/bin/claude-topic" "$launcher" topic >/dev/null) || status=$?
+expected_runs="$topic_home||topic|pid
+$topic_home|-w wt-a /goal 目標|topic|pid
+$other|/goal 目標|topic|pid"
+[[ "$(cat "$fixture/bin/topic-runs")" == "$expected_runs" ]] \
+  && ok 'トピック: 作り直しの印があれば、同じタブのまま -w <名前> か worktree の中で起動し直す' \
+  || ng "トピックの起動し直しが違う: $(cat "$fixture/bin/topic-runs")"
+[[ "$status" == 4 && ! -e "$state/topic/t8.pid" && ! -e "$state/topic/t8.restart" ]] \
+  && ok 'トピック: 印が無ければ claude の終了コードで終わり、印を片付ける' || ng "トピックの終わり方が違う: status=$status"
+[[ ! -e "$state/topic/t8.goal" && ! -e "$state/topic/t8.resume" ]] \
+  && ok 'トピック: 起動時に前の起動の目標と再開の知らせを消す' || ng 'トピック: 前の起動の目標・再開の知らせが残った'
+
 # 起動し直しでモデルが替われば、切り替え先もそのモデルに合わせる（fable → opus → fable）。
 cat >"$fixture/bin/claude-switch-model" <<'EOF'
 #!/usr/bin/env bash
