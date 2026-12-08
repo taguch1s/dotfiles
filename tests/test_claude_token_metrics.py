@@ -642,8 +642,8 @@ class WasteCasesTest(unittest.TestCase):
 
 
 class WasteHelpersTest(unittest.TestCase):
-    def test_context_budget_default_matches_context_guard(self):
-        # hc の外（対話）の閾値と同じ値（claude-context-guard の既定、CLAUDE.md の「セッションの引き継ぎ」）。
+    def test_context_budget_default(self):
+        # context_bloat の予算の既定値。CLAUDE_CTX_GUARD_TOKENS が無いとき（hc は Issue #105 から渡さない）に使う。
         self.assertEqual(METRICS.DEFAULT_WASTE["context_budget"], 200000)
 
     def test_overlap_uses_union_of_ranges(self):

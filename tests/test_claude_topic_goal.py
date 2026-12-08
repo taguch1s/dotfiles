@@ -19,12 +19,6 @@ TOPIC = importlib.util.module_from_spec(SPEC)
 sys.modules["claude_topic_goal"] = TOPIC
 LOADER.exec_module(TOPIC)
 
-GUARD_SCRIPT = ROOT / ".local" / "bin" / "claude-context-guard"
-GUARD_LOADER = importlib.machinery.SourceFileLoader("claude_context_guard_for_topic", str(GUARD_SCRIPT))
-GUARD_SPEC = importlib.util.spec_from_loader("claude_context_guard_for_topic", GUARD_LOADER)
-GUARD = importlib.util.module_from_spec(GUARD_SPEC)
-GUARD_LOADER.exec_module(GUARD)
-
 SKILL = ROOT / ".agents" / "skills" / "topic" / "SKILL.md"
 
 
@@ -87,7 +81,6 @@ class TopicGoalTest(unittest.TestCase):
         record = self.record()
         self.assertEqual(record["goal"], "Issue #12 の PR を作る")
         self.assertTrue(record["stop_rule"])
-        self.assertEqual(record["mode"], "A")
         self.assertIn("PushNotification", out["hookSpecificOutput"]["additionalContext"])
         self.assertNotIn("一時停止", out["hookSpecificOutput"]["additionalContext"])
         self.assertEqual(self.labels[-1]["goal"], "Issue #12 の PR を作る")
@@ -99,13 +92,23 @@ class TopicGoalTest(unittest.TestCase):
         self.assertFalse(self.record()["stop_rule"])
         self.assertIn("一時停止", out["hookSpecificOutput"]["additionalContext"])
 
-    def test_modes_alternate_per_new_goal(self):
-        modes = []
-        for index in range(3):
-            path = self.transcript(f"s{index}", [goal_status(f"目標 {index}"), assistant(1000)])
-            self.call("PostToolUse", f"s{index}", path)
-            modes.append(self.record()["mode"])
-        self.assertEqual(modes, ["A", "B", "A"])
+    def test_record_and_labels_have_no_mode_or_rollovers(self):
+        # 形 A / B の交互の割り当てと作り直しの回数は無い（Issue #105）。
+        path = self.transcript("s", [goal_status("目標"), assistant(1000)])
+        self.call("PostToolUse", "s1", path)
+        record = self.record()
+        for key in ("mode", "rollovers", "warned", "pending"):
+            self.assertNotIn(key, record)
+        self.assertFalse((self.root / "state" / "topic" / "last-mode").exists())
+        captured = []
+        original = TOPIC.subprocess.run
+        TOPIC.subprocess.run = lambda args, **kwargs: captured.append(args)
+        try:
+            self.saved[0]("t9", record)
+        finally:
+            TOPIC.subprocess.run = original
+        self.assertEqual(captured[0][:4], ["hc", "label", "t9", "role=topic"])
+        self.assertFalse([a for a in captured[0] if a.startswith(("topic-mode", "topic-rollovers"))])
 
     def test_skill_sentence_matches_hook(self):
         self.assertIn(TOPIC.STOP_SENTENCE, SKILL.read_text(encoding="utf-8"))
@@ -300,67 +303,10 @@ class TopicGoalTest(unittest.TestCase):
         self.assertEqual(record["goal"], "#618 から始めて、実験の結果が出るまで")
         self.assertTrue(record["stop_rule"])
 
-    def test_mode_a_rolls_over_with_handoff(self):
-        condition = "PR を作る" + TOPIC.STOP_SENTENCE
-        path = self.transcript("s", [goal_status(condition, sentinel=True), assistant(1000)])
-        self.call("PostToolUse", "s1", path)
-        path = self.transcript("s", [goal_status(condition, sentinel=True), assistant(210_000)])
-        out = self.call("PostToolUse", "s1", path)
-        self.assertIn(TOPIC.HANDOFF_PREFIX, out["hookSpecificOutput"]["additionalContext"])
-        self.assertEqual(self.record()["pending"], "s1")
-        # handoff の行が無ければ、一度だけ止まらせない。
-        blocked = self.call("Stop", "s1", path)
-        self.assertEqual(blocked["decision"], "block")
-        self.assertIsNone(self.call("Stop", "s1", path, stop_hook_active=True))
-        self.assertEqual(self.stopped, [])
-        done = self.call("Stop", "s1", path, cwd=self.home + "/.claude/worktrees/topic-a/sub",
-                         last_assistant_message=f"書きました。\n{TOPIC.HANDOFF_PREFIX} {self.handoff}")
-        self.assertFalse(done["continue"])
-        self.assertEqual(self.stopped, [True])
-        base = self.root / "state" / "topic" / "t9"
-        self.assertEqual(Path(f"{base}.restart").read_text(), "/goal " + condition)
-        self.assertEqual(Path(f"{base}.restart-worktree").read_text(), "topic-a")
-        self.assertFalse(Path(f"{base}.restart-cwd").exists())
-        self.assertEqual(self.record()["rollovers"], 1)
-        # 起動し直した claude: SessionStart で handoff を知らせ、同じ目標の記録に session を足す。
-        start = self.call("SessionStart", "s2", "", source="startup")
-        self.assertIn(str(self.handoff), start["hookSpecificOutput"]["additionalContext"])
-        self.assertIsNone(self.call("SessionStart", "s2", "", source="startup"))
-        path2 = self.transcript("s2", [goal_status(condition, sentinel=True), assistant(1000)])
-        self.call("PostToolUse", "s2", path2)
-        self.assertEqual(self.record()["sessions"], ["s1", "s2"])
-        self.assertEqual(self.record()["mode"], "A")
-
     def test_worktree_outside_home_restarts_in_cwd(self):
         self.assertEqual(TOPIC.restart_place("/r", "/r/.claude/worktrees/x"), ("x", None))
         self.assertEqual(TOPIC.restart_place("/r", "/other/wt"), (None, "/other/wt"))
         self.assertEqual(TOPIC.restart_place("/r", "/r"), (None, None))
-
-    def test_rollover_cap_stops_without_restart(self):
-        path = self.transcript("s", [goal_status("目標"), assistant(1000)])
-        self.call("PostToolUse", "s1", path)
-        record = self.record()
-        record["rollovers"] = TOPIC.MAX_ROLLOVERS
-        TOPIC.save_record(self.env, record)
-        path = self.transcript("s", [goal_status("目標"), assistant(210_000)])
-        out = self.call("PostToolUse", "s1", path)
-        self.assertIn("上限", out["hookSpecificOutput"]["additionalContext"])
-        done = self.call("Stop", "s1", path, last_assistant_message=f"{TOPIC.HANDOFF_PREFIX} {self.handoff}")
-        self.assertFalse(done["continue"])
-        self.assertEqual(self.stopped, [])
-        self.assertEqual(self.record()["status"], "capped")
-        self.assertFalse((self.root / "state" / "topic" / "t9.restart").exists())
-
-    def test_mode_b_keeps_going(self):
-        self.call("PostToolUse", "s0", self.transcript("s0", [goal_status("最初"), assistant(1000)]))
-        path = self.transcript("s", [goal_status("目標"), assistant(1000)])
-        self.call("PostToolUse", "s1", path)
-        self.assertEqual(self.record()["mode"], "B")
-        path = self.transcript("s", [goal_status("目標"), assistant(210_000)])
-        out = self.call("PostToolUse", "s1", path)
-        self.assertIn("handoff も書かずに", out["hookSpecificOutput"]["additionalContext"])
-        self.assertIsNone(self.record()["pending"])
-        self.assertIsNone(self.call("Stop", "s1", path))
 
     def test_goal_met_asks_for_notification_once(self):
         path = self.transcript("s", [goal_status("目標"), assistant(1000)])
@@ -372,53 +318,95 @@ class TopicGoalTest(unittest.TestCase):
         self.assertEqual(self.record()["status"], "reached")
         self.assertIsNone(self.call("Stop", "s1", path))
 
-    def test_context_guard_defers_to_topic_while_goal_active(self):
-        path = self.transcript("s", [goal_status("目標"), assistant(1000)])
-        self.call("PostToolUse", "s1", path)
-        self.assertTrue(GUARD.topic_goal_active(self.env, "s1"))
-        self.assertFalse(GUARD.topic_goal_active({**self.env, "HC_CLAUDE_TOPIC_PID": ""}, "s1"))
-        # 目標を捨てて開き直した、目標の無いセッションには今まで通り知らせる。
-        self.assertFalse(GUARD.topic_goal_active(self.env, "s-other"))
-        record = self.record()
-        record["status"] = "reached"
-        TOPIC.save_record(self.env, record)
-        self.assertFalse(GUARD.topic_goal_active(self.env, "s1"))
+    # 作業の区切り（Issue #105）: 目標の途中は文脈の大きさで区切らず、前の目標が済んだ後の新しい目標で起動し直す。
 
-    def test_capped_goal_is_not_restarted_in_same_session(self):
-        path = self.transcript("s", [goal_status("目標"), assistant(1000)])
-        self.call("PostToolUse", "s1", path)
-        record = self.record()
-        record["status"] = "capped"
-        record["rollovers"] = TOPIC.MAX_ROLLOVERS
-        TOPIC.save_record(self.env, record)
-        self.call("PostToolUse", "s1", path)
-        after = self.record()
-        self.assertEqual((after["id"], after["status"], after["rollovers"]),
-                         (record["id"], "capped", TOPIC.MAX_ROLLOVERS))
+    def test_large_context_gives_no_handoff_or_restart_notice(self):
+        condition = "PR を作る" + TOPIC.STOP_SENTENCE
+        path = self.transcript("s", [goal_status(condition, sentinel=True), assistant(250_000)])
+        first = self.call("PostToolUse", "s1", path)["hookSpecificOutput"]["additionalContext"]
+        self.assertNotIn(TOPIC.HANDOFF_PREFIX, first)
+        self.assertNotIn("閾値", first)
+        self.assertNotIn("/session-handoff", first)
+        self.assertIsNone(self.call("PostToolUse", "s1", path))
+        self.assertIsNone(self.call("UserPromptSubmit", "s1", path, prompt="続けて"))
+        self.assertIsNone(self.call("Stop", "s1", path))
+        self.assertEqual(self.stopped, [])
+        self.assertEqual(sorted(p.name for p in (self.root / "state" / "topic").iterdir()), ["goals", "t9.goal"])
 
-    def test_failed_stop_clears_restart_and_resume(self):
-        TOPIC.stop_claude = lambda env: False
-        condition = "PR を作る"
-        path = self.transcript("s", [goal_status(condition), assistant(1000)])
-        self.call("PostToolUse", "s1", path)
-        path = self.transcript("s", [goal_status(condition), assistant(210_000)])
-        self.call("PostToolUse", "s1", path)
-        self.assertIsNone(self.call("Stop", "s1", path, cwd="/elsewhere",
-                                    last_assistant_message=f"{TOPIC.HANDOFF_PREFIX} {self.handoff}"))
+    def met_session(self, session="s1"):
+        """前の目標に届いたセッションの transcript（goal_status が met）を作り、そのセッションを記録に入れる。"""
+        before = [goal_status("前の目標" + TOPIC.STOP_SENTENCE, sentinel=True), assistant(1000)]
+        path = self.transcript(session, before)
+        self.call("PostToolUse", session, path)
+        met = before + [goal_status("前の目標" + TOPIC.STOP_SENTENCE, met=True)]
+        return self.transcript(session, met)
+
+    def test_new_goal_after_met_restarts_with_handoff(self):
+        path = self.met_session()
+        notice = self.call("UserPromptSubmit", "s1", path, prompt="/topic 次の Issue #13")
+        text = notice["hookSpecificOutput"]["additionalContext"]
+        self.assertIn(TOPIC.HANDOFF_PREFIX, text)
+        self.assertIn("/session-handoff", text)
+        self.assertEqual(self.record()["status"], "reached")
         base = self.root / "state" / "topic" / "t9"
-        for suffix in (".restart", ".restart-cwd", ".resume"):
+        self.assertFalse(Path(f"{base}.topic-request").exists())
+        done = self.call("Stop", "s1", path, cwd=self.home + "/.claude/worktrees/topic-a/sub",
+                         last_assistant_message=f"書きました。\n{TOPIC.HANDOFF_PREFIX} {self.handoff}")
+        self.assertFalse(done["continue"])
+        self.assertEqual(self.stopped, [True])
+        self.assertEqual(Path(f"{base}.restart").read_text(), "/goal 次の Issue #13" + TOPIC.STOP_SENTENCE)
+        self.assertEqual(Path(f"{base}.restart-worktree").read_text(), "topic-a")
+        self.assertFalse(Path(f"{base}.restart-resume").exists())  # 新しいセッション（--resume なし）
+        self.assertFalse(Path(f"{base}.boundary").exists())
+        self.assertIn(str(self.handoff), Path(f"{base}.resume").read_text())
+        # 新しいセッション: SessionStart で handoff の path を受け取る（一度だけ）。
+        start = self.call("SessionStart", "s2", "", source="startup")
+        self.assertIn(str(self.handoff), start["hookSpecificOutput"]["additionalContext"])
+        self.assertIsNone(self.call("SessionStart", "s2", "", source="startup"))
+        # 新しいセッションの最初の依頼（/goal）は区切りにならない。
+        path2 = self.transcript("s2", [])
+        self.assertIsNone(self.call("UserPromptSubmit", "s2", path2, prompt="/goal 次の Issue #13" + TOPIC.STOP_SENTENCE))
+        self.assertFalse(Path(f"{base}.boundary").exists())
+
+    def test_new_goal_without_handoff_line_writes_restart_only(self):
+        path = self.met_session()
+        self.assertIsNotNone(self.call("UserPromptSubmit", "s1", path, prompt="/goal 別の話題を調べる"))
+        done = self.call("Stop", "s1", path, cwd=self.home, last_assistant_message="新しいセッションで始めます")
+        self.assertFalse(done["continue"])
+        base = self.root / "state" / "topic" / "t9"
+        self.assertEqual(Path(f"{base}.restart").read_text(), "/goal 別の話題を調べる")
+        for suffix in (".resume", ".restart-resume", ".restart-cwd", ".restart-worktree", ".boundary"):
             self.assertFalse(Path(f"{base}{suffix}").exists(), suffix)
 
-    def test_guard_is_not_loaded_outside_topic_sessions(self):
-        script = (f"import importlib.machinery,importlib.util,json\n"
-                  f"l=importlib.machinery.SourceFileLoader('t',{str(SCRIPT)!r})\n"
-                  f"m=importlib.util.module_from_spec(importlib.util.spec_from_loader('t',l)); l.exec_module(m)\n"
-                  f"m.GUARD_PATH='/nonexistent'\n"
-                  f"print(repr(m.run(json.dumps({{'hook_event_name':'PostToolUse','session_id':'s'}}), {{}})), m.GUARD)\n")
-        helper = self.root / "helper.py"
-        helper.write_text(script)
-        out = subprocess.run([sys.executable, str(helper)], capture_output=True, text=True, check=True).stdout
-        self.assertEqual(out.strip(), "'' None")
+    def test_new_goal_while_goal_active_does_not_restart(self):
+        path = self.transcript("s", [goal_status("目標"), assistant(1000)])
+        self.call("PostToolUse", "s1", path)
+        out = self.call("UserPromptSubmit", "s1", path, prompt="/goal 別の目標")
+        self.assertNotIn(TOPIC.HANDOFF_PREFIX, json.dumps(out, ensure_ascii=False))
+        self.assertIsNone(self.call("Stop", "s1", path, last_assistant_message=f"{TOPIC.HANDOFF_PREFIX} {self.handoff}"))
+        self.assertEqual(self.stopped, [])
+        base = self.root / "state" / "topic" / "t9"
+        for suffix in (".restart", ".resume", ".boundary"):
+            self.assertFalse(Path(f"{base}{suffix}").exists(), suffix)
+
+    def test_boundary_needs_a_new_goal_in_the_same_session(self):
+        path = self.met_session()
+        # 目標でない依頼、目標を操作する 1 語、別のセッションでは区切りにしない。
+        self.assertIsNone(self.call("UserPromptSubmit", "s1", path, prompt="ありがとう"))
+        self.assertIsNone(self.call("UserPromptSubmit", "s1", path, prompt="/goal clear"))
+        self.assertIsNone(self.call("UserPromptSubmit", "s-other", self.transcript("o", []), prompt="/goal 次"))
+        self.assertFalse((self.root / "state" / "topic" / "t9.boundary").exists())
+
+    def test_failed_boundary_restart_clears_files_and_asks_user(self):
+        TOPIC.stop_claude = lambda env: False
+        path = self.met_session()
+        self.call("UserPromptSubmit", "s1", path, prompt="/topic 次")
+        out = self.call("Stop", "s1", path, cwd="/elsewhere", last_assistant_message=f"{TOPIC.HANDOFF_PREFIX} {self.handoff}")
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("/goal 次" + TOPIC.STOP_SENTENCE, out["reason"])
+        base = self.root / "state" / "topic" / "t9"
+        for suffix in (".restart", ".restart-cwd", ".resume", ".boundary"):
+            self.assertFalse(Path(f"{base}{suffix}").exists(), suffix)
 
     def test_stop_claude_kills_the_child_of_the_wrapper(self):
         # 実 process で: この test（wrapper）→ sh（claude の代わり）→ python（hook）。hook が sh を止める。

@@ -70,11 +70,10 @@ function parseActive(line) {
   return { name: m[1], terminal: m[2], sub: m[3], model: m[4] ?? "", text: m[5], time: m[6] ?? "" };
 }
 
-// ワーカーの terminal のラベルから「opus / Full・引き継ぎ 2」を作る（resume-worker と起動時に付く）。
+// ワーカーの terminal のラベルから「opus / Full」を作る（起動時に付く）。
 function workerLabel(labels) {
   const l = labels ?? {};
-  const model = [l.model, l.route].filter(Boolean).join(" / ");
-  return [model, +l.handoffs ? `引き継ぎ ${l.handoffs}` : ""].filter(Boolean).join("・");
+  return [l.model, l.route].filter(Boolean).join(" / ");
 }
 
 // 完了: 「- Issue #<番号> <PR URL> [<モデル> / <経路>、差し戻し N]: <結果> HH:MM」。
@@ -321,13 +320,12 @@ export default class SupervisorBoard extends View {
           detail: [w.address, workerLabel(w.labels)].filter(Boolean).join("・"),
         }, t))
         : [div().px(8).py(2).text_size(12).text_color(t.dim).child("動いているワーカーはいません")]))
-      // 手動のトピックのセッション（hc-claude topic、Issue #95）。目標・形・作り直しの回数は claude-topic-goal が付けるラベル。
+      // 手動のトピックのセッション（hc-claude topic、Issue #95）。目標と状態は claude-topic-goal が付けるラベル。
       .when(topics.length > 0, (el) => el
         .child(this.section("トピック", topics.length, null, t))
         .child(v_flex().px(6).children(topics.map((w, i) => this.row(`topic-${i}`, {
           address: w.address, name: w.labels?.goal || w.address, status: w.status,
-          detail: [w.address, w.labels?.["topic-mode"], `作り直し ${w.labels?.["topic-rollovers"] ?? 0}`,
-            w.labels?.["topic-state"]].filter(Boolean).join("・"),
+          detail: [w.address, w.labels?.["topic-state"]].filter(Boolean).join("・"),
         }, t)))));
 
     let body;

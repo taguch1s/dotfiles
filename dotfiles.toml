@@ -322,6 +322,8 @@ keys = ["statusLine"]
 hook_commands = [
   "~/.local/bin/awake-hook on",
   "~/.local/bin/awake-hook off",
+  # 消すためだけに残す（Issue #105 で hook とスクリプトを消した）。ここに残す間は、sync が端末の
+  # ~/.claude/settings.json からこの hook を消す。全端末で sync した後の変更で、この行も消す。
   "~/.local/bin/claude-context-guard",
   "~/.local/bin/claude-topic-goal",
   "~/.local/bin/claude-token-metrics record || true",
@@ -356,13 +358,6 @@ mode = "link"
 name = "Claude トピックの目標 hook"
 source = ".local/bin/claude-topic-goal"
 target = ".local/bin/claude-topic-goal"
-mode = "link"
-executable = true
-
-[[config]]
-name = "Claude 文脈予算 hook"
-source = ".local/bin/claude-context-guard"
-target = ".local/bin/claude-context-guard"
 mode = "link"
 executable = true
 

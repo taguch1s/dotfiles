@@ -39,7 +39,7 @@ EOF
 # 権限・sandbox・設定は手動のまま（~/.claude/settings.json）で、bypassPermissions・役割のプロンプト・
 # hc 用 settings を付けない。権限を広げないので dev ディストリの確認もしない。
 # hc の外では claude に置き換わる。hc の中では claude を子として動かし、claude-topic-goal hook が
-# 目標の途中で文脈の閾値を超えたときに書く <状態>/topic/<tN>.restart（新しい claude への最初の依頼文）が
+# 前の目標が済んだ後に新しい目標が来たとき（作業の区切り）に書く <状態>/topic/<tN>.restart（新しい claude への最初の依頼文）が
 # あれば、同じタブのまま起動し直す。<tN>.restart-worktree があれば -w <名前>（タブの作業ディレクトリの
 # .claude/worktrees/<名前> に入り直す）、<tN>.restart-cwd があればその worktree の中で起動する。
 # <tN>.restart-resume（session id）があれば、--resume <id> を付けて同じ会話を続ける（<tN>.restart-cwd が
@@ -54,7 +54,7 @@ run_topic() {
   mkdir -p "$dir"
   # 前の起動の印を消す（古い目標・再開の知らせを、新しいセッションに持ち込まない）。
   rm -f "$base.restart" "$base.restart-worktree" "$base.restart-cwd" "$base.restart-resume" \
-    "$base.topic-request" "$base.goal" "$base.resume"
+    "$base.topic-request" "$base.boundary" "$base.goal" "$base.resume"
   echo "$$" >"$base.pid"
   trap 'rm -f "'"$base.pid"'"' EXIT
   # hook が、この起動の仕組みの下のセッションだと分かるように（無ければ hook は何もしない）。
@@ -177,31 +177,6 @@ settings="$config_dir/session-settings.json"
 prompt="$config_dir/$role-prompt.md"
 [[ -f "$settings" && -f "$prompt" ]] || die "設定がありません: $settings / $prompt（dotfiles で make link を実行してください）"
 
-# 文脈予算: session-settings.json の claude-context-guard hook が読む閾値と上限を役割ごとに渡す。
-# 閾値は監督役 200k（CLAUDE.md の対話と同じ）、ワーカー 180k。上限は自動 compact（約 243k）の
-# 手前で handoff を書かせるためのもので、役割共通の 225k（#61）。上書きは役割ごとの
-# HC_CLAUDE_<ROLE>_CTX_GUARD_TOKENS（閾値）・HC_CLAUDE_<ROLE>_CTX_GUARD_LIMIT_TOKENS（上限）で行い、
-# 呼び出し元の CLAUDE_CTX_GUARD_TOKENS・CLAUDE_CTX_GUARD_LIMIT_TOKENS は使わない
-# （監督役の環境がワーカーに引き継がれても、ワーカーの値が監督役の値にならないように）。
-role_upper="${role^^}"
-case "$role" in
-  supervisor) ctx_tokens=200000 ;;
-  worker) ctx_tokens=180000 ;;
-esac
-ctx_limit_tokens=225000
-# 役割ごとの上書き（環境変数名 $1）が正の整数ならそれを、そうでなければ既定（$2）を出す。
-ctx_value() {
-  local var="$1" value="$2" override="${!1:-}"
-  if [[ "$override" =~ ^[1-9][0-9]*$ ]]; then
-    value="$override"
-  elif [[ -n "$override" ]]; then
-    printf 'hc-claude: %s=%s は正の整数ではないので、既定の %s を使います。\n' "$var" "$override" "$value" >&2
-  fi
-  printf '%s\n' "$value"
-}
-CLAUDE_CTX_GUARD_TOKENS="$(ctx_value "HC_CLAUDE_${role_upper}_CTX_GUARD_TOKENS" "$ctx_tokens")"
-CLAUDE_CTX_GUARD_LIMIT_TOKENS="$(ctx_value "HC_CLAUDE_${role_upper}_CTX_GUARD_LIMIT_TOKENS" "$ctx_limit_tokens")"
-export CLAUDE_CTX_GUARD_TOKENS CLAUDE_CTX_GUARD_LIMIT_TOKENS
 # 役割: SessionEnd の claude-token-metrics record が hc.role に記録し、タスク単位の集計で監督役を分ける（#48）。
 export HC_CLAUDE_ROLE="$role"
 
