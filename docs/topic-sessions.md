@@ -43,7 +43,7 @@ Issue #95 です。Herdr app で手で開いたトピックごとの Claude Code
 
 目標の途中は、文脈が大きくなっても handoff も起動し直しもしません。自動 compact で同じセッションのまま続けます（Issue #105）。起動し直すのは、目標が済んだ後に新しい目標が来たとき（作業の区切り）だけなので、1 つの目標につき多くて 1 回です。
 
-1. このセッションの前の目標が済んでいる（届いた・届かないと判断された）ところへ、新しい目標（`/topic Y`・`/goal Y`）が来ると、hook（UserPromptSubmit）が新しい条件を `<tN>.boundary` に控え、セッションに知らせる: 新しい目標の作業を始めず、前の目標と関係がある作業（続きの Issue など）なら `/session-handoff` で handoff を書き、最後の行に `TOPIC-HANDOFF: <handoff の絶対 path>` を書いてターンを終える。関係がなければ handoff を書かずにターンを終える。`/goal clear` など目標を操作する 1 語は、新しい目標として扱わない。
+1. このセッションの前の目標が済んでいる（届いた・届かないと判断された）ところへ、新しい目標（`/topic Y`・`/goal Y`）が来ると、hook（UserPromptSubmit）が新しい条件を `<tN>.boundary` に控え、セッションに知らせる: 新しい目標の作業を始めず、前の目標と関係がある作業（続きの Issue など）なら `/session-handoff` で handoff を書き、最後の行に `TOPIC-HANDOFF: <handoff の絶対 path>` を書いてターンを終える。関係がなければ handoff を書かずにターンを終える。`/goal clear` など目標を操作する 1 語は、新しい目標として扱わない。控えはそのターンだけ使い、ターンが中断されて次に別の発言が来たら消す（古い控えで起動し直さない）。
 2. ターンを終えるとき（Stop）、hook が `<tN>.restart`（`/goal <新しい条件>`、`--resume` なし）を書き、`TOPIC-HANDOFF` の行と handoff のファイルがあれば再開の知らせ（`<tN>.resume`）に handoff の path を入れて、claude を SIGTERM で止める。
 3. `hc-claude topic` が同じタブで新しいセッションを起動する。最初の依頼文の `/goal <新しい条件>` で新しい目標が設定され、handoff があれば SessionStart でその path が知らされる。
 4. claude を止める直前に、その pid の親がまだ `hc-claude topic` かを確かめる。止められなかったときは、起動し直しの印と再開の知らせを消し、ユーザーに `/goal …` の 1 行を手で打つよう伝える。

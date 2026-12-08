@@ -370,6 +370,8 @@ PASTED_TAG = re.compile(r'</?pasted_content(?:\s+id="[^"<>]*")?>')
 PASTED_START = re.compile(r'\s*<pasted_content(?:\s+id="[^"<>]*")?>')
 REPEATED_TOPIC = re.compile(r"^(?:/topic(?:\s+|$))+")
 GOAL_PROMPT = re.compile(r"\s*/goal(?:\s+(.*))?", re.S)
+# 組み込みの /goal で目標を操作する 1 語（新しい目標として扱わない）。Claude Code の一覧で確かめた物ではない
+# （Issue #105）。実機で別の 1 語が見つかったら、ここに足す。
 GOAL_SUBCOMMANDS = {"clear", "pause", "resume", "status"}
 # 起動し直しの引数（`/goal <条件>`）の上限。Linux の 1 引数の上限（128 KiB）より十分小さく。
 MAX_GOAL_BYTES = 60000
@@ -561,6 +563,9 @@ def run(stdin_text, env):
             # 区切りのターンは新しいセッションへの起動し直しで終わるので、/topic の控えは作らない。
             (topic_dir(env) / f"{env['HC_TERMINAL_ID']}.topic-request").unlink(missing_ok=True)
             return notice
+        # 区切りの控えはそのターンだけ使う。区切りのターンが Stop の前に中断され、次に別の発言が来たら、
+        # 古い控えで起動し直さないよう消す。
+        (topic_dir(env) / f"{env['HC_TERMINAL_ID']}.boundary").unlink(missing_ok=True)
         notice = note_topic_request(env, payload)
         if notice:
             # 貼り付けた /topic のターンは起動し直しで終わるので、進捗の知らせはこのターンだけ飛ばす。

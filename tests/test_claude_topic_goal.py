@@ -397,6 +397,19 @@ class TopicGoalTest(unittest.TestCase):
         self.assertIsNone(self.call("UserPromptSubmit", "s-other", self.transcript("o", []), prompt="/goal 次"))
         self.assertFalse((self.root / "state" / "topic" / "t9.boundary").exists())
 
+    def test_interrupted_boundary_is_dropped_by_the_next_prompt(self):
+        # 区切りのターンが Stop の前に中断され（Esc）、次に別の依頼が来たら、古い控えで起動し直さない。
+        path = self.met_session()
+        self.assertIsNotNone(self.call("UserPromptSubmit", "s1", path, prompt="/topic 次の Issue"))
+        base = self.root / "state" / "topic" / "t9"
+        self.assertTrue(Path(f"{base}.boundary").exists())
+        self.assertIsNone(self.call("UserPromptSubmit", "s1", path, prompt="やっぱり前の続きをして"))
+        self.assertFalse(Path(f"{base}.boundary").exists())
+        out = self.call("Stop", "s1", path, last_assistant_message=f"{TOPIC.HANDOFF_PREFIX} {self.handoff}")
+        self.assertNotEqual((out or {}).get("continue"), False)  # 起動し直しで止めない（届いた知らせは出てよい）
+        self.assertEqual(self.stopped, [])
+        self.assertFalse(Path(f"{base}.restart").exists())
+
     def test_failed_boundary_restart_clears_files_and_asks_user(self):
         TOPIC.stop_claude = lambda env: False
         path = self.met_session()
