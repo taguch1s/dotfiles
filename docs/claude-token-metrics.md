@@ -135,7 +135,7 @@ claude-token-metrics waste --waste-config ./waste.json --weights cache_read=0.1 
 - `hints.failure_streaks`：同じ `command_key` の結果が、成功を挟まず `failure_streak` 回以上続けて `is_error` だったもの（他のツールの結果は挟んでよい）。hints 自体はトークンを数えず、`key`、`count`、最初と最後の `tool_use_id` を出す（streak の中の失敗も、`repeated_failure` の条件に当たればそちらで数える）。
 - `duplicate_result` は、同じ path への連続した `Edit` の成功メッセージ（同じ本文で 200 バイトを超えることがある）も数える。避けられない出力なので、`exempt_keys` の既定に編集系ツール（`Edit`・`MultiEdit`・`Write`・`NotebookEdit`）を入れてあり、数えない（数えたいときは `exempt_keys` を上書きして外す）。
 - `cache_rewrite` の `cause`：間隔（両リクエストの最初の行の `timestamp` の差）が TTL を超え、R_j の直前が人の発言なら `idle`、ツール結果なら `tool_wait`。間隔が TTL 以下か取れなければ `break`（system prompt やツール定義の変化など）。TTL は、そのストリームでそれまでに 1h cache を書いていれば 3600 秒、なければ 300 秒（`cache_ttl_seconds` で固定できる）。
-- `context_bloat` の予算は、`record` のときは環境変数 `CLAUDE_CTX_GUARD_TOKENS`（hc の監督役 200000、ワーカー 180000。上限の `CLAUDE_CTX_GUARD_LIMIT_TOKENS` は使わない）、無ければ `context_budget`。`session` / `waste` は常に `context_budget` を使う。`hints.requests_after_budget` は最初に予算を超えたリクエストより後の本体のリクエスト数。
+- `context_bloat` の予算は、`record` のときは環境変数 `CLAUDE_CTX_GUARD_TOKENS`、無ければ `context_budget`（既定 200000）。hc は Issue #105（文脈の大きさで handoff しなくなった）から `CLAUDE_CTX_GUARD_TOKENS` を渡さないので、新しい記録は既定の 200000 を使う。それより前の記録には、hc の監督役 200000、ワーカー 180000 が入っている。`session` / `waste` は常に `context_budget` を使う。`hints.requests_after_budget` は最初に予算を超えたリクエストより後の本体のリクエスト数。
 - 監督役の記録は、2026-11-24 から 2026-12-05 まで予算 150000 になっている。動いていた `hc-claude supervisor` の繰り返しが 2026-11-28 21:18 +0900 に起動していて、既定を 150000 から 200000 にした commit 1295208（2026-11-28 22:32 +0900）より前だったため。`hc-supervisor restart` はその繰り返しの環境を引き継ぐので、警告に実際に使われた値は 150000 で、記録の値は正しい。上の 200000 は設定の既定値で、`hc-supervisor stop` → `start` の後から効く。
 
 ### 設定（`waste.json`）
@@ -156,7 +156,7 @@ claude-token-metrics waste --waste-config ./waste.json --weights cache_read=0.1 
 | `failure_streak` | 3 | 2 以上の整数 |
 | `cache_miss_ratio` | 0.5 | 0 より大きく 1 以下 |
 | `cache_ttl_seconds` | `null` | `null`（自動）か 0 より大きい数値 |
-| `context_budget` | 200000（`claude-context-guard` の既定の閾値と同じ） | 1 以上の整数 |
+| `context_budget` | 200000（指標の判定だけに使う。handoff の合図ではない） | 1 以上の整数 |
 | `findings_limit` | 50 | 0 以上の整数 |
 | `bytes_per_token` | 2.2 | 0 より大きい数値 |
 | `trivial_requests` | 3 | 0 以上の整数（`over_delegation.trivial`、下の「委譲と作り直し」） |
@@ -248,9 +248,9 @@ claude-token-metrics waste --waste-config ./waste.json --weights cache_read=0.1 
 | `git.branch_source` | `git` / `transcript` / `null` |
 | `hc.terminal` | `HC_TERMINAL_ID` |
 | `hc.role` | `HC_CLAUDE_ROLE`（`hc-claude` が `supervisor` / `worker` を export する） |
-| `hc.labels` | `hc get <hc.terminal> --json` の `labels`（`role`・`model`・`effort`・`route`・`handoffs` など、監督役が起動時に付けた物。#53）。transcript の集計より先に 5 秒の時間制限で問い合わせる（`resume-worker` が前のワーカーの terminal を消すため）。hc が無い・失敗・時間切れなら `null`。テストでは `CLAUDE_TOKEN_METRICS_HC` で偽の `hc` を指す |
+| `hc.labels` | `hc get <hc.terminal> --json` の `labels`（`role`・`model`・`effort`・`route`・`handoffs` など、監督役が起動時に付けた物。#53）。transcript の集計より先に 5 秒の時間制限で問い合わせる（監督役が終わったワーカーの terminal を消すため。`handoffs` は Issue #105 より前の記録にだけある）。hc が無い・失敗・時間切れなら `null`。テストでは `CLAUDE_TOKEN_METRICS_HC` で偽の `hc` を指す |
 | `hc.role_source` | `rescan` が `hc.role` を `role_hint` で埋めたときだけ `"transcript"`（#53。下の「`rescan`」） |
-| `ctx_budget` | `CLAUDE_CTX_GUARD_TOKENS`（`context_bloat` の予算にも使う）。監督役の 2026-11-24〜2026-12-05 の 150000 は、そのとき警告に実際に使われた値（上の「無駄の検出」の実装の細部） |
+| `ctx_budget` | `CLAUDE_CTX_GUARD_TOKENS`（`context_bloat` の予算にも使う。hc は Issue #105 から渡さないので、新しい記録では `null`）。監督役の 2026-11-24〜2026-12-05 の 150000 は、そのとき警告に実際に使われた値（上の「無駄の検出」の実装の細部） |
 
 `cwd` は hook の入力、無ければ transcript の本体の行で最も多い `cwd`。git が無い、`cwd` が無い（worktree を消した後など）ときは `null` にして記録は続ける。
 

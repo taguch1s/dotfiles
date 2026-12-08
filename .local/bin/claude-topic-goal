@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Claude Code hook: 手動のトピックのセッションを、目標までは自分で作り直して進める。
+"""Claude Code hook: 手動のトピックのセッションを目標まで進め、目標の区切りで新しいセッションに起動し直す。
 
 `hc-claude topic`（Herdr app の「Claude Code」タブ）から起動したセッションだけで働く
 （環境変数 HC_CLAUDE_TOPIC_PID と HC_TERMINAL_ID がある）。それ以外では何も出さない。
@@ -8,13 +8,14 @@
 - 目標: transcript の最後の goal_status の添付（組み込みの目標）。`/topic X`（skill）は条件を
   「X ＋ STOP_SENTENCE」にするので、STOP_SENTENCE を除いた X をユーザーの言葉として記録する。
   組み込みの /goal を直接書いたときは条件全体を記録し、止まる決まりを知らせで補う。
-- 記録: <状態>/topic/goals/<id>.json（目標の言葉、形、作り直しの回数、session、transcript）と、
-  <状態>/topic/<tN>.goal（いまの目標の id）。ラベル role=topic・goal・topic-mode・topic-rollovers・topic-state。
-- 形: 新しい目標ごとに A（handoff で作り直す）と B（作り直さず自動要約で続ける）を交互に割り当てる
-  （<状態>/topic/last-mode）。
-- 形 A で文脈の閾値を超えたら、handoff を書いて HANDOFF_PREFIX の行で path を出し、ターンを終えるよう知らせる。
-  Stop でその行と handoff を確かめたら、<tN>.restart（`/goal <条件>`）と再開の知らせを書き、claude を止める
-  （hc-claude topic が起動し直す）。作り直しが MAX_ROLLOVERS 回に達していたら、起動し直さずに止まって知らせる。
+- 記録: <状態>/topic/goals/<id>.json（目標の言葉、session、transcript）と、
+  <状態>/topic/<tN>.goal（いまの目標の id）。ラベル role=topic・goal・topic-state。
+- 目標の途中は、文脈が大きくなっても handoff・起動し直しをしない（自動 compact で続ける。Issue #105）。
+- 作業の区切り: このセッションの前の目標が済んだ（met / failed）ところへ新しい目標（`/topic X`・`/goal X`）が
+  来たら、UserPromptSubmit で <tN>.boundary に控え、作業を始めずに、関係がある作業なら handoff を書いて
+  HANDOFF_PREFIX の行で path を出し、ターンを終えるよう知らせる。Stop で <tN>.restart（`/goal <新しい条件>`、
+  --resume なし）と、handoff があれば <tN>.resume（新しいセッションへの知らせ）を書き、claude を止める
+  （hc-claude topic が新しいセッションで起動し直し、SessionStart で <tN>.resume を渡す）。
 - 目標の道具が無い環境の `/topic X`（Issue #101）: UserPromptSubmit で `/topic X` を <tN>.topic-request に控え、
   そのターンの Stop で目標が設定されていなければ、<tN>.restart（`/goal <条件>`）と <tN>.restart-resume
   （いまの session id）を書いて claude を止める。hc-claude topic が `claude --resume <id> "/goal <条件>"` で
@@ -24,8 +25,6 @@
 - 失敗しても exit 0 で何も出さない（hook がセッションを止めないように）。
 """
 
-import importlib.machinery
-import importlib.util
 import json
 import os
 import re
@@ -36,27 +35,35 @@ import time
 import uuid
 from pathlib import Path
 
-GUARD_PATH = Path(__file__).resolve().parent / "claude-context-guard"
 # /topic の skill が条件の後ろに足す 1 文（.agents/skills/topic/SKILL.md と同じ文字列）。
 STOP_SENTENCE = "（ただし、ユーザーにしか決められない判断（方針、お金、外部への操作）が要るときは、そこでユーザーに聞いて止まる）"
 HANDOFF_PREFIX = "TOPIC-HANDOFF:"
-MAX_ROLLOVERS = 3
 EVENTS = {"SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"}
 WORKTREES = "/.claude/worktrees/"
 WORKTREE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 HEAD = "[claude-topic-goal] "
+CHUNK_SIZE = 256 * 1024
+MAX_TAIL_BYTES = 16 * 1024 * 1024
 
 
-def load_guard():
-    loader = importlib.machinery.SourceFileLoader("claude_context_guard", str(GUARD_PATH))
-    spec = importlib.util.spec_from_loader("claude_context_guard", loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
-
-
-# 目標のあるトピックのセッションでだけ読み込む（run の中。他のセッションでは読み込まない）。
-GUARD = None
+def iter_lines_reversed(path, chunk_size=CHUNK_SIZE, limit=MAX_TAIL_BYTES):
+    """ファイル末尾から行を逆順に返す。巨大なトランスクリプトを全部は読まない。"""
+    with open(path, "rb") as stream:
+        position = stream.seek(0, os.SEEK_END)
+        consumed = 0
+        rest = b""
+        while position > 0 and consumed < limit:
+            size = min(chunk_size, position)
+            position -= size
+            stream.seek(position)
+            rest = stream.read(size) + rest
+            consumed += size
+            lines = rest.split(b"\n")
+            rest = lines[0]
+            yield from reversed(lines[1:])
+        if position == 0 and rest:
+            yield rest
 
 
 def topic_dir(env):
@@ -100,7 +107,7 @@ def current_record(env, terminal):
 
 def last_goal_status(transcript):
     """transcript の最後の goal_status の添付。無ければ None。"""
-    for raw in GUARD.iter_lines_reversed(transcript):
+    for raw in iter_lines_reversed(transcript):
         if b"goal_status" not in raw:
             continue
         try:
@@ -120,23 +127,9 @@ def split_condition(condition):
     return condition, False
 
 
-def next_mode(env):
-    path = topic_dir(env) / "last-mode"
-    try:
-        last = path.read_text(encoding="utf-8").strip()
-    except OSError:
-        last = ""
-    mode = "B" if last == "A" else "A"
-    write_text(path, mode + "\n")
-    return mode
-
-
 def set_labels(terminal, record):
-    labels = {"A": "作り直す", "B": "自動要約"}
     goal = record["goal"].replace("\n", " ")
-    args = ["hc", "label", terminal, "role=topic", f"goal={goal[:120]}",
-            f"topic-mode={record['mode']}（{labels.get(record['mode'], '')}）",
-            f"topic-rollovers={record['rollovers']}", f"topic-state={record['status']}"]
+    args = ["hc", "label", terminal, "role=topic", f"goal={goal[:120]}", f"topic-state={record['status']}"]
     try:
         subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
     except (OSError, subprocess.SubprocessError):
@@ -154,16 +147,12 @@ def sync_record(env, terminal, session_id, transcript, status):
     if record is None or record.get("condition") != condition or (record.get("status") != "active" and not finished):
         if finished:
             return record, False
-        if record is not None and record.get("condition") == condition and session_id in record.get("sessions", []):
-            # 上限で止まった（capped）後に同じセッションで続けても、新しい目標として数え直さない。
-            return record, False
         goal, stop_rule = split_condition(condition)
         record = {
             "id": time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8], "terminal": terminal,
-            "goal": goal, "condition": condition, "stop_rule": stop_rule, "mode": next_mode(env),
-            "set_at": time.time(), "rollovers": 0, "status": "active", "sessions": [], "transcripts": [],
-            "home": env.get("HC_CLAUDE_TOPIC_HOME", ""), "warned": {}, "pending": None,
-            "rules_sent": [], "notified": False,
+            "goal": goal, "condition": condition, "stop_rule": stop_rule,
+            "set_at": time.time(), "status": "active", "sessions": [], "transcripts": [],
+            "home": env.get("HC_CLAUDE_TOPIC_HOME", ""), "rules_sent": [], "notified": False,
         }
         write_text(topic_dir(env) / f"{terminal}.goal", record["id"] + "\n")
         created = True
@@ -185,12 +174,9 @@ def sync_record(env, terminal, session_id, transcript, status):
 
 
 def rules_text(record):
-    mode = record["mode"]
     text = (
-        f"{HEAD}このセッションはトピックの目標の下で動いています（目標: {record['goal']}）。"
-        f"比べるための試行で、このセッションは形 {mode}"
-        + ("（文脈の閾値で handoff を書いて作り直す）" if mode == "A" else "（作り直さず、自動要約で続ける。handoff は書かない）")
-        + "に割り当てられました。目標に向けて進めてください。"
+        f"{HEAD}このセッションはトピックの目標の下で動いています（目標: {record['goal']}）。目標に向けて進めてください。"
+        "目標の途中は、文脈が大きくなっても handoff を書かず、そのまま続けてください（自動 compact で続きます）。"
         "止まって知らせる場面: 目標に届いたとき、ユーザーにしか決められない判断（方針、お金、外部への操作）が要るとき。"
         "止まる前に PushNotification でユーザーのスマホに 1 行で知らせてください。"
     )
@@ -202,59 +188,19 @@ def rules_text(record):
     return text
 
 
-def rollover_text(record, current, threshold):
-    if record["rollovers"] >= MAX_ROLLOVERS:
-        return (
-            f"{HEAD}文脈が {current:,} トークンで閾値 {threshold:,} を超えましたが、作り直しが上限の {MAX_ROLLOVERS} 回に達しています。"
-            "進行中の作業単位を終えたら `/session-handoff` で handoff を書き、PushNotification でユーザーに"
-            "「作り直しの上限で止まった」ことを知らせ、最後の発言の最後の行に"
-            f"`{HANDOFF_PREFIX} <handoff の絶対 path>` を書いてターンを終えてください。起動し直しはしません。"
-        )
-    return (
-        f"{HEAD}文脈が {current:,} トークンで閾値 {threshold:,} を超えました（形 A）。新しい作業単位を始めず、"
-        "進行中の作業単位を終えたら `/session-handoff` で handoff を書いてください（next safe action を必ず書く）。"
-        f"書いたら、最後の発言の最後の行に `{HANDOFF_PREFIX} <handoff の絶対 path>` を書いてターンを終えてください。"
-        f"このタブのまま Claude Code が起動し直し、同じ目標で handoff から続けます（作り直し {record['rollovers'] + 1}/{MAX_ROLLOVERS} 回目）。"
-        "ユーザーへの確認は要りません。"
-    )
-
-
-KEEP_GOING = "（形 B）。作り直さず、handoff も書かずに、そのまま目標に向けて続けてください（自動要約で続きます）。"
-
-
 def on_progress(env, payload, record):
+    """目標の決まりを、セッションごとに一度だけ知らせる。文脈の大きさでは何も知らせない（Issue #105）。"""
     session_id = payload["session_id"]
-    texts = []
-    if record is None or record.get("status") != "active":
+    if record is None or record.get("status") != "active" or session_id in record["rules_sent"]:
         return ""
-    if session_id not in record["rules_sent"]:
-        record["rules_sent"].append(session_id)
-        texts.append(rules_text(record))
-    current = GUARD.last_context_tokens(payload["transcript_path"])
-    if current is not None:
-        threshold = GUARD.positive_int(env, "CLAUDE_CTX_GUARD_TOKENS", GUARD.DEFAULT_THRESHOLD)
-        limit = GUARD.positive_int(env, "CLAUDE_CTX_GUARD_LIMIT_TOKENS", GUARD.DEFAULT_LIMIT)
-        interval = GUARD.positive_int(env, "CLAUDE_CTX_GUARD_INTERVAL", GUARD.DEFAULT_INTERVAL)
-        level, state = GUARD.decide(current, threshold, interval, record["warned"].get(session_id), limit)
-        if state is None:
-            record["warned"].pop(session_id, None)
-        else:
-            record["warned"][session_id] = state
-        if level is not None:
-            if record["mode"] == "A":
-                record["pending"] = session_id
-                texts.append(rollover_text(record, current, threshold))
-            else:
-                texts.append(f"{HEAD}文脈が {current:,} トークンです" + KEEP_GOING)
+    record["rules_sent"].append(session_id)
     save_record(env, record)
-    if not texts:
-        return ""
     return json.dumps({"hookSpecificOutput": {"hookEventName": payload["hook_event_name"],
-                                              "additionalContext": "\n\n".join(texts)}}, ensure_ascii=False)
+                                              "additionalContext": rules_text(record)}}, ensure_ascii=False)
 
 
 def last_assistant_text(transcript):
-    for raw in GUARD.iter_lines_reversed(transcript):
+    for raw in iter_lines_reversed(transcript):
         try:
             entry = json.loads(raw)
         except ValueError:
@@ -333,7 +279,6 @@ def stop_output(reason):
 
 
 def on_stop(env, payload, record):
-    terminal = env["HC_TERMINAL_ID"]
     if record is None:
         return ""
     if record["status"] in ("reached", "failed") and not record.get("notified"):
@@ -343,44 +288,79 @@ def on_stop(env, payload, record):
         return json.dumps({"decision": "block", "reason": (
             f"{HEAD}目標に{result}（目標: {record['goal']}）。PushNotification でユーザーのスマホに 1 行で知らせてから、"
             "ターンを終えてください。")}, ensure_ascii=False)
-    if record["status"] != "active" or record.get("pending") != payload["session_id"]:
+    return ""
+
+
+def goal_words(prompt):
+    """組み込みの `/goal X` の X。`/goal X` でない、または目標を操作する 1 語（clear など）なら空文字列。"""
+    match = GOAL_PROMPT.fullmatch(prompt) if isinstance(prompt, str) else None
+    words = (match.group(1) or "").strip() if match else ""
+    return "" if words.lower() in GOAL_SUBCOMMANDS else words
+
+
+def note_boundary(env, payload, record):
+    """作業の区切り（このセッションの前の目標が済んだところへ新しい目標）なら <tN>.boundary に控え、
+    作業を始めずに区切りの handoff を書いてターンを終えるよう知らせる（その出力を返す。区切りでなければ空文字列）。
+    `/topic X` は STOP_SENTENCE を付けた条件に、`/goal X` は X をそのまま（空白を詰めて）条件にする。"""
+    if record is None or record.get("status") not in ("reached", "failed") \
+            or payload["session_id"] not in record.get("sessions", []):
         return ""
-    path = handoff_path(payload)
-    if path is None:
-        if payload.get("stop_hook_active"):
+    prompt = payload.get("prompt")
+    words = topic_words(prompt)
+    if words:
+        condition, headline = with_stop_sentence(words), with_stop_sentence(words.splitlines()[0])
+    else:
+        words = goal_words(prompt)
+        if not words:
             return ""
-        return json.dumps({"decision": "block", "reason": (
-            f"{HEAD}作り直しの準備ができていません。`/session-handoff` で handoff を書き、最後の発言の最後の行に"
-            f"`{HANDOFF_PREFIX} <handoff の絶対 path>` を書いてからターンを終えてください。")}, ensure_ascii=False)
-    record["pending"] = None
-    record.setdefault("handoffs", []).append(path)
-    if record["rollovers"] >= MAX_ROLLOVERS:
-        record["status"] = "capped"
-        record["ended_at"] = time.time()
-        save_record(env, record)
-        set_labels(terminal, record)
-        return stop_output(f"作り直しが上限の {MAX_ROLLOVERS} 回に達したので止まりました。handoff: {path}")
-    record["rollovers"] += 1
+        condition, headline = " ".join(words.split()), " ".join(words.splitlines()[0].split())
+    write_text(topic_dir(env) / f"{env['HC_TERMINAL_ID']}.boundary",
+               json.dumps({"session": payload["session_id"], "condition": condition, "headline": headline},
+                          ensure_ascii=False) + "\n")
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": (
+        f"{HEAD}前の目標（{record['goal']}）は済んでいて、これは新しい目標です。新しい目標は、このタブのまま"
+        "新しいセッションで起動し直して始めます。このターンでは新しい目標の作業を始めず、目標の道具も使わないでください。"
+        "新しい目標が前の目標と関係がある作業（続きの Issue など）なら、`/session-handoff` で前の目標の handoff を書き、"
+        f"最後の発言の最後の行に `{HANDOFF_PREFIX} <handoff の絶対 path>` を書いてターンを終えてください"
+        "（新しいセッションに handoff の path を渡します）。関係がなければ handoff は書かず、"
+        "「新しいセッションで始めます」と 1 行だけ書いてターンを終えてください。ユーザーへの確認は要りません。")}},
+        ensure_ascii=False)
+
+
+def restart_at_boundary(env, payload):
+    """区切りの控えがあれば、新しいセッションを `/goal <新しい条件>` で起動し直す（--resume なし）。
+    handoff の行があれば、新しいセッションへの知らせ（<tN>.resume）に path を入れる。
+    起動し直したら Stop の出力を、控えが無ければ None を返す。控えは一度で消す。"""
+    terminal = env["HC_TERMINAL_ID"]
     base = topic_dir(env) / terminal
-    worktree, cwd = restart_place(record.get("home", ""), payload.get("cwd"))
-    resume = (
-        f"{HEAD}目標の途中で作り直しました（{record['rollovers']}/{MAX_ROLLOVERS} 回目、形 {record['mode']}）。"
-        f"目標: {record['goal']}。まず handoff {path} を読み、branch・HEAD・未 commit の変更が合うか確かめてから、"
-        "その next safe action から続けてください。受け入れ済みの作業はやり直さないでください。"
-    )
-    write_text(Path(f"{base}.resume"), resume)
+    boundary = read_json(Path(f"{base}.boundary"))
+    if boundary is None or boundary.get("session") != payload["session_id"]:
+        return None
+    Path(f"{base}.boundary").unlink(missing_ok=True)
+    condition = boundary.get("condition")
+    if not isinstance(condition, str) or not condition:
+        return None
+    condition = fit_goal(condition, boundary.get("headline"))
+    path = handoff_path(payload)
+    if path:
+        write_text(Path(f"{base}.resume"), (
+            f"{HEAD}前の目標の後、作業の区切りで新しいセッションを起動しました。新しい目標は前の目標から続く作業です。"
+            f"まず handoff {path} を読み、branch・HEAD・未 commit の変更が合うか確かめてから、新しい目標に向けて進めてください。"
+            "受け入れ済みの作業はやり直さないでください。"))
+    worktree, cwd = restart_place(env.get("HC_CLAUDE_TOPIC_HOME", ""), payload.get("cwd"))
     if worktree:
         write_text(Path(f"{base}.restart-worktree"), worktree)
     elif cwd:
         write_text(Path(f"{base}.restart-cwd"), cwd)
-    write_text(Path(f"{base}.restart"), f"/goal {record['condition']}")
-    save_record(env, record)
-    set_labels(terminal, record)
+    write_text(Path(f"{base}.restart"), f"/goal {condition}")
     if not stop_claude(env):
         for suffix in (".restart", ".restart-worktree", ".restart-cwd", ".resume"):
             Path(f"{base}{suffix}").unlink(missing_ok=True)
-        return ""
-    return stop_output(f"目標の途中なので起動し直します（{record['rollovers']}/{MAX_ROLLOVERS} 回目）。")
+        return json.dumps({"decision": "block", "reason": (
+            f"{HEAD}新しい目標のための起動し直しができませんでした。目標は設定されていません。"
+            "ユーザーに、新しいセッションを開いて次の 1 行を手で打って送るよう伝えてターンを終えてください"
+            f"（handoff を書いたならその path も伝える）: /goal {condition}")}, ensure_ascii=False)
+    return stop_output("作業の区切りなので、新しい目標のために新しいセッションで起動し直します。")
 
 
 TOPIC_PROMPT = re.compile(r"\s*/topic(?:\s+(.*))?", re.S)
@@ -389,6 +369,10 @@ TOPIC_PROMPT = re.compile(r"\s*/topic(?:\s+(.*))?", re.S)
 PASTED_TAG = re.compile(r'</?pasted_content(?:\s+id="[^"<>]*")?>')
 PASTED_START = re.compile(r'\s*<pasted_content(?:\s+id="[^"<>]*")?>')
 REPEATED_TOPIC = re.compile(r"^(?:/topic(?:\s+|$))+")
+GOAL_PROMPT = re.compile(r"\s*/goal(?:\s+(.*))?", re.S)
+# 組み込みの /goal で目標を操作する 1 語（新しい目標として扱わない）。Claude Code の一覧で確かめた物ではない
+# （Issue #105）。実機で別の 1 語が見つかったら、ここに足す。
+GOAL_SUBCOMMANDS = {"clear", "pause", "resume", "status"}
 # 起動し直しの引数（`/goal <条件>`）の上限。Linux の 1 引数の上限（128 KiB）より十分小さく。
 MAX_GOAL_BYTES = 60000
 
@@ -559,15 +543,12 @@ def run(stdin_text, env):
     """hook の出力（JSON 文字列）を返す。何も出さないときは空文字列。"""
     if not env.get("HC_CLAUDE_TOPIC_PID") or not re.fullmatch(r"[A-Za-z0-9_-]+", env.get("HC_TERMINAL_ID", "")):
         return ""
-    global GUARD
     payload = json.loads(stdin_text)
     if not isinstance(payload, dict) or payload.get("agent_id"):
         return ""
-    if GUARD is None:
-        GUARD = load_guard()
     event = payload.get("hook_event_name")
     session_id = payload.get("session_id")
-    if event not in EVENTS or not isinstance(session_id, str) or not GUARD.SESSION_ID.fullmatch(session_id):
+    if event not in EVENTS or not isinstance(session_id, str) or not SESSION_ID.fullmatch(session_id):
         return ""
     if event == "SessionStart":
         return on_session_start(env, payload)
@@ -575,13 +556,23 @@ def run(stdin_text, env):
     if not isinstance(transcript, str) or not transcript:
         return ""
     if event == "UserPromptSubmit":
+        # 前の目標が済んだかは transcript の goal_status で分かる（記録の status は Stop の後に遅れることがある）。
+        record, _ = sync_record(env, env["HC_TERMINAL_ID"], session_id, transcript, last_goal_status(transcript))
+        notice = note_boundary(env, payload, record)
+        if notice:
+            # 区切りのターンは新しいセッションへの起動し直しで終わるので、/topic の控えは作らない。
+            (topic_dir(env) / f"{env['HC_TERMINAL_ID']}.topic-request").unlink(missing_ok=True)
+            return notice
+        # 区切りの控えはそのターンだけ使う。区切りのターンが Stop の前に中断され、次に別の発言が来たら、
+        # 古い控えで起動し直さないよう消す。
+        (topic_dir(env) / f"{env['HC_TERMINAL_ID']}.boundary").unlink(missing_ok=True)
         notice = note_topic_request(env, payload)
         if notice:
-            # 貼り付けた /topic のターンは起動し直しで終わるので、記録の同期と進捗の知らせはこのターンだけ飛ばす。
+            # 貼り付けた /topic のターンは起動し直しで終わるので、進捗の知らせはこのターンだけ飛ばす。
             return notice
     status = last_goal_status(transcript)
     if event == "Stop":
-        restarted = set_goal_by_restart(env, payload)
+        restarted = restart_at_boundary(env, payload) or set_goal_by_restart(env, payload)
         if restarted:
             return restarted
     record, _ = sync_record(env, env["HC_TERMINAL_ID"], session_id, transcript, status)

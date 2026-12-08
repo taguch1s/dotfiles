@@ -48,8 +48,6 @@ case "$1" in
     [[ "${MOCK_RUN_FAILS:-}" != 1 ]] || { echo '{"error":{"kind":"spawn_failed"}}' >&2; exit 1; }
     while [[ "$1" == --* ]]; do
       [[ "$1" == --name ]] && echo live >"$MOCK_HC_DIR/live/$2"
-      # --label handoffs=N は、起動した terminal のラベルとして残す（resume-worker の引き継ぎ回数）。
-      [[ "$1" == --label && "$2" == handoffs=* ]] && printf '%s\n' "${2#handoffs=}" >"$MOCK_HC_DIR/run-handoffs"
       case "$1" in --) break ;; --bg|--no-parent|--keep|--no-notify|--outlive-parent|--rm) shift ;; *) shift 2 ;; esac
     done
     # テンプレートで起動したときに Claude Code に届く最初の発言を prompt に残す。hc はテンプレートの本文を
@@ -113,32 +111,21 @@ if [[ "$(runs)" == "$expected_supervisor" ]]; then
 else
   ng "start の hc run が違う: $(runs)"
 fi
-rm -f "$fixture/live/supervisor"
-reset
-"$launcher" start --compact-trial >/dev/null 2>"$fixture/err"
-[[ "$(runs)" == "${expected_supervisor% *} 【自動要約の試行】監督を開始してください。"* ]] \
-  && ok 'start --compact-trial: 試行の印で始まる最初の依頼文で起動する（claude-context-guard がその印で試行と見分ける）' || ng "start --compact-trial の hc run が違う: $(runs)"
-# Claude Code に届く文（テンプレートの本文が前に付いた物）で、claude-context-guard が試行と見分けるか。
-# 引数 1 は最初の人の発言のファイル。試行の知らせ（作り直さず）を出せば 0。
-guard_sees_trial() {
-  python3 - "$1" "$fixture/guard" "$repository_root/.local/bin/claude-context-guard" <<'PY'
-import json, os, subprocess, sys
-first, work, guard = open(sys.argv[1], encoding="utf-8").read(), sys.argv[2], sys.argv[3]
-os.makedirs(work, exist_ok=True)
-transcript = os.path.join(work, "t.jsonl")
-usage = {"input_tokens": 1, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 210_000}
-with open(transcript, "w", encoding="utf-8") as f:
-    f.write(json.dumps({"type": "user", "message": {"role": "user", "content": first}}, ensure_ascii=False) + "\n")
-    f.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "usage": usage, "content": []}}) + "\n")
-payload = {"session_id": "s1", "transcript_path": transcript, "hook_event_name": "UserPromptSubmit"}
-env = dict(os.environ, HC_CLAUDE_ROLE="supervisor", CLAUDE_CTX_GUARD_STATE_DIR=os.path.join(work, "state"))
-out = subprocess.run([guard], input=json.dumps(payload), capture_output=True, text=True, env=env).stdout
-sys.exit(0 if "自動要約の試行中" in out else 1)
-PY
-}
-[[ "$(head -n 1 "$fixture/prompt")" == 'システムプロンプトの監督役の役割で動いてください。' ]] && guard_sees_trial "$fixture/prompt" \
-  && ok 'start --compact-trial: テンプレートの本文が前に付いた、Claude Code に届く文でも、claude-context-guard が試行と見分ける' \
-  || ng "start --compact-trial で届く文を試行と見分けない: $(cat "$fixture/prompt" 2>/dev/null)"
+# 自動要約の試行の option と、ワーカーの引き継ぎのコマンドは Issue #105 で外した。未知の option・コマンドとして
+# 使い方を出して拒否し、hc に触れない。
+refused_ok=1
+for removed in 'start --compact-trial' 'restart --compact-trial' 'resume-worker' 'resume-worker --cwd /wt/a /wt/a/handoff.md 依頼'; do
+  reset
+  read -r -a removed_args <<<"$removed"
+  if "$launcher" "${removed_args[@]}" >/dev/null 2>"$fixture/err"; then
+    ng "外したはずの '$removed' が通った"; refused_ok=0
+  else
+    rc=$?
+    [[ "$rc" == 2 && -z "$(cmds)" ]] && grep -q '^Usage: hc-supervisor' "$fixture/err" \
+      || { ng "'$removed' の拒否が違う: 終了コード $rc / $(cmds) / $(<"$fixture/err")"; refused_ok=0; }
+  fi
+done
+[[ "$refused_ok" == 1 ]] && ok 'resume-worker・--compact-trial: 未知のコマンド・option として使い方を出して拒否する（hc に触れない）'
 
 reset
 "$launcher" >/dev/null 2>&1
@@ -301,19 +288,13 @@ stamp_line='^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} restart: '
 rm -f "$home/restart.log"
 
 reset
-HC_TERMINAL_ID=t9 "$launcher" restart --compact-trial >/dev/null 2>&1
-[[ "$(runs)" == *" $home/restart.log --handoff-ready --cwd $home --compact-trial" ]] \
-  && ok 'restart --compact-trial（監督役自身）: 切り離した terminal の restart に --compact-trial を渡す' || ng "監督役自身の試行の restart が違う: $(runs)"
-reset
 HC_TERMINAL_ID=t9 "$launcher" restart >/dev/null 2>&1
 [[ "$(runs)" == *" $home/restart.log --handoff-ready --cwd $home" ]] \
-  && ok 'restart（監督役自身、--compact-trial なし）: 試行の印を渡さない' || ng "監督役自身の通常の restart が違う: $(runs)"
+  && ok 'restart（監督役自身）: 切り離した terminal の restart に --handoff-ready と --cwd を渡す' || ng "監督役自身の通常の restart が違う: $(runs)"
 reset
 HC_TERMINAL_ID=t9 "$launcher" restart --model opus >/dev/null 2>&1
 [[ "$(runs)" == *" $home/restart.log --handoff-ready --cwd $home --model opus" ]] \
   && ok 'restart --model（監督役自身）: 切り離した terminal の restart に --model を渡す' || ng "監督役自身の --model の restart が違う: $(runs)"
-if "$launcher" status --compact-trial >/dev/null 2>"$fixture/err"; then ng 'status に --compact-trial が付いた'; fi
-grep -q 'start か restart にだけ' "$fixture/err" && ok '--compact-trial は start・restart にだけ付けられる' || ng "--compact-trial の拒否が違う: $(<"$fixture/err")"
 
 echo live >"$fixture/live/supervisor"
 reset
@@ -382,7 +363,7 @@ reset
 MOCK_CWD="$fixture/supcwd" "$launcher" restart --handoff-ready >"$fixture/out" 2>&1
 [[ "$(cmds)" == 'ls kill wait rm run label ' && -f "$auto" ]] && grep -q 'handoff-auto.md' "$fixture/out" \
   && ok 'restart: 作り直す前に handoff-auto.md を書く' || ng "handoff-auto.md を書いていない: $(cmds) / $(<"$fixture/out")"
-grep -qxF -e '- w1 (t5): status idle, cwd /wt/a, model sonnet, route Full, handoffs 1' "$auto" \
+grep -qxF -e '- w1 (t5): status idle, cwd /wt/a, model sonnet, route Full' "$auto" \
   && ! grep -q 'supervisor (t9)\|gone (t7)' "$auto" \
   && ok 'handoff-auto.md: ワーカーの一覧（名前・tN・cwd・ラベル・状態）を hc ls --json から書く（監督役・終了済みは書かない）' \
   || ng "ワーカーの一覧が違う: $(cat "$auto")"
@@ -502,24 +483,14 @@ new_claude="$(pgrep -P "$hc_claude_pid" || true)"
   && ok 'restart --model opus: 同じ terminal のまま opus で起動し直し、ラベル model を直す' \
   || ng "restart --model の入れ替えが違う: $(cat "$fixture/claude-model.log") / $(<"$fixture/out") / $(cat "$fixture/hc.log")"
 [[ ! -e "$fixture/home/.local/state/hc-claude/t9.model" ]] && ok 'restart --model: モデルの印は使い終わると消える' || ng 'モデルの印が残った'
-# restart --compact-trial（Issue #88 作業 3）: 同じ terminal のまま、試行の印で始まる依頼文で起動し直す
-# （claude-context-guard はこの依頼文で試行を見分ける）。付けない restart で通常の依頼文に戻る。
-old_claude="$new_claude"
-reset
-"$launcher" restart --handoff-ready --compact-trial >"$fixture/out" 2>&1
-new_claude="$(pgrep -P "$hc_claude_pid" || true)"
-[[ -n "$new_claude" && "$new_claude" != "$old_claude" ]] \
-  && [[ "$(tail -n 1 "$fixture/claude.log")" == 'claude 【自動要約の試行】監督を開始してください。'* ]] \
-  && ok 'restart --compact-trial: 同じ terminal のまま、試行の印で始まる依頼文で起動し直す' \
-  || ng "restart --compact-trial が違う: $(tail -n 1 "$fixture/claude.log") / $(<"$fixture/out")"
 old_claude="$new_claude"
 reset
 "$launcher" restart --handoff-ready >"$fixture/out" 2>&1
 new_claude="$(pgrep -P "$hc_claude_pid" || true)"
 [[ -n "$new_claude" && "$new_claude" != "$old_claude" ]] \
   && [[ "$(tail -n 1 "$fixture/claude.log")" == 'claude 監督を開始してください。' ]] \
-  && ok 'restart（--compact-trial なし）: 試行の後は通常の依頼文に戻る' \
-  || ng "試行の後の restart が違う: $(tail -n 1 "$fixture/claude.log")"
+  && ok 'restart: 同じ terminal のまま、通常の依頼文で起動し直す' \
+  || ng "restart の依頼文が違う: $(tail -n 1 "$fixture/claude.log")"
 kill "$new_claude" 2>/dev/null || true
 wait "$hc_claude_pid" 2>/dev/null || true
 [[ ! -e "$fixture/home/.local/state/hc-claude/t9.pid" ]] && ok 'hc-claude: claude が自分で終われば終わり、pid の印を消す' || ng 'pid の印が残った'
@@ -805,7 +776,7 @@ cp "$board_file" "$fixture/board-before"
   || ng "board.json なしの check が違う: $(<"$fixture/out")"
 echo dev >"$HC_CLAUDE_ROLE_FILE"
 
-# resume-worker: 引き継ぎを送ったワーカーを片付け、同じ worktree で新しいワーカーを handoff 付きで起動する。
+# agent-handoff-dir: handoff の置き場所（Git 管理外）を出す。
 repo="$fixture/repo"
 git init -q "$repo"
 export XDG_STATE_HOME="$fixture/state"
@@ -813,149 +784,6 @@ handoff_dir="$("$repository_root/.local/bin/agent-handoff-dir" -C "$repo" --crea
 [[ "$handoff_dir" == "$fixture/state/agent-handoffs/repo/repo" ]] \
   && ok 'agent-handoff-dir: origin が無ければ共通の git dir と worktree のディレクトリ名から、XDG_STATE_HOME の下を出す' \
   || ng "agent-handoff-dir の出力が違う: $handoff_dir"
-legacy_dir="$(git -C "$repo" rev-parse --path-format=absolute --git-path codex-handoffs)"
-mkdir -p "$legacy_dir"
-worker_handoff="$handoff_dir/issue-31.md"
-echo '# Handoff' >"$worker_handoff"
-resume() { "$launcher" resume-worker "$@" >"$fixture/out" 2>"$fixture/err"; }
-worker_ready() {
-  rm -f "$fixture/live/"* "$fixture/labels/"* "$fixture/run-handoffs"
-  echo live >"$fixture/live/w1"
-  printf '%s\n' "${1:-{\"role\":\"worker\"\}}" >"$fixture/labels/w1"
-  reset
-}
-
-worker_ready
-if resume --from w1 --cwd "$repo" --handoff "$worker_handoff" '#31 を PR 作成まで進める'; then
-  run_line="$(runs)"
-  [[ "$(cmds)" == 'kill wait rm run ' ]] \
-    && ok 'resume-worker: 前のワーカーを止めて片付けてから、新しいワーカーを起動する' || ng "resume-worker の順序が違う: $(cmds)"
-  [[ "$run_line" == "run --bg --timeout 60 --outlive-parent --label role=worker --label handoffs=1 --label model=opus --name w1 --cwd $repo claude-worker 【再開】$worker_handoff"* ]] \
-    && ok 'resume-worker: 同じ worktree・同じ名前で、依頼文の先頭に【再開】<handoff> を付けて起動する' || ng "resume-worker の hc run が違う: $run_line"
-  [[ "$run_line" == *'#31 を PR 作成まで進める' ]] && ok 'resume-worker: 元の依頼文を添える' || ng "元の依頼文がない: $run_line"
-  [[ "$(<"$fixture/run-handoffs")" == 1 ]] && ok 'resume-worker: 引き継ぎ回数（1 回目）を起動と同時にラベルに残す' || ng "引き継ぎ回数のラベルが違う: $run_line"
-else
-  ng "resume-worker が失敗した: $(<"$fixture/err")"
-fi
-
-# モデル: 既定は前のワーカーのラベル model（無い・不正なら opus）。--model で指定できる（#33）。
-run_model() { runs | sed -E 's/.* --label model=([^ ]*) --name [^ ]* --cwd [^ ]* ([^ ]*) .*/\1 \2/'; }
-worker_ready '{"role":"worker","model":"sonnet"}'
-resume --from w1 --cwd "$repo" --handoff "$worker_handoff" '依頼' || true
-[[ "$(run_model)" == 'sonnet claude-worker-sonnet' ]] \
-  && ok 'resume-worker: 前のワーカーのラベル model=sonnet を引き継ぎ、claude-worker-sonnet で起動してラベルに残す' \
-  || ng "モデルの引き継ぎが違う: $(runs) / $(<"$fixture/err")"
-grep -q 'モデル sonnet' "$fixture/out" && ok 'resume-worker: 起動したモデルを表示する' || ng "モデルの表示がない: $(<"$fixture/out")"
-worker_ready '{"role":"worker","model":"sonnet","route":"Compact"}'
-resume --from w1 --cwd "$repo" --handoff "$worker_handoff" '依頼' || true
-[[ "$(runs)" == *' --label model=sonnet --label route=Compact --name w1 '* ]] \
-  && ok 'resume-worker: 前のワーカーのラベル route（経路の見立て）を新しいワーカーにも付ける' || ng "route の引き継ぎが違う: $(runs)"
-worker_ready '{"role":"worker","model":"sonnet"}'
-resume --from w1 --cwd "$repo" --handoff "$worker_handoff" --model opus '依頼' || true
-[[ "$(run_model)" == 'opus claude-worker' ]] && ok 'resume-worker: --model opus で前のワーカーのモデルより明示指定を優先する' \
-  || ng "--model opus の扱いが違う: $(runs) / $(<"$fixture/err")"
-worker_ready
-resume --from w1 --cwd "$repo" --handoff "$worker_handoff" --model sonnet '依頼' || true
-[[ "$(run_model)" == 'sonnet claude-worker-sonnet' ]] && ok 'resume-worker: ラベル model のない前のワーカーでも --model sonnet で起動できる' \
-  || ng "--model sonnet の扱いが違う: $(runs) / $(<"$fixture/err")"
-worker_ready '{"role":"worker","model":"haiku"}'
-resume --from w1 --cwd "$repo" --handoff "$worker_handoff" '依頼' || true
-[[ "$(run_model)" == 'opus claude-worker' ]] && ok 'resume-worker: 前のワーカーのラベル model が許可外なら opus' \
-  || ng "不正なラベル model の扱いが違う: $(runs) / $(<"$fixture/err")"
-for bad in haiku Sonnet ''; do
-  worker_ready
-  if resume --from w1 --cwd "$repo" --handoff "$worker_handoff" --model "$bad" '依頼'; then ng "許可しない --model '$bad' を受け付けた"; continue; fi
-  [[ -z "$(cmds)" && "$(grep -c $'^get' "$fixture/hc.log" || true)" == 0 ]] && grep -q -- '--model は' "$fixture/err" \
-    && ok "resume-worker: 許可しない --model '$bad' は、前のワーカーを止めず hc に触れずに拒否" \
-    || ng "許可しない --model '$bad' の扱いが違う: $(cmds) / $(<"$fixture/err")"
-done
-
-# effort（#53）: 前のワーカーのラベル effort を引き継ぎ、テンプレートでなく hc-claude worker --effort で起動する。
-worker_ready '{"role":"worker","model":"opus","effort":"high","route":"Full"}'
-resume --from w1 --cwd "$repo" --handoff "$worker_handoff" '依頼' || true
-[[ "$(runs)" == *' --label model=opus --label effort=high --label route=Full --name w1 --cwd '"$repo"' -- hc-claude worker --model opus --effort high システムプロンプトのワーカーの役割で、次の依頼を進めてください。\n\n【再開】'"$worker_handoff"* ]] \
-  && ok 'resume-worker: 前のワーカーのラベル effort を引き継ぎ、hc-claude worker --effort で起動してラベルに残す' \
-  || ng "effort の引き継ぎが違う: $(runs) / $(<"$fixture/err")"
-grep -q 'effort high' "$fixture/out" && ok 'resume-worker: 起動した effort を表示する' || ng "effort の表示がない: $(<"$fixture/out")"
-template_line="$(sed -n '5p' "$repository_root/.config/herdr-core/templates/claude-worker.md")"
-grep -qF "worker_template_line='$template_line'" "$launcher" \
-  && ok 'resume-worker: テンプレートを使わないときの最初の一文は、テンプレート claude-worker の本文と同じ' \
-  || ng "テンプレートの本文とずれた: $template_line"
-worker_ready '{"role":"worker","model":"sonnet"}'
-resume --from w1 --cwd "$repo" --handoff "$worker_handoff" --effort xhigh '依頼' || true
-[[ "$(runs)" == *' --label effort=xhigh --name w1 '*' -- hc-claude worker --model sonnet --effort xhigh '* ]] \
-  && ok 'resume-worker: --effort で指定できる' || ng "--effort の扱いが違う: $(runs) / $(<"$fixture/err")"
-worker_ready '{"role":"worker","model":"opus","effort":"extreme"}'
-resume --from w1 --cwd "$repo" --handoff "$worker_handoff" '依頼' || true
-[[ "$(runs)" == *' --cwd '"$repo"' claude-worker 【再開】'* && "$(runs)" != *effort* ]] \
-  && ok 'resume-worker: ラベル effort が無い・不正なら、今までどおりテンプレートで起動し effort のラベルを付けない' \
-  || ng "不正なラベル effort の扱いが違う: $(runs)"
-for bad in High 'medium high' ''; do
-  worker_ready
-  if resume --from w1 --cwd "$repo" --handoff "$worker_handoff" --effort "$bad" '依頼'; then ng "許可しない --effort '$bad' を受け付けた"; continue; fi
-  [[ -z "$(cmds)" ]] && grep -q -- '--effort は' "$fixture/err" \
-    && ok "resume-worker: 許可しない --effort '$bad' は、前のワーカーを止めずに拒否" \
-    || ng "許可しない --effort '$bad' の扱いが違う: $(cmds) / $(<"$fixture/err")"
-done
-
-worker_ready '{"role":"worker","handoffs":"2"}'
-resume --from w1 --cwd "$repo" --handoff "$worker_handoff" --name w1b '依頼' || true
-[[ "$(<"$fixture/run-handoffs")" == 3 && "$(runs)" == *' --name w1b '* ]] \
-  && ok 'resume-worker: 前の回数に 1 を足し、--name の名前で起動する' || ng "回数の加算・--name が違う: $(cmds) / $(runs) / $(<"$fixture/err")"
-
-worker_ready '{"role":"worker","handoffs":"3"}'
-if resume --from w1 --cwd "$repo" --handoff "$worker_handoff" '依頼'; then ng '上限（3 回）を超える引き継ぎで起動した'; fi
-[[ -z "$(cmds)" ]] && grep -q 'ユーザーに報告' "$fixture/err" \
-  && ok 'resume-worker: 引き継ぎが 3 回を超えるなら、前のワーカーを止めず起動もせず、ユーザーへの報告を促す' || ng "上限の扱いが違う: $(cmds) / $(<"$fixture/err")"
-worker_ready '{"role":"worker","handoffs":"3"}'
-HC_SUPERVISOR_MAX_WORKER_HANDOFFS=4 resume --from w1 --cwd "$repo" --handoff "$worker_handoff" '依頼' || true
-[[ "$(cmds)" == 'kill wait rm run ' ]] && ok 'resume-worker: 上限は HC_SUPERVISOR_MAX_WORKER_HANDOFFS で変えられる' || ng "上限の上書きが違う: $(cmds)"
-
-worker_ready
-echo w1 >"$fixture/alias/t5"
-resume --from t5 --cwd "$repo" --handoff "$worker_handoff" '依頼' || true
-[[ "$(cmds)" == 'kill wait rm run ' && "$(runs)" == *' --name w1 '* ]] \
-  && ok 'resume-worker: --from に tN を渡しても、前のワーカー自身を名前の衝突とみなさず、同じ名前で起動する' \
-  || ng "--from tN の扱いが違う: $(cmds) / $(runs) / $(<"$fixture/err")"
-rm -f "$fixture/alias/"*
-
-worker_ready
-echo live >"$fixture/live/other"
-if resume --from w1 --cwd "$repo" --handoff "$worker_handoff" --name other '依頼'; then ng '既にある terminal の名前で起動した'; fi
-[[ -z "$(cmds)" ]] && grep -q '既にあります' "$fixture/err" \
-  && ok 'resume-worker: --name が既にある別の terminal と同じなら、前のワーカーを止めず起動もしない' || ng "名前の衝突の扱いが違う: $(cmds) / $(<"$fixture/err")"
-
-worker_ready
-if MOCK_AGENT_STATE=working resume --from w1 --cwd "$repo" --handoff "$worker_handoff" '依頼'; then ng '動いているワーカーの worktree で起動した'; fi
-[[ -z "$(cmds)" ]] && grep -q 'まだ動いています' "$fixture/err" \
-  && ok 'resume-worker: 前のワーカーが動いている（working）なら、止めず起動もしない' || ng "working の扱いが違う: $(cmds) / $(<"$fixture/err")"
-
-worker_ready '{"role":"supervisor"}'
-if resume --from w1 --cwd "$repo" --handoff "$worker_handoff" '依頼'; then ng 'role=worker でない terminal を止めた'; fi
-[[ -z "$(cmds)" ]] && ok 'resume-worker: role=worker でない terminal は止めない' || ng "role の扱いが違う: $(cmds)"
-
-worker_ready
-rm -f "$fixture/live/w1"
-if resume --from w1 --cwd "$repo" --handoff "$worker_handoff" '依頼'; then ng '前のワーカーが見つからないのに起動した'; fi
-[[ -z "$(cmds)" ]] && grep -q '見つかりません' "$fixture/err" \
-  && ok 'resume-worker: 前のワーカーが見つからなければ（回数が分からない）起動しない' || ng "前のワーカーなしの扱いが違う: $(cmds) / $(<"$fixture/err")"
-
-echo '# other' >"$fixture/stray.md"
-for bad in "$fixture/stray.md" "$handoff_dir/missing.md" "issue-31.md"; do
-  worker_ready
-  if resume --from w1 --cwd "$repo" --handoff "$bad" '依頼'; then ng "不正な handoff を受け付けた: $bad"; continue; fi
-  [[ -z "$(cmds)" && "$(grep -c $'^get' "$fixture/hc.log" || true)" == 0 ]] \
-    && ok "resume-worker: handoff が agent-handoff-dir の下の既存ファイル（絶対 path）でなければ、hc に触れず拒否: ${bad#"$fixture/"}" \
-    || ng "不正な handoff で hc を操作した: $bad / $(cmds)"
-done
-echo '# Legacy handoff' >"$legacy_dir/issue-31.md"
-worker_ready
-if resume --from w1 --cwd "$repo" --handoff "$legacy_dir/issue-31.md" '依頼'; then
-  [[ "$(runs)" == *"【再開】$legacy_dir/issue-31.md"* ]] \
-    && ok 'resume-worker: 移行前の codex-handoffs の下の handoff も受け付ける' || ng "codex-handoffs の handoff の起動が違う: $(runs)"
-else
-  ng "codex-handoffs の handoff を拒否した: $(<"$fixture/err")"
-fi
 git -C "$repo" remote add origin 'git@github.com:owner/example-repo.git'
 [[ "$("$repository_root/.local/bin/agent-handoff-dir" -C "$repo")" == "$fixture/state/agent-handoffs/example-repo/repo" ]] \
   && ok 'agent-handoff-dir: origin があれば、その URL の末尾（.git を除く）をリポジトリ名にする' \
@@ -967,18 +795,6 @@ git -C "$other_repo" remote add origin 'https://github.com/owner/other-repo.git'
   && ok 'agent-handoff-dir: 別のリポジトリの同じ名前の worktree は、別の場所になる' \
   || ng "別のリポジトリの同名 worktree の場所が違う: $("$repository_root/.local/bin/agent-handoff-dir" -C "$other_repo")"
 git -C "$repo" remote remove origin
-worker_ready
-if resume --from w1 --cwd "$fixture/home" --handoff "$worker_handoff" '依頼'; then ng 'git でない --cwd を受け付けた'; fi
-[[ -z "$(cmds)" ]] && ok 'resume-worker: --cwd が git の worktree でなければ拒否' || ng "git でない --cwd の扱いが違う: $(cmds)"
-worker_ready
-if resume --from w1 --cwd "$repo" --handoff "$worker_handoff"; then ng '依頼文なしで起動した'; fi
-[[ -z "$(cmds)" ]] && ok 'resume-worker: 依頼文がなければ拒否' || ng "依頼文なしの扱いが違う: $(cmds)"
-echo admin >"$HC_CLAUDE_ROLE_FILE"
-worker_ready
-if resume --from w1 --cwd "$repo" --handoff "$worker_handoff" '依頼'; then ng 'admin でワーカーを起動した'; fi
-[[ -z "$(cmds)" ]] && ok 'resume-worker: dev ディストリ以外では起動しない' || ng "admin での resume-worker が違う: $(cmds)"
-echo dev >"$HC_CLAUDE_ROLE_FILE"
-rm -f "$fixture/live/"* "$fixture/labels/"*
 
 # capacity: 偽の /proc（HC_SUPERVISOR_PROC_DIR）と CPU 数（HC_SUPERVISOR_NPROC）と hc ls --json で、各制約が効く場合を確かめる。
 proc="$fixture/proc"

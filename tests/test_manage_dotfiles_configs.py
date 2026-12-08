@@ -208,7 +208,7 @@ class ManageDotfilesConfigsTest(unittest.TestCase):
 
 
 
-CONTEXT_GUARD = "~/.local/bin/claude-context-guard"
+TOPIC_GOAL = "~/.local/bin/claude-topic-goal"
 TOKEN_RECORD = "~/.local/bin/claude-token-metrics record || true"
 AWAKE_ON = "~/.local/bin/awake-hook on"
 AWAKE_OFF = "~/.local/bin/awake-hook off"
@@ -228,8 +228,8 @@ def repo_settings():
         "permissions": {"deny": ["Read(~/.codex/sessions)"]},
         "statusLine": {"type": "command", "command": "~/.local/bin/claude-statusline"},
         "hooks": {
-            "UserPromptSubmit": [{"hooks": [handler(AWAKE_ON), handler(CONTEXT_GUARD, 10)]}],
-            "PostToolUse": [{"hooks": [handler(CONTEXT_GUARD, 10)]}],
+            "UserPromptSubmit": [{"hooks": [handler(AWAKE_ON), handler(TOPIC_GOAL, 10)]}],
+            "PostToolUse": [{"hooks": [handler(TOPIC_GOAL, 10)]}],
             "PreToolUse": [{"hooks": [handler(AWAKE_ON)]}],
             "Stop": [{"hooks": [handler(AWAKE_OFF)]}],
             "SessionEnd": [{"hooks": [handler(AWAKE_OFF), handler(TOKEN_RECORD, 10)]}],
@@ -272,7 +272,7 @@ class ClaudeSettingsSyncTest(unittest.TestCase):
             "source": ".claude/settings.json",
             "target": str(self.target),
             "keys": ["statusLine"],
-            "hook_commands": [AWAKE_ON, AWAKE_OFF, CONTEXT_GUARD, TOKEN_RECORD],
+            "hook_commands": [AWAKE_ON, AWAKE_OFF, TOPIC_GOAL, TOKEN_RECORD],
         }
 
     def tearDown(self):
@@ -318,8 +318,8 @@ class ClaudeSettingsSyncTest(unittest.TestCase):
         self.assertTrue(ok, output)
         after = self.read_target()
         hooks = after["hooks"]
-        self.assertEqual(hooks["UserPromptSubmit"], [{"hooks": [handler(AWAKE_ON), handler(CONTEXT_GUARD, 10)]}])
-        self.assertEqual(hooks["PostToolUse"], [{"hooks": [handler(CONTEXT_GUARD, 10)]}])
+        self.assertEqual(hooks["UserPromptSubmit"], [{"hooks": [handler(AWAKE_ON), handler(TOPIC_GOAL, 10)]}])
+        self.assertEqual(hooks["PostToolUse"], [{"hooks": [handler(TOPIC_GOAL, 10)]}])
         self.assertEqual(hooks["SessionEnd"], [{"hooks": [handler(AWAKE_OFF), handler(TOKEN_RECORD, 10)]}])
         self.assertEqual(after["statusLine"], repo_settings()["statusLine"])
         # 管理外の hook とキーは同期前と同一
@@ -364,8 +364,8 @@ class ClaudeSettingsSyncTest(unittest.TestCase):
     def test_sync_updates_changed_fields_and_collapses_duplicates(self):
         machine = machine_settings()
         machine["hooks"]["PostToolUse"] = [
-            {"hooks": [handler(CONTEXT_GUARD, 3)]},
-            {"hooks": [handler(CONTEXT_GUARD, 3), handler("~/mine")]},
+            {"hooks": [handler(TOPIC_GOAL, 3)]},
+            {"hooks": [handler(TOPIC_GOAL, 3), handler("~/mine")]},
         ]
         self.write_target(machine)
 
@@ -374,7 +374,7 @@ class ClaudeSettingsSyncTest(unittest.TestCase):
         self.assertTrue(ok, output)
         self.assertEqual(
             self.read_target()["hooks"]["PostToolUse"],
-            [{"hooks": [handler(CONTEXT_GUARD, 10)]}, {"hooks": [handler("~/mine")]}],
+            [{"hooks": [handler(TOPIC_GOAL, 10)]}, {"hooks": [handler("~/mine")]}],
         )
 
     def test_sync_respects_matchers(self):
@@ -461,7 +461,7 @@ class ClaudeSettingsSyncTest(unittest.TestCase):
         result, output = self.run_with_config(MANAGER.sync)
 
         self.assertEqual(result, 0, output)
-        self.assertIn(CONTEXT_GUARD, json.dumps(self.read_target()["hooks"]["PostToolUse"]))
+        self.assertIn(TOPIC_GOAL, json.dumps(self.read_target()["hooks"]["PostToolUse"]))
 
     def test_doctor_reports_missing_entries_until_synced(self):
         self.write_target(machine_settings())
@@ -504,7 +504,7 @@ class ClaudeSettingsSyncTest(unittest.TestCase):
         result, output = self.run_with_config(MANAGER.diff)
         self.assertEqual(result, 1)
         self.assertIn("+", output)
-        self.assertIn("claude-context-guard", output)
+        self.assertIn("claude-topic-goal", output)
 
         self.assertTrue(self.sync()[0])
         result, output = self.run_with_config(MANAGER.diff)

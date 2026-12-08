@@ -13,13 +13,10 @@ cp "$repository_root/.config/herdr-core/claude/session-settings.json" "$config/"
 touch "$config/worker-prompt.md" "$config/supervisor-prompt.md"
 export XDG_CONFIG_HOME="$fixture/config" HC_CLAUDE_ROLE_FILE="$fixture/dotfiles-role" HC_CLAUDE_BIN="$fixture/bin/claude"
 export HC_CLAUDE_STATE_DIR="$fixture/state" HOME="$fixture/home"
-unset HC_TERMINAL_ID CLAUDE_CTX_GUARD_TOKENS HC_CLAUDE_SUPERVISOR_CTX_GUARD_TOKENS HC_CLAUDE_WORKER_CTX_GUARD_TOKENS
-unset CLAUDE_CTX_GUARD_LIMIT_TOKENS HC_CLAUDE_SUPERVISOR_CTX_GUARD_LIMIT_TOKENS HC_CLAUDE_WORKER_CTX_GUARD_LIMIT_TOKENS
+unset HC_TERMINAL_ID
 cat >"$HC_CLAUDE_BIN" <<'EOF'
 #!/usr/bin/env bash
 (IFS=$'\x1f'; printf '%s\n' "$*") >"$(dirname "$0")/args"
-printf '%s\n' "${CLAUDE_CTX_GUARD_TOKENS-unset}" >"$(dirname "$0")/ctx"
-printf '%s\n' "${CLAUDE_CTX_GUARD_LIMIT_TOKENS-unset}" >"$(dirname "$0")/limit"
 printf '%s\n' "${HC_CLAUDE_ROLE-unset}" >"$(dirname "$0")/role"
 EOF
 chmod +x "$HC_CLAUDE_BIN"
@@ -150,37 +147,6 @@ assert body(sys.argv[1]) == body(sys.argv[2])
 sources = {c.get("source") for c in tomllib.load(open(sys.argv[3], "rb"))["config"]}
 assert {".config/herdr-core/templates/claude-worker.md", ".config/herdr-core/templates/claude-worker-sonnet.md"} <= sources
 EOF
-
-# 文脈予算の閾値（claude-context-guard が読む CLAUDE_CTX_GUARD_TOKENS）を役割ごとに渡す。
-ctx() { cat "$fixture/bin/ctx"; }
-limit() { cat "$fixture/bin/limit"; }
-"$launcher" supervisor
-[[ "$(ctx)" == 200000 ]] && ok '閾値: 監督役は既定 200000' || ng "監督役の閾値が違う: $(ctx)"
-[[ "$(limit)" == 225000 ]] && ok '上限: 監督役は既定 225000' || ng "監督役の上限が違う: $(limit)"
-"$launcher" worker x
-[[ "$(ctx)" == 180000 ]] && ok '閾値: ワーカーは既定 180000' || ng "ワーカーの閾値が違う: $(ctx)"
-[[ "$(limit)" == 225000 ]] && ok '上限: ワーカーは既定 225000' || ng "ワーカーの上限が違う: $(limit)"
-CLAUDE_CTX_GUARD_TOKENS=200000 CLAUDE_CTX_GUARD_LIMIT_TOKENS=300000 "$launcher" worker x
-[[ "$(ctx)" == 180000 && "$(limit)" == 225000 ]] \
-  && ok '閾値・上限: 呼び出し元の CLAUDE_CTX_GUARD_TOKENS・CLAUDE_CTX_GUARD_LIMIT_TOKENS（監督役の値など）はワーカーに持ち込まない' \
-  || ng "呼び出し元の閾値・上限を持ち込んだ: $(ctx) $(limit)"
-HC_CLAUDE_WORKER_CTX_GUARD_LIMIT_TOKENS=6000 HC_CLAUDE_SUPERVISOR_CTX_GUARD_LIMIT_TOKENS=8000 "$launcher" worker x
-[[ "$(limit)" == 6000 ]] && ok '上限: HC_CLAUDE_WORKER_CTX_GUARD_LIMIT_TOKENS でワーカーの上限を上書きできる' || ng "ワーカーの上限の上書きが違う: $(limit)"
-HC_CLAUDE_WORKER_CTX_GUARD_LIMIT_TOKENS=6000 HC_CLAUDE_SUPERVISOR_CTX_GUARD_LIMIT_TOKENS=8000 "$launcher" supervisor
-[[ "$(limit)" == 8000 ]] && ok '上限: HC_CLAUDE_SUPERVISOR_CTX_GUARD_LIMIT_TOKENS で監督役の上限を上書きできる' || ng "監督役の上限の上書きが違う: $(limit)"
-HC_CLAUDE_WORKER_CTX_GUARD_LIMIT_TOKENS=abc "$launcher" worker x 2>"$fixture/err"
-[[ "$(limit)" == 225000 && -s "$fixture/err" ]] && ok '上限: 正の整数でない上書き値は警告して既定に戻す' || ng "不正な上限の上書きで既定に戻らない: $(limit)"
-HC_CLAUDE_WORKER_CTX_GUARD_TOKENS=5000 HC_CLAUDE_SUPERVISOR_CTX_GUARD_TOKENS=7000 "$launcher" worker x
-[[ "$(ctx)" == 5000 ]] && ok '閾値: HC_CLAUDE_WORKER_CTX_GUARD_TOKENS でワーカーの閾値を上書きできる' || ng "ワーカーの上書きが違う: $(ctx)"
-HC_CLAUDE_WORKER_CTX_GUARD_TOKENS=5000 HC_CLAUDE_SUPERVISOR_CTX_GUARD_TOKENS=7000 "$launcher" supervisor
-[[ "$(ctx)" == 7000 ]] && ok '閾値: HC_CLAUDE_SUPERVISOR_CTX_GUARD_TOKENS で監督役の閾値を上書きできる' || ng "監督役の上書きが違う: $(ctx)"
-bad_ok=1
-for bad in abc 0 -1 1e5 ''; do
-  HC_CLAUDE_WORKER_CTX_GUARD_TOKENS="$bad" "$launcher" worker x 2>"$fixture/err"
-  [[ "$(ctx)" == 180000 ]] || { ng "不正な上書き値 '$bad' で既定に戻らない: $(ctx)"; bad_ok=0; }
-  [[ -z "$bad" || -s "$fixture/err" ]] || { ng "不正な上書き値 '$bad' を黙って捨てた"; bad_ok=0; }
-done
-[[ "$bad_ok" == 1 ]] && ok '閾値: 正の整数でない上書き値は警告して既定に戻す（起動は止めない）'
 
 # 役割（claude-token-metrics record が hc.role に記録する）。呼び出し元の値は持ち込まない。
 role_of() { cat "$fixture/bin/role"; }
@@ -339,19 +305,21 @@ assert user["permissions"]["blockReadsOutsideWorkingDirectories"] is True
 assert "additionalDirectories" not in user["permissions"]
 EOF
 
-# 文脈予算 hook とトークン記録。ユーザー設定（リポジトリ版 .claude/settings.json → ~/.claude/settings.json）
+# トークン記録。ユーザー設定（リポジトリ版 .claude/settings.json → ~/.claude/settings.json）
 # と同じ command 文字列にしておくと、Claude Code が同じ hook として 1 回だけ実行する。
+# 文脈の大きさで知らせる hook は Issue #105 で外した（作業の途中は自動 compact に任せる）。
 python3 - "$repository_root/.config/herdr-core/claude/session-settings.json" "$repository_root/.claude/settings.json" <<'EOF' \
-  && ok 'session-settings: UserPromptSubmit・PostToolUse → claude-context-guard、SessionEnd → claude-token-metrics record（ユーザー設定と同じ command）' \
-  || ng 'session-settings の文脈予算 hook・トークン記録が違う'
+  && ok 'session-settings: SessionEnd → claude-token-metrics record（ユーザー設定と同じ command）、文脈の大きさの hook は無い' \
+  || ng 'session-settings のトークン記録が違う、または文脈の大きさの hook が残っている'
 import json, sys
 session = json.load(open(sys.argv[1]))
 user = json.load(open(sys.argv[2]))
 expected = {
-    "UserPromptSubmit": "~/.local/bin/claude-context-guard",
-    "PostToolUse": "~/.local/bin/claude-context-guard",
     "SessionEnd": "~/.local/bin/claude-token-metrics record || true",
 }
+for settings in (session, user):
+    commands = [h.get("command", "") for groups in settings.get("hooks", {}).values() for g in groups for h in g["hooks"]]
+    assert not any("context-guard" in c for c in commands), commands
 
 def handlers(settings, event):
     return [h for g in settings.get("hooks", {}).get(event, []) for h in g["hooks"]]

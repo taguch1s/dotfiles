@@ -52,11 +52,6 @@
           },
           {
             "type": "command",
-            "command": "~/.local/bin/claude-context-guard",
-            "timeout": 10
-          },
-          {
-            "type": "command",
             "command": "~/.local/bin/claude-topic-goal",
             "timeout": 10
           }
@@ -66,11 +61,6 @@
     "PostToolUse": [
       {
         "hooks": [
-          {
-            "type": "command",
-            "command": "~/.local/bin/claude-context-guard",
-            "timeout": 10
-          },
           {
             "type": "command",
             "command": "~/.local/bin/claude-topic-goal",

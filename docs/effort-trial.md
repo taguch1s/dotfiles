@@ -15,7 +15,7 @@ Issue #53 の手順書です（設計は #91）。ユーザーの発言（2026-1
   ```
 
 - 選べる値: `low` `medium` `high` `xhigh` `max`（`claude --effort` が受け付けるもの全部。Claude Code 2.1.337 の `claude --help`）。モデル（`--model opus|sonnet`）・経路（`route`）の組み合わせも狭めない。ラベル `effort` と `--effort` の値は同じにする（記録はラベルと transcript の両方に残り、食い違えば下の表で分かる）。
-- 引き継ぎ: `hc-supervisor resume-worker` は前のワーカーのラベル `effort` を引き継ぎ、同じ形（`hc-claude worker --model <model> --effort <effort>`）で起動する。途中で effort を変えない（変えるとその Issue は「混ざった」扱いになり、組に入らない）。
+- 途中で effort を変えない（変えるとその Issue は「混ざった」扱いになり、組に入らない）。
 - 変わらないもの: `--effort` を付けない起動（テンプレート `claude-worker` / `claude-worker-sonnet`、`hc-claude worker`）は medium のまま。監督役は high のまま。監督役・ワーカーのプロンプトに試行の決まりは足さない。
 - どの Issue を試行にするか、いくつ試すかは、監督役がユーザーと決める（この文書では決めない）。どれを選んでも、比べ方は下のとおり。
 

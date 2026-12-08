@@ -504,7 +504,7 @@ DEFAULT_WASTE = {
     "failure_streak": 3,
     "cache_miss_ratio": 0.5,
     "cache_ttl_seconds": None,  # None なら 1h cache を書いていれば 3600 秒、なければ 300 秒
-    "context_budget": 200000,  # claude-context-guard の既定の閾値（対話）と同じ
+    "context_budget": 200000,  # 文脈の予算の既定値（指標の判定だけに使う。handoff の合図ではない）
     "findings_limit": 50,
     "bytes_per_token": 2.2,  # 根拠は docs/claude-token-metrics.md
     # 委譲（over_delegation、hints.under_delegation）
@@ -1375,7 +1375,7 @@ def record_foreground(raw: str) -> None:
     transcript = payload.get("transcript_path")
     if not isinstance(transcript, str) or not Path(transcript).is_file():
         raise ValueError(f"transcript_path がありません: {transcript!r}")
-    # ラベルは集計より先に読む（resume-worker が前のワーカーを hc kill → hc rm するので、後では消えていることがある）
+    # ラベルは集計より先に読む（監督役が終わったワーカーを hc kill → hc rm するので、後では消えていることがある）
     labels = hc_labels(os.environ.get("HC_TERMINAL_ID"))
     weights, source = load_weights()
     options = record_waste_options()
