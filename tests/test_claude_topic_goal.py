@@ -135,8 +135,62 @@ class TopicGoalTest(unittest.TestCase):
         sentence = TOPIC.STOP_SENTENCE
         self.assertEqual(TOPIC.topic_condition("/topic PR を作る"), "PR を作る" + sentence)
         self.assertEqual(TOPIC.topic_condition("/topic  1 行目\n2 行目 "), "1 行目 2 行目" + sentence)
-        for prompt in ("/topic", "/topic   ", "/topics x", "PR を作る", "/goal x", None):
+        # 他の文と一緒に貼り付けた /topic（貼り付けの印で囲まれる）と、/topic を 2 回書いたもの。
+        pasted = '\n\n<pasted_content id="8d33">\n/topic 1 行目\n---\n2 行目\n</pasted_content id="8d33">\n'
+        self.assertEqual(TOPIC.topic_condition(pasted), "1 行目 --- 2 行目" + sentence)
+        self.assertEqual(TOPIC.topic_condition("/topic /topic PR を作る"), "PR を作る" + sentence)
+        self.assertEqual(TOPIC.topic_condition("/topic PR を作る /topic"), "PR を作る /topic" + sentence)
+        # 空白・改行（CRLF も）は 1 つの空白に詰める（レビュー Finding 4）。
+        self.assertEqual(TOPIC.topic_condition("/topic a\r\nb\t c"), "a b c" + sentence)
+        # 貼り付けと見なすのは、先頭（空白を除く）が開き印のときだけ（レビュー Finding 1）。
+        self.assertTrue(TOPIC.is_pasted(pasted))
+        typed_with_paste = '/topic 目標 <pasted_content id="1">長い文</pasted_content id="1">'
+        self.assertEqual(TOPIC.topic_condition(typed_with_paste), "目標 長い文" + sentence)
+        self.assertFalse(TOPIC.is_pasted(typed_with_paste))
+        for prompt in ("/topic", "/topic   ", "/topics x", "PR を作る", "/goal x", None, "/topic /topic",
+                       '<pasted_content id="1">\nPR を作る /topic x\n</pasted_content id="1">',
+                       'はい\n<pasted_content id="1">\n/topic x\n</pasted_content id="1">',
+                       '<pasted_content id="1">\n/topics x\n</pasted_content id="1">'):
             self.assertIsNone(TOPIC.topic_condition(prompt), prompt)
+
+    def test_pasted_topic_ends_turn_and_restarts_with_goal(self):
+        # 貼り付けた /topic は skill が動かないので、作業を始めずにターンを終えるよう知らせ、Stop で /goal を付けて
+        # 同じ会話を起動し直す。打った /topic には知らせない（skill が動く）。
+        prompt = '\n\n<pasted_content id="8d33">\n/topic hello.txt を書く\n再開の文\n</pasted_content id="8d33">\n'
+        path = self.transcript("s1", [assistant(1000)])
+        out = self.call("UserPromptSubmit", "s1", path, prompt=prompt)
+        self.assertIn("作業を始めず", out["hookSpecificOutput"]["additionalContext"])
+        self.assertIsNone(self.call("UserPromptSubmit", "s1", path, prompt="/topic hello.txt を書く"))
+        typed_with_paste = '/topic hello.txt を書く <pasted_content id="1">長い文</pasted_content id="1">'
+        self.assertIsNone(self.call("UserPromptSubmit", "s1", path, prompt=typed_with_paste))
+        self.call("UserPromptSubmit", "s1", path, prompt=prompt)
+        out = self.call("Stop", "s1", path)
+        self.assertFalse(out["continue"])
+        self.assertEqual(self.stopped, [True])
+        base = self.root / "state" / "topic" / "t9"
+        self.assertEqual(Path(f"{base}.restart").read_text(), "/goal hello.txt を書く 再開の文" + TOPIC.STOP_SENTENCE)
+        self.assertEqual(Path(f"{base}.restart-resume").read_text(), "s1")
+        # 起動し直すと --resume で session id が替わる。記録はタブごとなので、新しい id で目標が記録される。
+        path = self.transcript("s2", [goal_status("hello.txt を書く 再開の文" + TOPIC.STOP_SENTENCE, sentinel=True),
+                                      assistant(1000)])
+        self.call("PostToolUse", "s2", path)
+        self.assertEqual(self.record()["goal"], "hello.txt を書く 再開の文")
+        self.assertEqual(self.record()["sessions"], ["s2"])
+
+    def test_long_pasted_topic_restarts_with_first_line_goal(self):
+        # 起動し直しの引数が MAX_GOAL_BYTES を超えるなら、1 行目だけを目標にして起動し直す（レビュー Finding 2）。
+        body = "再開の文。" * 5000  # 約 75000 バイト
+        prompt = f'\n\n<pasted_content id="9">\n/topic 学習経路の結論まで進める\nhandoff は以下\n---\n{body}\n</pasted_content id="9">\n'
+        out = self.topic_turn(prompt, [assistant(1000)])
+        self.assertFalse(out["continue"])
+        base = self.root / "state" / "topic" / "t9"
+        request = Path(f"{base}.restart").read_text()
+        self.assertEqual(request, "/goal 学習経路の結論まで進める" + TOPIC.STOP_SENTENCE)
+        # 1 行目も長すぎれば、上限に収まるよう切り詰める。
+        out = self.topic_turn("/topic " + "長" * 30000, [assistant(1000)], session="s2")
+        request = Path(f"{base}.restart").read_text()
+        self.assertLessEqual(len(request.encode()), TOPIC.MAX_GOAL_BYTES)
+        self.assertTrue(request.startswith("/goal 長長") and request.endswith(TOPIC.STOP_SENTENCE))
 
     def test_topic_without_goal_tool_restarts_with_goal_in_same_session(self):
         # 道具が無く目標が設定されないまま /topic のターンが終わったら、同じ会話を /goal 付きで起動し直す（Issue #101）。
