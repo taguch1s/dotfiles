@@ -125,3 +125,7 @@ handoff = "issue-99-topic-goal-fallback.md"
 [[issue_branch]]
 branch = "fix/topic-goal-no-paste"
 handoff = "issue-101-topic-goal-no-paste.md"
+
+[[issue_branch]]
+branch = "fix/topic-restart-exit"
+handoff = "issue-103-topic-pasted.md"
