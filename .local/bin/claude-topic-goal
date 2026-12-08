@@ -384,23 +384,52 @@ def on_stop(env, payload, record):
 
 
 TOPIC_PROMPT = re.compile(r"\s*/topic(?:\s+(.*))?", re.S)
-# 貼り付けた文を Claude Code が囲む印（`<pasted_content id="…">` と `</pasted_content id="…">`）。
+# 貼り付けた文を Claude Code が囲む印（`<pasted_content id="…">` と `</pasted_content id="…">`。
+# Claude Code 2.1.339 で見た id だけの形。他の属性の付いた形は外さない）。
 PASTED_TAG = re.compile(r'</?pasted_content(?:\s+id="[^"<>]*")?>')
+PASTED_START = re.compile(r'\s*<pasted_content(?:\s+id="[^"<>]*")?>')
 REPEATED_TOPIC = re.compile(r"^(?:/topic(?:\s+|$))+")
+# 起動し直しの引数（`/goal <条件>`）の上限。Linux の 1 引数の上限（128 KiB）より十分小さく。
+MAX_GOAL_BYTES = 60000
 
 
-def topic_condition(prompt):
-    """`/topic X` の条件（X の改行を空白にして STOP_SENTENCE を付けたもの）。`/topic X` でなければ None。
+def topic_words(prompt):
+    """`/topic X` の X（改行はそのまま）。`/topic X` でなければ空文字列。
     `/topic X` を他の文と一緒に貼り付けたとき（貼り付けの印で囲まれる）と、`/topic /topic X`
     （打った /topic の後に /topic から始まる文を貼り付けた）も `/topic X` と同じに扱う。"""
     match = TOPIC_PROMPT.fullmatch(PASTED_TAG.sub("", prompt)) if isinstance(prompt, str) else None
-    words = " ".join((match.group(1) or "").split("\n")).strip() if match else ""
-    words = REPEATED_TOPIC.sub("", words).strip()
+    words = (match.group(1) or "").strip() if match else ""
+    return REPEATED_TOPIC.sub("", words).strip()
+
+
+def with_stop_sentence(words):
+    """空白・改行を 1 つの空白に詰めて STOP_SENTENCE を付ける。空なら None。"""
+    words = " ".join(words.split())
     return words + STOP_SENTENCE if words else None
 
 
+def topic_condition(prompt):
+    """`/topic X` の条件（X の空白・改行を詰めて STOP_SENTENCE を付けたもの）。`/topic X` でなければ None。"""
+    return with_stop_sentence(topic_words(prompt))
+
+
 def is_pasted(prompt):
-    return isinstance(prompt, str) and PASTED_TAG.search(prompt) is not None
+    """プロンプトが貼り付けた文で始まるか（先頭の空白を除いて開き印）。打った `/topic X` の X に
+    貼り付けが混ざる形は、skill が動くので含めない。"""
+    return isinstance(prompt, str) and PASTED_START.match(prompt) is not None
+
+
+def fit_goal(condition, headline):
+    """起動し直しの `/goal <条件>` が MAX_GOAL_BYTES に収まる条件。長すぎれば 1 行目だけの条件にする
+    （貼り付けた文の全体は、起動し直した会話の中に残る）。1 行目も長すぎれば切り詰める。"""
+    if len(f"/goal {condition}".encode()) <= MAX_GOAL_BYTES:
+        return condition
+    short = headline if isinstance(headline, str) and headline else condition
+    room = MAX_GOAL_BYTES - len("/goal ".encode()) - len(STOP_SENTENCE.encode())
+    if len(f"/goal {short}".encode()) > MAX_GOAL_BYTES:
+        words = short[: -len(STOP_SENTENCE)] if short.endswith(STOP_SENTENCE) else short
+        short = words.encode()[:room].decode(errors="ignore").rstrip() + STOP_SENTENCE
+    return short
 
 
 def transcript_size(transcript):
@@ -463,11 +492,13 @@ def note_topic_request(env, payload):
     ターンを終えるよう知らせる（その出力を返す。それ以外は空文字列）。"""
     path = topic_dir(env) / f"{env['HC_TERMINAL_ID']}.topic-request"
     prompt = payload.get("prompt")
-    condition = topic_condition(prompt)
+    words = topic_words(prompt)
+    condition = with_stop_sentence(words)
     if condition is None:
         path.unlink(missing_ok=True)
         return ""
     write_text(path, json.dumps({"session": payload["session_id"], "condition": condition,
+                                 "headline": with_stop_sentence(words.splitlines()[0]),
                                  "offset": transcript_size(payload.get("transcript_path"))}, ensure_ascii=False) + "\n")
     if not is_pasted(prompt):
         return ""
@@ -499,6 +530,7 @@ def set_goal_by_restart(env, payload):
     if place and place != home:
         write_text(Path(f"{base}.restart-cwd"), place)
     write_text(Path(f"{base}.restart-resume"), payload["session_id"])
+    condition = fit_goal(condition, request.get("headline"))
     write_text(Path(f"{base}.restart"), f"/goal {condition}")
     if not stop_claude(env):
         for suffix in (".restart", ".restart-resume", ".restart-cwd"):
@@ -545,6 +577,7 @@ def run(stdin_text, env):
     if event == "UserPromptSubmit":
         notice = note_topic_request(env, payload)
         if notice:
+            # 貼り付けた /topic のターンは起動し直しで終わるので、記録の同期と進捗の知らせはこのターンだけ飛ばす。
             return notice
     status = last_goal_status(transcript)
     if event == "Stop":
