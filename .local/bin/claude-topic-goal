@@ -19,6 +19,7 @@
   そのターンの Stop で目標が設定されていなければ、<tN>.restart（`/goal <条件>`）と <tN>.restart-resume
   （いまの session id）を書いて claude を止める。hc-claude topic が `claude --resume <id> "/goal <条件>"` で
   同じ会話のまま起動し直し、組み込みの /goal で目標が設定される（ユーザーが /goal を送らなくてよい）。
+  `/topic X` を他の文と一緒に貼り付けたとき（skill は動かない）も同じに控え、作業を始めずにターンを終えるよう知らせる。
 - 目標に届いた・届かないと判断された（met / failed）ら、PushNotification で知らせるよう一度だけ知らせる。
 - 失敗しても exit 0 で何も出さない（hook がセッションを止めないように）。
 """
@@ -383,13 +384,23 @@ def on_stop(env, payload, record):
 
 
 TOPIC_PROMPT = re.compile(r"\s*/topic(?:\s+(.*))?", re.S)
+# 貼り付けた文を Claude Code が囲む印（`<pasted_content id="…">` と `</pasted_content id="…">`）。
+PASTED_TAG = re.compile(r'</?pasted_content(?:\s+id="[^"<>]*")?>')
+REPEATED_TOPIC = re.compile(r"^(?:/topic(?:\s+|$))+")
 
 
 def topic_condition(prompt):
-    """`/topic X` の条件（X の改行を空白にして STOP_SENTENCE を付けたもの）。`/topic X` でなければ None。"""
-    match = TOPIC_PROMPT.fullmatch(prompt) if isinstance(prompt, str) else None
+    """`/topic X` の条件（X の改行を空白にして STOP_SENTENCE を付けたもの）。`/topic X` でなければ None。
+    `/topic X` を他の文と一緒に貼り付けたとき（貼り付けの印で囲まれる）と、`/topic /topic X`
+    （打った /topic の後に /topic から始まる文を貼り付けた）も `/topic X` と同じに扱う。"""
+    match = TOPIC_PROMPT.fullmatch(PASTED_TAG.sub("", prompt)) if isinstance(prompt, str) else None
     words = " ".join((match.group(1) or "").split("\n")).strip() if match else ""
+    words = REPEATED_TOPIC.sub("", words).strip()
     return words + STOP_SENTENCE if words else None
+
+
+def is_pasted(prompt):
+    return isinstance(prompt, str) and PASTED_TAG.search(prompt) is not None
 
 
 def transcript_size(transcript):
@@ -447,14 +458,24 @@ def resume_place(home, cwd, transcript):
 def note_topic_request(env, payload):
     """`/topic X` を控える（そのターンで目標が設定されなければ、Stop で /goal を付けて起動し直す）。
     控えにはそのときの transcript の大きさを入れ、Stop でそれより後に目標が設定されたかを見る。
-    それ以外の依頼文なら、前の控えを消す（控えはその 1 ターンだけ）。"""
+    それ以外の依頼文なら、前の控えを消す（控えはその 1 ターンだけ）。
+    他の文と一緒に貼り付けた `/topic X` は skill が動かず、モデルがそのまま作業を始めるので、作業を始めずに
+    ターンを終えるよう知らせる（その出力を返す。それ以外は空文字列）。"""
     path = topic_dir(env) / f"{env['HC_TERMINAL_ID']}.topic-request"
-    condition = topic_condition(payload.get("prompt"))
+    prompt = payload.get("prompt")
+    condition = topic_condition(prompt)
     if condition is None:
         path.unlink(missing_ok=True)
-        return
+        return ""
     write_text(path, json.dumps({"session": payload["session_id"], "condition": condition,
                                  "offset": transcript_size(payload.get("transcript_path"))}, ensure_ascii=False) + "\n")
+    if not is_pasted(prompt):
+        return ""
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": (
+        f"{HEAD}この依頼は `/topic` の依頼（貼り付けた文の先頭が /topic）です。作業を始めず、道具も使わずに、"
+        "「目標を設定するため、同じ会話のまま起動し直します」と 1 行だけ書いてこのターンを終えてください。"
+        "このタブのまま、/topic の後の文全体を目標（/goal）にして同じ会話で起動し直し、そこから作業を進めます。")}},
+        ensure_ascii=False)
 
 
 def set_goal_by_restart(env, payload):
@@ -522,7 +543,9 @@ def run(stdin_text, env):
     if not isinstance(transcript, str) or not transcript:
         return ""
     if event == "UserPromptSubmit":
-        note_topic_request(env, payload)
+        notice = note_topic_request(env, payload)
+        if notice:
+            return notice
     status = last_goal_status(transcript)
     if event == "Stop":
         restarted = set_goal_by_restart(env, payload)
