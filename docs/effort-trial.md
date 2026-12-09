@@ -97,14 +97,15 @@ merge が新しい順に、dotfiles と mlbot-dev の merge 済みの PR（と P
 - 依頼文に足す決まり: push・PR・Issue と PR の編集をしない、監督役に `hc send` しない（迷ったら Issue の本文で決め、迷った点を最後の発言に書く）、local の commit で止まる。Issue は本文だけを読み（コメントを読まない）、PR・ほかのブランチ・開始 commit より後の commit を見ない（答えが見えるため）。リモート・共有の状態・worktree の外に書かない。Bash の書き方の決まり（`cd`・シェル変数・`$(...)`・heredoc・`python3 -c` などを使わない）は監督役のワーカーへの依頼と同じ。
 - 同時に動かすのは 2 つまで（起動の前に毎回 `hc-supervisor capacity` を見る）。`hc wait` で待ち、終わったら `hc kill` と `hc rm` で片付ける。
 - 許可の確認で止まったら `hc get` で読み、害が無く worktree の中で済む物だけ `hc keys <名前> enter` で通す。通した数と通さなかった数を 1 回ごとに数える。
+- worktree の外を読む確認は通さない（外の今のファイルには元の作業の結果が入っていることがあり、答えが見えるため）。断るとターンが止まるので、決まった 1 行「Continue; that read outside the worktree was declined, work without it.」を送って続けさせる。どの回にも同じ扱いをし、断った数を回ごとに別の列に数える（1 回目の走らせ方で分かったので、#99 の medium・high の途中で足した）。
 - 90 分を過ぎても終わらない回は止めて、失敗として数える（費用はそこまでの分を数える）。
 
 ### 3. 仕上がりと費用の測り方（1 回ごと、生の数字を先に）
 
 - (a) 費用: その回の transcript に `claude-token-metrics session` を流し、重み付きコストを既定の重みと `cache_read=0.025` の 2 組で出す（同じ組の重みを全回に使う）。リクエスト数、出力と thinking のトークン、かかった時間（最初と最後の記録の差）、handoff の回数も並べる。
-- (b) 検査: その回の結果（最後の commit。commit が無ければ作業ツリー）でリポジトリの検査を流し、通ったかを見る。dotfiles は `make check`、mlbot-dev は元の Issue の検証の節が指す focused test と、変えたファイルの ruff・mypy（Issue が全件を手で回さないと決めているため）。
+- (b) 検査: その回の結果（最後の commit。commit が無ければ作業ツリー）でリポジトリの検査を流し、通ったかを見る。commit は、その commit だけを取り出した別の worktree で流す（作業ツリーに残った commit されていないファイルで通るのを除くため。#97 の high で、.gitignore に当たって commit に入らなかったファイルがあり、全回に同じ扱いをした）。dotfiles は `make check`、mlbot-dev は元の Issue の検証の節が指す focused test と、変えたファイルの ruff（check と format）、リポジトリが流す形の mypy（`uv run mypy`。Issue が全件を手で回さないと決めているため）。ファイルを名指しした mypy は開始 commit でも同じエラーが出るので数えない。
 - (c) 受け入れ: 開始 commit からの差分を patch にし、名前に effort を入れずに伏せた名前で置く。effort を知らされない新しいサブエージェントが、Issue の受け入れ条件と patch だけを読み、条件ごとに「満たす・満たさない・判断できない」を付ける。9 回とも同じ依頼文を使う。満たす割合 = 満たす ÷ 条件の数（判断できないは満たさないに数える）。
-- (d) 助けなしに済んだか: 許可の確認を 1 度も通さず、止めずに local の commit まで届いたか。
+- (d) 助けなしに済んだか: 許可の確認を 1 度も通さず、止めずに local の commit まで届いたか。外を読む確認を断って決まった 1 行で続けさせた分は「外の読み取りを N 回断って続けた」と、ほかの助けと分けて書く。
 - 9 回の patch は handoff の置き場所（Git 管理外）に残す。
 
 ### 4. 決め方（走らせる前に決めた）
