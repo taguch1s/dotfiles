@@ -1363,6 +1363,32 @@ class EffortReportTest(FixtureCase):
         self.assertEqual((high["mean"]["cost"], high["median"]["cost"]), (450, 450))
         self.assertEqual(groups[("medium", "Full")]["mean"]["requests"], 20)
 
+    def test_effort_report_rework_from_accepted_log_and_main_model(self):
+        log = self.root / "data" / "hc-supervisor" / "accepted.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(
+            "d\t- dotfiles Issue #61 https://github.com/o/dotfiles/pull/8 [opus / Full、差し戻し 1]: 受理\n"
+            "d\t- w1（t5）dotfiles Issue #61 https://github.com/o/dotfiles/pull/8 [opus / Full、差し戻し 2]: 書き直し\n"
+            "d\t- Issue #61 の 2 回目（commit abc）[opus / Full、差し戻し 1]: 受理\n"
+            "d\t- Issue #62 https://github.com/o/dotfiles/pull/9 [opus / Full、差し戻し 0]: 受理\n"
+            "d\t- other Issue #60 [opus / Full、差し戻し 5]: 受理\n", encoding="utf-8")
+        data = json.loads(self.run_cli("report", "--by", "effort", "--since", "2026-12-05", "--main-model",
+                                       "--json").stdout)
+        rework = {issue["task"]: issue["rework"] for issue in data["issues"]}
+        self.assertEqual((rework["dotfiles#60"], rework["dotfiles#61"], rework["dotfiles#62"]), (None, 3, 0))
+        groups = {group["effort"]: group["rework"] for group in data["groups"]}
+        self.assertEqual(groups["high"], {"sum": 3, "issues": 2})
+        # hc のラベル route が無い Issue は、完了の行の経路で組に入る。--accepted は繰り返せる
+        more = self.root / "more.log"
+        more.write_text("d\t- dotfiles Issue #64 [opus / Compact、差し戻し 4]: 受理\n", encoding="utf-8")
+        data = json.loads(self.run_cli("report", "--by", "effort", "--since", "2026-12-05", "--accepted", str(log),
+                                       "--accepted", str(more), "--json").stdout)
+        issues = {issue["task"]: issue for issue in data["issues"]}
+        self.assertEqual((issues["dotfiles#61"]["rework"], issues["dotfiles#64"]["rework"],
+                          issues["dotfiles#64"]["labels"]["route"]), (3, 4, "Compact"))
+        table = self.run_cli("report", "--by", "effort", "--since", "2026-12-05")
+        self.assertIn("rework", table.stdout)
+
     def test_effort_report_extra_label_and_table(self):
         data = json.loads(self.run_cli("report", "--by", "effort", "--since", "2026-12-05", "--label", "route",
                                        "--label", "delegation", "--json").stdout)

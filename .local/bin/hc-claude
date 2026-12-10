@@ -31,7 +31,8 @@ hc 上の監督役は、hc-supervisor restart で同じ terminal のまま claud
 opus か sonnet（hc のテンプレート claude-worker-sonnet が --model sonnet を渡す）。
 監督役が fable のときは --fallback-model opus を足す（過負荷・モデルが使えないとき用。使用上限では切り替わらない見込み）。
 effort は監督役 high、ワーカーは既定 medium で、ワーカーだけ役割の直後の --effort で替えられる
-（--model との順はどちらでもよい。テンプレートは無く、hc run の -- の後にこのコマンドを書く。docs/effort-trial.md）。
+（--model との順はどちらでもよい。high は hc のテンプレート claude-worker-high、ほかの値は hc run の -- の後にこのコマンドを書く。
+docs/effort-trial.md）。
 EOF
 }
 

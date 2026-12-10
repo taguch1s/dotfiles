@@ -84,7 +84,7 @@ supervisor（dev、role=supervisor、親なし）
 | [hc-claude](../.local/bin/hc-claude) | 監督役・ワーカーの起動ラッパー。`/etc/dotfiles-role` が `dev` のときだけ `claude --model <fable|opus|sonnet> --effort <high|medium> --permission-mode bypassPermissions --settings session-settings.json --disallowed-tools <役割が使わない道具> --append-system-prompt-file <role>-prompt.md` を exec し（外す道具は下記「使わない道具と skill を外す」）（effort は監督役 high・ワーカー medium。ワーカーは `hc-claude worker --effort <low|medium|high|xhigh|max>` で替えられる。下記「ワーカーの effort」。モデルは、監督役の既定が fable で `hc-claude supervisor --model opus` で opus、ワーカーの既定が opus で `hc-claude worker --model sonnet` で sonnet を選べる。下記「監督役のモデル」「ワーカーのモデル」）、それ以外（admin）では起動を拒否する |
 | [hc-supervisor](../.local/bin/hc-supervisor) | 監督役の起動・状態表示・停止・作り直し。dev でだけ起動する |
 | [hc-permission](../.local/bin/hc-permission) | 事故よけの deny リスト（`hook` / `check`） |
-| [templates/claude-supervisor.md](../.config/herdr-core/templates/claude-supervisor.md) / [claude-worker.md](../.config/herdr-core/templates/claude-worker.md) / [claude-worker-sonnet.md](../.config/herdr-core/templates/claude-worker-sonnet.md) | `hc run` のテンプレート（`command: hc-claude supervisor|worker`、Sonnet のワーカーは `hc-claude worker --model sonnet`） |
+| [templates/claude-supervisor.md](../.config/herdr-core/templates/claude-supervisor.md) / [claude-worker.md](../.config/herdr-core/templates/claude-worker.md) / [claude-worker-high.md](../.config/herdr-core/templates/claude-worker-high.md) / [claude-worker-sonnet.md](../.config/herdr-core/templates/claude-worker-sonnet.md) | `hc run` のテンプレート（`command: hc-claude supervisor|worker`、Sonnet のワーカーは `hc-claude worker --model sonnet`、effort high は `--model opus --effort high`） |
 | [claude/session-settings.json](../.config/herdr-core/claude/session-settings.json) | hc 上のセッションの設定（`defaultMode: bypassPermissions`、`additionalDirectories`（計測の記録。下記「作業ディレクトリの外の読み取り」）、`sandbox.enabled: false`、`PreToolUse` Bash → `hc-permission hook`、`SessionEnd` → `claude-token-metrics record`） |
 | [claude/supervisor-prompt.md](../.config/herdr-core/claude/supervisor-prompt.md) / [worker-prompt.md](../.config/herdr-core/claude/worker-prompt.md) | 役割のシステムプロンプト |
 | [herdr-app/mods/supervisor-board](../.config/herdr-app/mods/supervisor-board/main.js) / [layouts/board.json](../.config/herdr-app/layouts/board.json) | Herdr app の監督役ボード。`board` レイアウト（main の複製）で Changes パネルの中身をこの mod に替える |
@@ -194,7 +194,7 @@ claude-token-metrics report --by task --since "$(date +%F)"   # <repo>#<n> の�
 監督役は、ワーカーを起動するたびにモデル（Opus / Sonnet）を選びます（Issue #33）。既知パターンの局所変更を単価の安い Sonnet に回し、1 セッションあたりの使用量を下げるためです。監督役自身は判断の質を優先して Opus のままです。
 
 - 選び方の正本は [supervisor-prompt.md](../.config/herdr-core/claude/supervisor-prompt.md) の「モデルの選び方」です。`issue-development-workflow` の経路の見立てで、Full → Opus、Compact / Fast → Sonnet、迷ったら Opus。Sonnet で同じ作業が 2 回うまくいかなければ（失敗・ブロック・差し戻し）、Sonnet で続けずユーザーに報告し、Opus で起動し直すことを推奨します。
-- 起動: Opus は従来どおり `claude-worker`、Sonnet は `claude-worker-sonnet` テンプレート（`command: hc-claude worker --model sonnet`）で起動し、どちらもラベル `model=<opus|sonnet>` と、経路の見立ての `route=<Fast|Compact|Full|->` を付けます。`hc run` は呼び出し元の環境変数を terminal に渡さないので、モデルは環境変数ではなくテンプレート（= `hc-claude` の引数）で渡します。
+- 起動: Full の経路の Opus は `claude-worker-high`（effort high、ラベル `effort=high` も付ける。[effort-trial.md](effort-trial.md)）、ほかの Opus は従来どおり `claude-worker`、Sonnet は `claude-worker-sonnet` テンプレート（`command: hc-claude worker --model sonnet`）で起動し、どちらもラベル `model=<opus|sonnet>` と、経路の見立ての `route=<Fast|Compact|Full|->` を付けます。`hc run` は呼び出し元の環境変数を terminal に渡さないので、モデルは環境変数ではなくテンプレート（= `hc-claude` の引数）で渡します。
 - `hc-claude worker --model <名前>`: 役割の直後に置きます。許可は `opus` と `sonnet` だけで（Claude Code の `--model` が受け付ける別名。`claude --help` で確認）、それ以外は警告して opus で起動します（起動は止めない）。`--model` を付けなければ opus で、従来の挙動と同じです。監督役（`hc-claude supervisor`）への `--model` は警告して無視します。
 - 比べ方: 動いているワーカーのモデル・経路はボードがラベルから出し、監督役は「完了」に `[<モデル> / <経路>、差し戻し <回数>]` を書き、ワーカーは PR 本文に `ワーカー: <モデル>（監督役の見立て: <経路>）` を書きます。Issue 1 件あたりのコストは `claude-token-metrics report` の `by_model` で、完了率と差し戻しの回数は PR とボードで、Opus の作業と比べます。単価・使用率の換算は推測で決めず、#20 の calibrate（`by_model`）の実データで確かめます。
 
@@ -255,7 +255,7 @@ trust は git リポジトリのルートに付き、worktree はメイン check
 
 ```bash
 make link          # hc-claude・hc-supervisor・hc-permission・テンプレート・役割ファイルをリンク
-hc templates       # claude-supervisor / claude-worker / claude-worker-sonnet が出ることを確認
+hc templates       # claude-supervisor / claude-worker / claude-worker-high / claude-worker-sonnet が出ることを確認
 hc-supervisor      # 監督役を起動。Herdr app のタブから実行すると、そのスペースに「supervisor」タブが出る
 hc-supervisor status
 hc-supervisor board  # 進捗ボードを表示（どのセッションからでも）。--brief で「あなたの対応待ち」「次にやること」「進行中」だけ

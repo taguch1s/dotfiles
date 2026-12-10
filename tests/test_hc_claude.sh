@@ -132,6 +132,17 @@ sources = {c.get("source") for c in tomllib.load(open(sys.argv[3], "rb"))["confi
 for name in ("claude-supervisor.md", "claude-supervisor-opus.md"):
     assert ".config/herdr-core/templates/" + name in sources, name
 PY
+python3 - "$repository_root/.config/herdr-core/templates/claude-worker.md" "$repository_root/.config/herdr-core/templates/claude-worker-high.md" \
+  "$repository_root/dotfiles.toml" <<'EOF' && ok 'テンプレート: claude-worker-high は --model opus --effort high で、本文は claude-worker と同じ。link する' \
+  || ng 'effort high のワーカーのテンプレートが違う'
+import re, sys, tomllib
+read = lambda p: open(p).read()
+assert re.search(r"^command: (.*)$", read(sys.argv[2]), re.M).group(1) == "hc-claude worker --model opus --effort high"
+body = lambda p: read(p).split("---\n", 2)[2]
+assert body(sys.argv[1]) == body(sys.argv[2])
+sources = {c.get("source") for c in tomllib.load(open(sys.argv[3], "rb"))["config"]}
+assert ".config/herdr-core/templates/claude-worker-high.md" in sources
+EOF
 if "$launcher" worker --model 2>/dev/null; then ng '値のない --model を受け付けた'; else ok 'モデル: 値のない --model は使い方の誤りとして拒否'; fi
 python3 - "$repository_root/.config/herdr-core/templates/claude-worker.md" "$repository_root/.config/herdr-core/templates/claude-worker-sonnet.md" \
   "$repository_root/dotfiles.toml" <<'EOF' && ok 'テンプレート: claude-worker は opus（--model なし）、claude-worker-sonnet は --model sonnet、どちらも link する' \

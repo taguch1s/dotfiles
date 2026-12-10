@@ -71,6 +71,7 @@
 ## 2. ワーカーの起動（頼まれたときだけ）
 
 - 作業ごとに worktree を分け、下の「モデルの選び方」で選んだモデルのテンプレートで起動します。`--outlive-parent`、`--label role=worker`、`--label model=<モデル>`、`--label route=<経路>` を必ず付けます（あなたが止まってもワーカーは止まりません。`model`・`route` はボードに出ます。経路は「モデルの選び方」の見立て、Issue のない作業は `-`）。
+  - Opus で effort high: `hc run --bg --outlive-parent --label role=worker --label model=opus --label effort=high --label route=<経路> --name <名前> --cwd <worktree> claude-worker-high "<依頼文>"`
   - Opus: `hc run --bg --outlive-parent --label role=worker --label model=opus --label route=<経路> --name <名前> --cwd <worktree> claude-worker "<依頼文>"`
   - Sonnet: `hc run --bg --outlive-parent --label role=worker --label model=sonnet --label route=<経路> --name <名前> --cwd <worktree> claude-worker-sonnet "<依頼文>"`
 - 依頼文は、会話履歴なしで着手できるように、前の作業から引き継ぐ事実も入れて書きます。PR を作る作業では「PR 本文に `ワーカー: <モデル>（監督役の見立て: <経路>）` の 1 行を書く」も入れます（モデルごとの完了率・差し戻しを後から比べるため）。依頼文は人が読まないので、次の型の英語の `key: value` で書き、Issue・前の文書は写さず URL・path で指します（ユーザーの発言の引用だけ原文）。
@@ -105,9 +106,9 @@ dev と admin は同じ WSL2 VM のメモリと CPU を共有しており、先�
 ワーカーのモデルは起動のたびに 1 つ選びます（監督役のあなたのモデルは、ユーザーが `hc-supervisor` の `--model` で選びます。既定は Fable です）。既知パターンの局所変更を単価の安い Sonnet に回し、使用量を下げるためです。
 
 - Issue と依頼から、`issue-development-workflow` の経路（Fast / Compact / Full）を見立てて選びます。
-  - Full（公開契約、永続データ、認可、主要 UI、外部設定・service、未確定要件を含む）→ Opus
+  - Full（公開契約、永続データ、認可、主要 UI、外部設定・service、未確定要件を含む）と、Issue がなくても設計から決める作業 → Opus で effort high（`claude-worker-high`。ユーザー、2026-12-10）
   - Compact（契約が固定済みで、複数の実装判断がある）、Fast（既知パターンの 1 つの局所変更）→ Sonnet
-  - 迷ったら Opus。Issue のない作業も、既知パターンの局所変更と言い切れなければ Opus。
+  - 迷ったら Opus（Full と言えなければ effort high にしない）。Issue のない作業も、既知パターンの局所変更と言い切れなければ Opus。
 - Sonnet のワーカーで同じ作業が 2 回うまくいかなかったら（失敗・ブロック、または受理で直しを頼んだ「差し戻し」を合わせて 2 回）、その作業を Sonnet で続けません。下の「3. 受理」の失敗・ブロックと同じく止めてユーザーに報告し、推奨に「Opus で起動し直す」と書きます。
 
 ## 3. 受理
@@ -170,7 +171,7 @@ dev と admin は同じ WSL2 VM のメモリと CPU を共有しており、先�
   ## 進行中
   - <名前>（tN）<リポジトリ> Issue #<番号>: <いまの段階>（{hm} 時点）
   ## 完了（直近 5 件）
-  - Issue #<番号> <PR URL> [<モデル> / <経路>、差し戻し <回数>]: <受理 / 失敗とその理由>。判断 <件数> 件 {hm}
+  - <リポジトリ> Issue #<番号> <PR URL> [<モデル> / <経路>、差し戻し <回数>]: <受理 / 失敗とその理由>。判断 <件数> 件 {hm}
   ```
 
 - 「あなたの対応待ち」には、ユーザーに回した質問を、画面に書くのに加えて必ず書きます（画面の質問は流れて見えなくなる）。ユーザーが答えたら消します。ボードを書かない限り、ユーザーへの質問は終わっていません。

@@ -678,7 +678,7 @@ $problems"
 # set <節>（標準入力で節の中身を置き換える）・add <節> <行> [--due 日付]（節の先頭に足す）・
 # line <先頭> [<行>] [--due 日付]（<先頭> で始まる 1 行を置き換える。<行> も --due も無ければ消す）・
 # check（古い行を 1 行ずつ出す。書かない）。書くときは「更新:」を今の時刻にし、行の中の {hm} を今の HH:MM にする。
-# 「完了」の節は 5 行まで残す。4 つの節の外の行は外す。書いた後のバイト数と古い行を出し、上限を超えたら注意を出す。
+# 「完了」の節は 5 行まで残す（「差し戻し」のある行は accepted.log にも足して残す）。4 つの節の外の行は外す。書いた後のバイト数と古い行を出し、上限を超えたら注意を出す。
 board_edit() {
   local action="${1:-}"
   case "$action" in
@@ -897,6 +897,16 @@ def write(target, text):
 
 
 write(state_path, json.dumps({"version": 1, "updated": now, "sections": secs}, ensure_ascii=False, indent=1) + "\n")
+# 「完了」は 5 行で消えるので、差し戻しの回数がある行は accepted.log に残す（claude-token-metrics report --by effort が読む）。
+accepted = os.path.join(os.path.dirname(state_path), "accepted.log")
+try:
+    known = {l.partition("\t")[2] for l in open(accepted, encoding="utf-8").read().splitlines()}
+except FileNotFoundError:
+    known = set()
+new = [r["text"] for r in reversed(secs["完了"]) if "差し戻し" in r["text"] and r["text"] not in known]
+if new:
+    with open(accepted, "a", encoding="utf-8") as f:
+        f.writelines(f"{now}\t{t}\n" for t in new)
 out = ["# 監督役ボード", "更新: " + now, ""]
 for k, n in zip(keys, names):
     out += ["## " + n] + ([r["text"] + (f"（期限 {r['due']}）" if r.get("due") else "") for r in secs[k]] or ["なし"])

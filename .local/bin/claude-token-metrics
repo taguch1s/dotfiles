@@ -1506,7 +1506,9 @@ def command_report(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
         for warning in warnings:
             print(f"claude-token-metrics: {warning}", file=sys.stderr)
         result = effort_report(records, config["task_branch_pattern"], weights, args.label or ["route"],
-                               config["task_cwd_pattern"])
+                               config["task_cwd_pattern"],
+                               load_accepted([Path(path) for path in args.accepted or [accepted_path()]]),
+                               args.main_model)
         result["weights_source"] = source
         return print_effort_report(result, args.json)
     if args.weights:
@@ -1664,6 +1666,7 @@ def task_rows(records: list[dict], pattern: str, weights: dict | None = None,
         contexts = [value for value in contexts if _is_number(value)]
         models = {model for item in items for scope in ("main", "sidechain", "subagents")
                   for model in ((item.get(scope) or {}).get("by_model") or {})}
+        main_models = {model for item in items for model in ((item.get("main") or {}).get("by_model") or {})}
         sub_cost = sum(_subagent_cost(item, weights) for item in items)
         efforts: dict[str, int] = {}  # セッションの effort.value ごとのセッション数（#53。古い記録には無い）
         for item in items:
@@ -1702,6 +1705,7 @@ def task_rows(records: list[dict], pattern: str, weights: dict | None = None,
             "unit_retry": _unit_retries(items),
             "unlinked": int(sum(_cost((item.get("delegation") or {}).get("unlinked")) for item in items)),
             "models": sorted(models - {SYNTHETIC_MODEL}),
+            "main_models": sorted(main_models - {SYNTHETIC_MODEL}),
             "effort": ",".join(sorted(efforts)) or None,
             "efforts": dict(sorted(efforts.items())),
             "output": tokens["output"],
@@ -1757,10 +1761,55 @@ def _median(values: list[float]) -> float | None:
     return ordered[middle] if len(ordered) % 2 else (ordered[middle - 1] + ordered[middle]) / 2
 
 
+ACCEPTED = re.compile(r"\[(?:opus|sonnet) ?/ ?([^\]、]+)、差し戻し ?(\d+)")
+ACCEPTED_REPO = (re.compile(r"github\.com/[^/\s]+/([^/\s]+)/(?:pull|issues)/"), re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*) Issue #"))
+ACCEPTED_WORK = re.compile(r"https?://[^\s（）]+|commit [0-9a-f]{7,}")
+
+
+def accepted_path() -> Path:
+    """hc-supervisor board が「完了」の行を足していく記録（監督役のディレクトリ）。"""
+    return data_dir().parent / "hc-supervisor" / "accepted.log"
+
+
+def load_accepted(paths: list[Path]) -> dict[tuple[str | None, int], tuple[int, str]]:
+    """accepted.log（<日時>\t<完了の行>）から、(repo か None, Issue 番号) ごとの (差し戻しの回数, 経路) を出す。
+    行の「[」より前の URL か commit（無ければ全体）が同じ物は同じ作業の書き直しとみなして最後の行を使い、
+    違う作業の回数は足す。無いファイルは飛ばす。"""
+    works: dict[str, tuple[tuple[str | None, int], int, str]] = {}
+    for path in paths:
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            continue
+        for line in lines:
+            text = line.partition("\t")[2]
+            found, number = ACCEPTED.search(text), re.search(r"Issue #(\d+)", text)
+            if not found or not number:
+                continue
+            repo = next((match.group(1) for match in (regex.search(text) for regex in ACCEPTED_REPO) if match), None)
+            head = text.split("[", 1)[0].strip()
+            work = (ACCEPTED_WORK.findall(head) or [head])[-1]
+            works[work] = ((repo, int(number.group(1))), int(found.group(2)), found.group(1).strip())
+    totals: dict[tuple[str | None, int], tuple[int, str]] = {}
+    for key, count, route in works.values():
+        totals[key] = (totals.get(key, (0, ""))[0] + count, route)
+    return totals
+
+
+def _issue_accepted(task: str, tasks: list[str], accepted: dict) -> tuple[int | None, str | None]:
+    """task（<repo>#<番号>）の (差し戻し, 経路)。repo の無い行は、その番号の task が 1 つだけのときに当てる。"""
+    repo, _, number = task.rpartition("#")
+    values = [accepted[(repo, int(number))]] if (repo, int(number)) in accepted else []
+    if (None, int(number)) in accepted and sum(1 for other in tasks if other.endswith(f"#{number}")) == 1:
+        values.append(accepted[(None, int(number))])
+    return (sum(count for count, _ in values), values[0][1]) if values else (None, None)
+
+
 def effort_report(records: list[dict], pattern: str, weights: dict, label_keys: list[str],
-                  cwd_pattern: str | None = None) -> dict:
+                  cwd_pattern: str | None = None, accepted: dict | None = None, main_model: bool = False) -> dict:
     """ワーカーのセッション（hc.role = worker）だけを Issue ごとにまとめ、effort・モデル・指定のラベルの組で
-    束ねる。cost は記録の時の重みではなく、トークンの合計に 1 組の重みを掛けて出し直す（どの組にも同じ重み）。"""
+    束ねる。cost は記録の時の重みではなく、トークンの合計に 1 組の重みを掛けて出し直す（どの組にも同じ重み）。
+    main_model なら、組の分け方と models の列を本体のモデルだけにする（サブエージェントのモデルで組が割れない）。"""
     def role(record: dict) -> object:
         return (record.get("hc") or {}).get("role") if isinstance(record.get("hc"), dict) else None
 
@@ -1771,13 +1820,17 @@ def effort_report(records: list[dict], pattern: str, weights: dict, label_keys: 
             key = task_key(record, pattern, cwd_pattern)
             others[key] = others.get(key, 0) + 1
     issues = []
-    for row in task_rows(workers, pattern, weights, cwd_pattern=cwd_pattern):
-        if not ISSUE_TASK.search(row["task"]):
-            continue
+    rows = [row for row in task_rows(workers, pattern, weights, cwd_pattern=cwd_pattern)
+            if ISSUE_TASK.search(row["task"])]
+    for row in rows:
         labels = {key: ",".join(row["labels"].get(key, [])) or None for key in label_keys}
+        rework, route = _issue_accepted(row["task"], [other["task"] for other in rows], accepted or {})
+        if "route" in labels and labels["route"] is None:
+            labels["route"] = route  # hc のラベル route が無い古い Issue は、完了の行の経路
         issues.append({
             "task": row["task"], "effort": row["effort"], "efforts": row["efforts"],
-            "models": row["models"], "labels": labels, "sessions": row["sessions"],
+            "models": row["main_models" if main_model else "models"], "labels": labels, "sessions": row["sessions"],
+            "rework": rework,
             "resumed": row["resumed"] or 0, "requests": row["requests"],
             "cost": round(sum(weight * row["tokens"].get(key, 0) for key, weight in weights.items()), 4),
             "output": row["output"], "thinking": row["thinking"],
@@ -1794,8 +1847,10 @@ def effort_report(records: list[dict], pattern: str, weights: dict, label_keys: 
     group_rows = []
     for key, members in sorted(groups.items(), key=lambda pair: tuple(str(part) for part in pair[0])):
         sums = {name: sum(member[name] for member in members) for name in EFFORT_SUMS}
+        counted = [member["rework"] for member in members if member["rework"] is not None]
         group_rows.append({
             "effort": key[0], "models": key[1], "labels": dict(zip(label_keys, key[2:])),
+            "rework": {"sum": sum(counted), "issues": len(counted)},
             "issues": len(members), "tasks": [member["task"] for member in members], "sum": sums,
             "mean": {name: round(sums[name] / len(members), 4) for name in EFFORT_SUMS},
             "median": {name: _median([member[name] for member in members]) for name in EFFORT_SUMS},
@@ -1823,20 +1878,21 @@ def print_effort_report(result: dict, as_json: bool) -> int:
     print(f"重み（どの行・組にも同じ）: {weights}（{result['weights_source']}）")
     print("\nIssue ごと（生の数字。ワーカーのセッションだけ。* は effort が混ざり、組に入れない）")
     lines = [("task", "effort", "models", *keys, "sess", "resumed", "req", "cost", "output", "thinking",
-              "subagent", "other_sess")]
+              "subagent", "other_sess", "rework")]
     for issue in result["issues"]:
         lines.append((issue["task"] + ("" if issue["grouped"] else "*"), issue["effort"] or "-",
                       ",".join(issue["models"]) or "-", *(issue["labels"][key] or "-" for key in keys),
                       *(_plain(issue[name]) for name in EFFORT_SUMS), _percent(issue["subagent_cost_share"]),
-                      str(issue["other_sessions"])))
+                      str(issue["other_sessions"]), _plain(issue["rework"])))
     _print_rows(lines)
     print("\n組ごと（Issue 1 件あたりの平均 / 中央値。合計は --json の sum）")
     lines = [("effort", "models", *keys, "issues",
-              *(f"{name}(mean/med)" for name in EFFORT_SUMS))]
+              *(f"{name}(mean/med)" for name in EFFORT_SUMS), "rework(合計/件)")]
     for group in result["groups"]:
         lines.append((group["effort"], group["models"] or "-", *(group["labels"][key] or "-" for key in keys),
                       str(group["issues"]),
-                      *(f"{_plain(group['mean'][name])}/{_plain(group['median'][name])}" for name in EFFORT_SUMS)))
+                      *(f"{_plain(group['mean'][name])}/{_plain(group['median'][name])}" for name in EFFORT_SUMS),
+                      f"{group['rework']['sum']}/{group['rework']['issues']}"))
     _print_rows(lines)
     return 0
 
@@ -2261,6 +2317,10 @@ def main(argv: list[str] | None = None) -> int:
     report.add_argument("--sessions", help="読む sessions.jsonl（既定: <データ>/sessions.jsonl）")
     report.add_argument("--label", action="append",
                         help="--by effort の組の分け方に足す hc のラベル（繰り返し可。既定: route）")
+    report.add_argument("--main-model", action="store_true",
+                        help="--by effort の models の列と組の分け方を本体のモデルだけにする")
+    report.add_argument("--accepted", action="append",
+                        help="--by effort の rework・経路を読む記録（繰り返し可。既定: hc-supervisor の accepted.log）")
     report.add_argument("--by", choices=("session", "task", "effort"), default="session",
                         help="session: セッションごと（既定）、task: タスク（Issue）ごとにまとめる、"
                              "effort: ワーカーの Issue を effort・モデル・ラベルの組で比べる")

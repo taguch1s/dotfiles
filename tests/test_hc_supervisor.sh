@@ -658,6 +658,11 @@ reset
 for n in 1 2 3 4 5 6; do "$launcher" board add 完了 "- 作業 $n" >/dev/null; done
 [[ "$(section_of 完了 | tr '\n' '|')" == '- 作業 6|- 作業 5|- 作業 4|- 作業 3|- 作業 2|' ]] \
   && ok 'board add: 「完了」は新しい順に 5 行まで残す' || ng "完了の上限が違う: $(section_of 完了)"
+accepted="$(dirname "$board_file")/accepted.log"
+"$launcher" board add 完了 '- dotfiles Issue #7 [opus / Full、差し戻し 2]: 受理' >/dev/null
+"$launcher" board add 完了 '- 作業 7' >/dev/null
+[[ "$(cut -f2 "$accepted")" == '- dotfiles Issue #7 [opus / Full、差し戻し 2]: 受理' ]] \
+  && ok 'board add: 差し戻しのある完了の行を accepted.log に 1 回だけ残す' || ng "accepted.log が違う: $(cat "$accepted")"
 printf '1. A\n\n2. B\n' | "$launcher" board set 次に >/dev/null && [[ "$(section_of 次にやること)" == $'1. A\n2. B' ]] \
   && ok 'board set: 節の中身を標準入力の行で置き換える（空行は外す）' || ng "board set が違う: $(cat "$board_file")"
 "$launcher" board add 次にやること '0. X' >/dev/null

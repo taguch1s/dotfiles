@@ -196,3 +196,56 @@ merge が新しい順に、dotfiles と mlbot-dev の merge 済みの PR（と P
 ### 選び方を当てた結果（2026-12-10）
 
 mlbot-dev にも、範囲を広げた dotfiles のワーカーの Issue（同じ (a)〜(d)、確かめは手元の `make check`）にも、当てはまる Issue が無かった。規則を緩めず、3 回目は走らせていない。いちばん近かった候補と外れた理由は #53 のコメントに書いた。
+
+## 設計の作業を high で起動して記録で比べる（2026-12-10、使い始める前に決めた）
+
+3 回目の比較は当てはまる過去の Issue が無かった。監督役が次の案を出し、ユーザーが「ok susumete」と答えた（ユーザー、2026-12-10）: 「やり直しで測るのをやめ、これからの設計の作業を high で起動して、記録で比べることです。対象は、設計から決める作業（Opus に回している類）のワーカーだけにします。定型の作業は今のままです。比べるのは、差し戻しの回数と後から見つかる不具合で、10 件ほどたまったら medium の頃の記録と並べて報告します。」同じ日のユーザーの発言: 「demo sekkeideha high nohouga iinndesuyone zissou lebel de sai ga denai noha atarimaedeha」（ユーザー、2026-12-10）。
+
+この節は上の「試行のやり方」「比べ方」より後に決めた物で、この比較についてはこの節に従う。
+
+### 起動の変え方
+
+- Full の経路（と、Issue がなくても設計から決める作業）の Opus のワーカーは、テンプレート `claude-worker-high`（`--model opus --effort high`）で起動し、ラベル `model=opus`・`effort=high`・`route=<経路>` を付ける（監督役のプロンプト）。
+- Compact / Fast（Sonnet）、そのほかの Opus、監督役の effort は変えない。
+
+### 何を比べるか
+
+| 物 | 数え方 |
+|---|---|
+| 差し戻しの回数 | 監督役が受理のときにボードの「完了」に書く `差し戻し <回数>`。`hc-supervisor board` がその行を `~/.local/share/hc-supervisor/accepted.log` に残す |
+| 後から見つかる不具合 | 受理の日から 7 日以内に merge された後の PR か commit が、元の Issue か PR を名指しして直し、test を足すか変えている物（3 回目の選び方の (c) と同じ）。報告の時に両方の組に同じ期間で数える |
+| 費用 | `claude-token-metrics report --by effort` の `cost`（ワーカーのセッションだけ、同じ重み）と `req` |
+
+- high の組: effort が high だけで、本体のモデルが Opus、経路が Full の Issue。
+- 基準の組: effort が medium だけで、本体のモデルが Opus、経路が Full の Issue（high を使い始める前の物）。経路は hc のラベル `route`、無ければ「完了」の行の経路。
+- 本体のモデルが混ざった Issue（`claude-opus-5-5,claude-sonnet-5-5`）は別の行になる。数を並べて書く。
+- 報告の時期: high の組が 10 件ほどたまったとき。7 日たっていない Issue があれば、その数を書く。
+- この節では採る条件を決めない。数字を出して、high を続けるかはユーザーが決める。
+
+### 出すコマンド
+
+```
+claude-token-metrics report --by effort --since 2026-11-21 --main-model --accepted ~/.local/share/claude-token-metrics/accepted-before-high.log --accepted ~/.local/share/hc-supervisor/accepted.log
+claude-token-metrics report --by effort --since 2026-11-21 --main-model --accepted ~/.local/share/claude-token-metrics/accepted-before-high.log --accepted ~/.local/share/hc-supervisor/accepted.log --weights cache_read=0.025
+```
+
+「Issue ごと」の表の `rework` が差し戻し、`cost`・`req` が費用です。後から見つかる不具合の候補は Issue ごとに次で出し、直しかどうかは中身を読んで決めます。
+
+```
+git -C <リポジトリ> log origin/main --since=<受理の日> --until=<受理の日 + 7 日> -E --grep='#(<Issue>|<PR>)([^0-9]|$)' --name-only --date=short --format='%h %ad %s'
+```
+
+### 基準（使い始める前の記録、2026-12-10 に集計）
+
+- 元の記録: `claude-token-metrics` のセッションの記録と、監督役の会話の記録から 1 回だけ取り出した受理の行（`~/.local/share/claude-token-metrics/accepted-before-high.log`。Git 管理外。会話の記録は Claude Code が古い順に消すので、写しを残した）。
+- Full・本体が Opus だけ・medium: 76 件（2026-11-21〜12-09 に始まった Issue）。差し戻しは合計 0（76 件とも回数が分かる）。費用の平均 189 万・中央値 146 万、リクエストの平均 90・中央値 70。
+- 本体に Sonnet が混ざる Full の Issue: 7 件。差し戻しは合計 4（mlbot-dev#422 が 1、#437 が 3）。
+- 欠けている物: 後から見つかる不具合は基準でもまだ数えていない（報告の時に数える）。Issue の無い作業と、Issue の形のブランチで動かなかった作業は表に出ない（差し戻し 1 だった mlbot-dev の #500・#512 も表に出ない）。
+
+### 限界（数字を読む前に分かっている物）
+
+- 基準の差し戻しはほとんど 0 なので、差し戻しでは high が良くなったことは見えにくい。見えるのは増えたときか、後から見つかる不具合の差。
+- 2 つの組は違う Issue で、同じ Issue を両方で行った組は無い。仕事の中身と難しさが違う。
+- 時期が違う。その間にプロンプト・仕組み・Claude Code とモデルの版が変わる。
+- high の組は 10 件ほどで少ない。不具合は 7 日より後に見つかる物を数えない。
+- 差し戻しは監督役が数えた回数で、数え方の揺れがある。
