@@ -313,12 +313,13 @@ for top in (os.path.join(config, "gcloud"), os.path.join(config, "colab-cli")):
             path = os.path.join(directory, name)
             if name == "application_default_credentials.json" or os.path.islink(path):
                 continue  # ADC のファイルは上の gcloud の確認で数えた
-            try:
-                with open(path, "rb") as handle:
-                    if refresh_like.search(handle.read()):
-                        leaks.append(path)
+            try:  # FIFO などで止まらないよう、普通のファイルだけを読む
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             except OSError:
                 continue
+            with os.fdopen(fd, "rb") as handle:
+                if stat.S_ISREG(os.fstat(fd).st_mode) and refresh_like.search(handle.read()):
+                    leaks.append(path)
 if leaks:
     out("NG", f"作業ユーザーが読めるファイルに refresh token の形の文字列がある（{len(leaks)} 個）: {' '.join(sorted(leaks)[:3])}"
         f"。{doc} の「Colab のログイン」の手順で消す")

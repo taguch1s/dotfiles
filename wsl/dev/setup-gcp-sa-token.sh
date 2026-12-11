@@ -280,7 +280,10 @@ switch_colab() {
     && ! [[ -L "$colab_link" && "$(readlink -f "$colab_link")" == "$(readlink -f "$colab_tool")" ]]; then
     die "$colab_link が uv tool の colab（$colab_tool）へのリンクではない。中身を確かめてから実行し直す（作業ユーザーの側の Colab は変えていない）"
   fi
-  mapfile -t leaks < <(login_leaks "$login_src" "${login_leak_dirs[@]}" | grep -vxF "$login_file")
+  local found
+  found="$(login_leaks "$login_src" "${login_leak_dirs[@]}")" \
+    || die "refresh token が書かれたファイルを探せなかった（$login_src を読めない？）。作業ユーザーの側の Colab は変えていない"
+  mapfile -t leaks < <(grep -vxF -e "$login_file" -e '' <<<"$found" || true)
   if ((linked)) && [[ ! -f "$login_file" ]] && ((${#leaks[@]} == 0)); then
     same "$colab_link -> $colab_target、ログインと refresh token の書かれたファイルは作業ユーザーの側にない"
     return 0

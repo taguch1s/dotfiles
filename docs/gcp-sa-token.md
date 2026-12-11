@@ -245,7 +245,9 @@ root: /etc/gcp-sa-token/keys/colab-user.json（ADC のファイルをそのま�
 | `~/.config/gcloud/credentials.db` | SA の行 1 つ（`mlbot-colab`、上の「鍵のまま残すもの」） | 変えない |
 | `~/.config/colab-cli/` | token・refresh token の形の文字列はない。`sessions.json` に runtime ごとの接続用の token | 変えない（Colab CLI が runtime に繋ぐのに使う） |
 
-`verify-dev-boundary.sh` は、`~/.config/gcloud`・`~/.config/colab-cli` に refresh token の形（`1//` で始まる）の文字列が書かれたファイルがあれば NG を出します。
+`verify-dev-boundary.sh` は、`~/.config/gcloud`・`~/.config/colab-cli` に refresh token の形（`1//` で始まる）の文字列が書かれたファイルがあれば NG を出します。探すのはこの 2 つのディレクトリだけです（ほかの場所の写しは探さない）。
+
+- 提案（ユーザーが決める。この Issue では行わない）: 切り替えても、2026-12-06 から切り替えまでの間に作業ユーザーが読めた refresh token は、Google の側で取り消すまで使えます（`cloud-platform` を含む）。SA の鍵の手順 3（古い鍵を admin で作り直す）に当たるものとして、ログインし直して古い refresh token を取り消し、新しいログインを作業ユーザーの場所を通さずに root に渡す手順が要ります。取り消しが同じ client（Google Cloud SDK）の admin の gcloud のログインまで切るかは未確認なので、別の Issue で確かめてから決めます。
 
 ### `cloud-platform` をログインから外せるか
 
