@@ -266,6 +266,9 @@ case "$mode" in
     [[ "$email" == "$key_name@$project.iam.gserviceaccount.com" ]] \
       || die "標準入力が $key_name の SA の鍵ではない（type が service_account で client_email が $key_name@$project… の鍵だけを入れる）"
     key="$keys_dir/$key_name.json"
+    # 前の --install-key が途中で止まると脇に置いたものが残る。上書きすると本物の古い鍵を失うので、先に止める
+    [[ ! -e "$key.prev" && ! -e "$run_dir/.$key_name.prev" ]] \
+      || die "前の --install-key の途中のもの（$key.prev か $run_dir/.$key_name.prev）が残っている。どちらの鍵が今の鍵かを確かめ、要らない方を消してから実行し直す（docs/gcp-sa-token.md）"
     if [[ -f "$key" ]] && cmp -s "$incoming" "$key"; then
       same "$key（同じ鍵）"
       refresh_now

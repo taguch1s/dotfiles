@@ -220,6 +220,14 @@ out="$(PATH="$fakes:$PATH" FAKE_LOG="$fixture/case$case_no/log" GCP_SA_TOKEN_TES
   GCP_SA_TOKEN_GCLOUD="$fakes/gcloud" bash "$setup" --install-key dev-deployer --apply <"$fixture/bom-key.json" 2>&1)" || status=$?
 check 'BOM の付いた鍵も入れられる' bash -c '[[ "$1" == 0 ]] && cmp -s "$2" "$3"' _ "$status" "$fixture/bom-key.json" "$case_root/etc/gcp-sa-token/keys/dev-deployer.json"
 cp "$fixture/new-key.json" "$case_root/etc/gcp-sa-token/keys/dev-deployer.json"
+# 前の --install-key の途中のもの（.prev）が残っていれば、何も変えずに止まる
+cp "$fixture/current-key.json" "$case_root/etc/gcp-sa-token/keys/dev-deployer.json.prev"
+status=0
+out="$(PATH="$fakes:$PATH" FAKE_LOG="$fixture/case$case_no/log" GCP_SA_TOKEN_TEST_ROOT="$case_root" GCP_SA_TOKEN_TEST_HOME="$case_home" \
+  GCP_SA_TOKEN_GCLOUD="$fakes/gcloud" bash "$setup" --install-key dev-deployer --apply <"$fixture/bom-key.json" 2>&1)" || status=$?
+check '途中のものが残っていれば止まる' bash -c '[[ "$1" == 1 && "$2" == *"途中のもの"* ]] && cmp -s "$3" "$4"' _ "$status" "$out" \
+  "$fixture/current-key.json" "$case_root/etc/gcp-sa-token/keys/dev-deployer.json.prev"
+rm "$case_root/etc/gcp-sa-token/keys/dev-deployer.json.prev"
 # unit が変わっていれば、動いている socket と timer を読み直す
 printf '# changed\n' >>"$case_root/etc/systemd/system/gcp-sa-token-refresh.timer"
 run_setup --apply
