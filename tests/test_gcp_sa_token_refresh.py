@@ -38,6 +38,10 @@ class TokenEndpoint(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = urllib.parse.parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+        if body["grant_type"][0] == "refresh_token":  # ユーザー本人のログイン（Issue #110）
+            TokenEndpoint.calls.append({k: v[0] for k, v in body.items()})
+            self.reply()
+            return
         assertion = body["assertion"][0]
         header, claims, signature = assertion.split(".")
         with tempfile.TemporaryDirectory() as tmp:
@@ -50,6 +54,9 @@ class TokenEndpoint(http.server.BaseHTTPRequestHandler):
         call = {"grant_type": body["grant_type"][0], "header": json.loads(unb64(header)),
                 "claims": json.loads(unb64(claims)), "verified": verified}
         TokenEndpoint.calls.append(call)
+        self.reply()
+
+    def reply(self):
         if TokenEndpoint.fail_with:
             self.send_response(TokenEndpoint.fail_with)
             payload = {"error": "invalid_grant", "error_description": "Invalid JWT Signature."}
@@ -106,7 +113,7 @@ class RefreshTest(unittest.TestCase):
     def refresh(self, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run(
             [sys.executable, "-I", str(SCRIPT), "--keys-dir", str(self.keys), "--out-dir", str(self.out),
-             "--group", GROUP, *args],
+             "--group", GROUP, "--token-uri", self.token_uri, *args],
             capture_output=True, text=True, timeout=60,
         )
 
@@ -168,10 +175,71 @@ class RefreshTest(unittest.TestCase):
         self.assertTrue(TokenEndpoint.calls[0]["verified"])
 
     def test_rejects_a_key_that_is_not_a_service_account(self):
-        self.add_key("dev-deployer", type="authorized_user")
+        self.add_key("dev-deployer", type="external_account")
         done = self.refresh()
         self.assertEqual(done.returncode, 1)
         self.assertIn("service_account ではない", done.stderr)
+        self.assertEqual(TokenEndpoint.calls, [])
+
+    def add_login(self, name: str = "colab-user", **override) -> None:
+        """ユーザー本人のログイン（gcloud auth application-default login が作る ADC の形）。"""
+        login = {"account": "", "client_id": "cid.apps.googleusercontent.com", "client_secret": "secret-x",
+                 "quota_project_id": "p", "refresh_token": "1//refresh-secret", "type": "authorized_user",
+                 "universe_domain": "googleapis.com", "token_uri": self.token_uri, **override}
+        path = self.keys / f"{name}.json"
+        path.write_text(json.dumps(login))
+        path.chmod(0o600)
+
+    def test_mints_a_colab_scoped_token_from_a_user_login(self):
+        self.add_login()
+        done = self.refresh()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertRegex(done.stdout.strip().splitlines()[-1], r"^ok colab-user=359\d$")
+        (call,) = TokenEndpoint.calls
+        self.assertEqual(call["grant_type"], "refresh_token")
+        self.assertEqual((call["client_id"], call["client_secret"], call["refresh_token"]),
+                         ("cid.apps.googleusercontent.com", "secret-x", "1//refresh-secret"))
+        # cloud-platform を外し、Colab に要る範囲だけを求める
+        self.assertEqual(call["scope"].split(), [
+            "openid", "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/colaboratory"])
+        target = self.out / "colab-user"
+        self.assertEqual((target / "token").read_text(), "ya29.fake-1")
+        self.assertEqual(stat.S_IMODE((target / "token").stat().st_mode), 0o640)
+        for text in (done.stdout, done.stderr):
+            self.assertNotIn("refresh-secret", text)
+            self.assertNotIn("secret-x", text)
+
+    def test_ignores_a_rewritten_token_uri(self):
+        # 鍵・ログインは作業ユーザーの場所から写したもの。token_uri を書き換えられても、秘密は固定の窓口にだけ送る
+        self.add_login(token_uri="http://127.0.0.1:9/elsewhere")
+        self.add_key("dev-deployer", token_uri="http://127.0.0.1:9/elsewhere")
+        done = self.refresh()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(len(TokenEndpoint.calls), 2)
+        sa_call = next(call for call in TokenEndpoint.calls if "claims" in call)
+        self.assertEqual(sa_call["claims"]["aud"], self.token_uri)
+
+    def test_default_token_uri_is_google(self):
+        done = subprocess.run([sys.executable, "-I", str(SCRIPT), "--help"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 0)
+        self.assertIn('TOKEN_URI = "https://oauth2.googleapis.com/token"', SCRIPT.read_text())
+
+    def test_user_login_failure_reports_without_secrets(self):
+        self.add_login()
+        TokenEndpoint.fail_with = 400
+        done = self.refresh()
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual(done.stdout.strip().splitlines()[-1], "failed colab-user")
+        self.assertIn("HTTP 400", done.stderr)
+        for text in (done.stdout, done.stderr):
+            self.assertNotIn("refresh-secret", text)
+        self.assertFalse((self.out / "colab-user/token").exists())
+
+    def test_rejects_a_user_login_without_a_refresh_token(self):
+        self.add_login(refresh_token="")
+        done = self.refresh()
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("refresh_token がない", done.stderr)
         self.assertEqual(TokenEndpoint.calls, [])
 
     def test_removes_the_token_of_a_removed_key(self):

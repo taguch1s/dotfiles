@@ -71,7 +71,14 @@ case "$1 $2" in
   "auth activate-service-account") python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["client_email"])' "$4" >>"$dir/fake_accounts" ;;
 esac
 EOF
+# check-colab-token.sh の作り物（FAKE_CHECK_FAIL=1 なら通らない）
+cat >"$fakes/check-colab" <<'EOF'
+#!/usr/bin/env bash
+printf 'check-colab %s\n' "$*" >>"$FAKE_LOG"
+exit "${FAKE_CHECK_FAIL:-0}"
+EOF
 chmod +x "$fakes"/*
+export GCP_SA_TOKEN_CHECK_COLAB="$fakes/check-colab"
 
 project=first-impression-490413
 case_root="" case_home=""
@@ -255,6 +262,104 @@ check '鍵を作業ユーザーの元の場所に 0600 で戻す' bash -c '[[ "$
 check 'gcloud の設定を鍵に戻す' grep -qx "dev-deployer@$project.iam.gserviceaccount.com" "$case_home/.config/dev-deployer/gcloud/fake_accounts"
 check 'root の側を消す' bash -c '[[ ! -e "$1/etc/gcp-sa-token" && ! -e "$1/usr/local/sbin/gcp-sa-token-refresh" && -z "$(find "$1/etc/systemd/system" -name "gcp-sa-token*")" ]]' _ "$case_root"
 check 'shim のリンクを消す' test ! -e "$case_home/.local/bin/gcloud"
+
+# 10. ユーザー本人のログイン（Colab 用の ADC。Issue #110）: root の側へ移し、token だけで動くと確かめてから消す
+colab_case() {  # colab_case: new_case に、ADC・uv tool の colab とそのリンク・refresh token の書かれたログを足す
+  new_case
+  adc="$case_home/.config/gcloud/application_default_credentials.json"
+  printf '{"type": "authorized_user", "client_id": "cid", "client_secret": "cs", "refresh_token": "1//fake-refresh-token-%s"}\n' "$case_no" >"$adc"
+  chmod 600 "$adc"
+  tool="$case_home/.local/share/uv/tools/google-colab-cli/bin/colab"
+  mkdir -p "$(dirname "$tool")" "$case_home/.config/gcloud/logs/2026.12.06" "$case_home/.config/colab-cli"
+  printf '#!/bin/sh\n' >"$tool"
+  ln -s "$tool" "$case_home/.local/bin/colab"
+  leak="$case_home/.config/gcloud/logs/2026.12.06/13.34.08.log"
+  printf 'DEBUG body: refresh_token=1//fake-refresh-token-%s\n' "$case_no" >"$leak"
+  clean="$case_home/.config/gcloud/logs/2026.12.06/13.40.00.log"
+  printf 'DEBUG nothing secret\n' >"$clean"
+  printf '{"sessions": {}}\n' >"$case_home/.config/colab-cli/sessions.json"
+}
+colab_case
+original_adc="$(cat "$adc")"
+before="$(snapshot)"
+run_setup
+check 'Colab: dry-run は終了コード 0' test "$status" = 0 || printf '%s\n' "$out" >&2
+for expected in \
+  "(dry-run) install -m 0600 $adc $case_root/etc/gcp-sa-token/keys/colab-user.json" \
+  "(dry-run) (issei) $fakes/check-colab --token-dir $case_root/run/gcp-sa-token/colab-user" \
+  "(dry-run) (issei) ln -s $repository_root/.local/bin/colab $case_home/.local/bin/colab" \
+  "(dry-run) (issei) rm $adc" \
+  "(dry-run) (issei) rm $leak"; do
+  check "Colab: dry-run が表示する: ${expected:10:90}" grep -qF -- "$expected" <<<"$out"
+done
+check 'Colab: dry-run は refresh token の無いログを消さない' bash -c '! grep -qF "$1" <<<"$2"' _ "$clean" "$out"
+check 'Colab: dry-run は何も変えない' test "$before" = "$(snapshot)"
+check 'Colab: dry-run は確かめを動かさない' bash -c '! grep -q check-colab "$1" 2>/dev/null' _ "$fixture/case$case_no/log"
+check 'Colab: dry-run は refresh token を表示しない' bash -c '! grep -q "fake-refresh-token" <<<"$1"' _ "$out"
+# token だけでは確かめが通らない: 作業ユーザーの側の Colab（ログイン・リンク・ログ）を変えずに止まる
+FAKE_CHECK_FAIL=1 run_setup --apply
+check 'Colab: 確かめが通らなければ止まる' bash -c '[[ "$1" == 1 && "$2" == *"Colab の確かめが通らなかった"* ]]' _ "$status" "$out"
+check 'Colab: 確かめが通らなければログイン・リンク・ログを残す' bash -c '[[ "$(cat "$1")" == "$2" && "$(readlink "$3")" == "$4" && -f "$5" ]]' \
+  _ "$adc" "$original_adc" "$case_home/.local/bin/colab" "$tool" "$leak"
+# 通る: リンクを替え、ログインと refresh token の書かれたログを消す
+: >"$fixture/case$case_no/log"
+run_setup --apply
+check 'Colab: --apply は終了コード 0' test "$status" = 0 || printf '%s\n' "$out" >&2
+check 'Colab: ログインを root の側に 0600 で写す' bash -c '[[ "$(stat -c %a "$1")" == 600 && "$(cat "$1")" == "$2" ]]' _ "$case_root/etc/gcp-sa-token/keys/colab-user.json" "$original_adc"
+check 'Colab: root の token で確かめる' grep -qF "check-colab --token-dir $case_root/run/gcp-sa-token/colab-user" "$fixture/case$case_no/log"
+check 'Colab: colab を包む形にリンクする' test "$(readlink "$case_home/.local/bin/colab")" = "$repository_root/.local/bin/colab"
+check 'Colab: 作業ユーザーの側のログインを消す' test ! -e "$adc"
+check 'Colab: refresh token の書かれたログを消し、ほかのログは残す' bash -c '[[ ! -e "$1" && -f "$2" ]]' _ "$leak" "$clean"
+check 'Colab: Colab CLI の状態（sessions.json）は残す' test -f "$case_home/.config/colab-cli/sessions.json"
+check 'Colab: token の状態に colab-user を出す' grep -qE 'colab-user: 残り 3[0-9]{3} 秒' <<<"$out"
+check 'Colab: --apply は refresh token を表示しない' bash -c '! grep -q "fake-refresh-token" <<<"$1"' _ "$out"
+# もう一度 --apply: 何も変わらず、確かめも動かさない
+: >"$fixture/case$case_no/log"
+before="$(snapshot | grep -v '/run/gcp-sa-token/')"
+run_setup --apply
+check 'Colab: 2 回目の --apply は変えない' bash -c '[[ "$1" == 0 && "$2" == "$3" ]] && ! grep -q check-colab "$4"' \
+  _ "$status" "$before" "$(snapshot | grep -v '/run/gcp-sa-token/')" "$fixture/case$case_no/log"
+# 戻す: ログインを元の場所に 0600 で戻し、colab を uv tool のものに戻す
+run_setup --uninstall --apply
+check 'Colab: --uninstall はログインを 0600 で戻す' bash -c '[[ "$(stat -c %a "$1")" == 600 && "$(cat "$1")" == "$2" ]]' _ "$adc" "$original_adc"
+check 'Colab: --uninstall は colab を uv tool のものに戻す' test "$(readlink "$case_home/.local/bin/colab")" = "$tool"
+# Colab だけを戻す（--uninstall-login）: SA の鍵と token はそのまま
+colab_case
+original_adc="$(cat "$adc")"
+run_setup --apply
+before="$(snapshot)"
+: >"$fixture/case$case_no/log"
+run_setup --uninstall-login
+check 'Colab: --uninstall-login の dry-run は何も変えない' bash -c '[[ "$1" == 0 && "$2" == "$3" ]] && [[ -z "$4" ]]' _ "$status" "$before" "$(snapshot)" "$(mutating_calls)"
+run_setup --uninstall-login --apply
+check 'Colab: --uninstall-login はログインを戻し、colab を uv tool に戻す' \
+  bash -c '[[ "$1" == 0 && "$(cat "$2")" == "$3" && "$(stat -c %a "$2")" == 600 && "$(readlink "$4")" == "$5" ]]' \
+  _ "$status" "$adc" "$original_adc" "$case_home/.local/bin/colab" "$tool"
+check 'Colab: --uninstall-login は root の側のログインと Colab の token を消す' \
+  bash -c '[[ ! -e "$1/etc/gcp-sa-token/keys/colab-user.json" && ! -e "$1/run/gcp-sa-token/colab-user" ]]' _ "$case_root"
+check 'Colab: --uninstall-login は SA の鍵と token を残す' \
+  bash -c '[[ -f "$1/etc/gcp-sa-token/keys/dev-deployer.json" && -f "$1/run/gcp-sa-token/dev-deployer/token" && "$(readlink "$2")" == "$3" ]]' \
+  _ "$case_root" "$case_home/.local/bin/gcloud" "$repository_root/.local/bin/gcloud"
+# ログインし直して root の側と違う: 何も変えずに止まる
+colab_case
+mkdir -p "$case_root/etc/gcp-sa-token/keys"
+printf '{"type": "authorized_user", "client_id": "cid", "client_secret": "cs", "refresh_token": "1//older"}\n' >"$case_root/etc/gcp-sa-token/keys/colab-user.json"
+before="$(snapshot)"
+run_setup --apply
+check 'Colab: root の側のログインと違えば止まり、何も変えない' bash -c '[[ "$1" == 1 && "$2" == *"中身が違う"* && "$3" == "$4" ]]' _ "$status" "$out" "$before" "$(snapshot)"
+# ~/.local/bin/colab が uv tool の colab 以外: 何も変えずに止まる
+colab_case
+rm "$case_home/.local/bin/colab"
+printf '#!/bin/sh\n' >"$case_home/.local/bin/colab"
+before="$(snapshot)"
+run_setup --apply
+check 'Colab: colab が uv tool のリンクでなければ止まり、何も変えない' bash -c '[[ "$1" == 1 && "$2" == *"uv tool の colab"* && "$3" == "$4" ]]' _ "$status" "$out" "$before" "$(snapshot)"
+# ADC が refresh token のログインでない（SA の鍵など）: 何も変えずに止まる
+colab_case
+user_key mlbot-colab "$adc"
+before="$(snapshot)"
+run_setup --apply
+check 'Colab: ADC が authorized_user でなければ止まり、何も変えない' bash -c '[[ "$1" == 1 && "$2" == *"authorized_user"* && "$3" == "$4" ]]' _ "$status" "$out" "$before" "$(snapshot)"
 
 # 9. dev でないディストリでは止まる
 new_case

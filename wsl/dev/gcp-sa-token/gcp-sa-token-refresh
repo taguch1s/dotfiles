@@ -5,8 +5,10 @@
 - token: --out-dir（既定 /run/gcp-sa-token）/<名前>/token（0640、group は --group）。期限は同じ場所の expiry（UNIX 時刻）。
   鍵の更新時刻を key_mtime に書く（verify-dev-boundary.sh が古い鍵に WARN を出すため）。
 - 残りが --min-remaining 秒（既定 2700）以上ある token は作り直さない（--force で必ず作り直す）。
-- 鍵で JWT に署名し（openssl）、鍵の token_uri（https://oauth2.googleapis.com/token）で access token に換える。
+- 鍵で JWT に署名し（openssl）、https://oauth2.googleapis.com/token で access token に換える（鍵の token_uri は読まない）。
   SA が自分の鍵で自分の token を得るので、IAM の付与（getAccessToken など）と API の有効化は要らない。
+- type が authorized_user のもの（ユーザー本人の Google のログイン、Colab 用。Issue #110）は、refresh token で
+  範囲を Colab に要るものだけに絞った access token を作る。
 - 標準出力の最後の 1 行に結果（ok / failed と、名前ごとの残り秒）を書く。socket から起動されたときは、それが呼び出し元への返事になる。
 
 root で動くので、標準ライブラリと /usr/bin/openssl だけを使い、作業ユーザーが書ける場所のコードを読まない（-I）。
@@ -30,6 +32,16 @@ import urllib.request
 
 SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 LIFETIME_S = 3600  # Google の上限（JWT の exp は iat から 1 時間まで）
+# ユーザー本人のログイン（Colab 用）から作る token の範囲。Colab CLI（usage・sessions）と runtime を生かす合図は
+# これで動く（2026-12-12 に確かめた）。cloud-platform を外すので、token が漏れても GCP には届かない（Issue #110）。
+USER_SCOPES = " ".join([
+    "openid",
+    "https://www.googleapis.com/auth/userinfo.email",
+    "https://www.googleapis.com/auth/colaboratory",
+])
+# token の窓口は固定し、鍵・ログインの token_uri は読まない。鍵・ログインは作業ユーザーの場所から写したもので、
+# token_uri を書き換えられていると、root が署名した assertion や refresh token をほかの宛先へ送ってしまうため（Issue #110）
+TOKEN_URI = "https://oauth2.googleapis.com/token"
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 
 
@@ -56,15 +68,15 @@ def sign(pem: str, data: bytes, openssl: str) -> bytes:
     return done.stdout
 
 
-def mint(key: dict, now: int, openssl: str, timeout_s: float) -> tuple[str, int]:
+def mint(key: dict, now: int, openssl: str, token_uri: str, timeout_s: float) -> tuple[str, int]:
     """(access token, 期限の UNIX 時刻)。期限は要求を送る前の時刻から数える（短めになる側）。"""
-    for field in ("type", "client_email", "private_key", "private_key_id", "token_uri"):
+    for field in ("type", "client_email", "private_key", "private_key_id"):
         if not isinstance(key.get(field), str) or not key[field]:
             raise RuntimeError(f"鍵に {field} がない")
     if key["type"] != "service_account":
         raise RuntimeError(f"鍵の type が service_account ではない（{key['type']}）")
     header = {"alg": "RS256", "typ": "JWT", "kid": key["private_key_id"]}
-    claims = {"iss": key["client_email"], "scope": SCOPE, "aud": key["token_uri"],
+    claims = {"iss": key["client_email"], "scope": SCOPE, "aud": token_uri,
               "iat": now, "exp": now + LIFETIME_S}
     signing_input = f"{b64(json.dumps(header).encode())}.{b64(json.dumps(claims).encode())}"
     assertion = f"{signing_input}.{b64(sign(key['private_key'], signing_input.encode(), openssl))}"
@@ -72,8 +84,28 @@ def mint(key: dict, now: int, openssl: str, timeout_s: float) -> tuple[str, int]
         "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
         "assertion": assertion,
     }).encode()
+    return exchange(token_uri, body, now, timeout_s)
+
+
+def mint_user(key: dict, now: int, token_uri: str, timeout_s: float) -> tuple[str, int]:
+    """ユーザー本人の Google のログイン（type=authorized_user、Colab 用。Issue #110）の refresh token で、
+    Colab の範囲だけの access token を作る。(access token, 期限の UNIX 時刻)。"""
+    for field in ("client_id", "client_secret", "refresh_token"):
+        if not isinstance(key.get(field), str) or not key[field]:
+            raise RuntimeError(f"ログインに {field} がない")
+    body = urllib.parse.urlencode({
+        "grant_type": "refresh_token",
+        "client_id": key["client_id"],
+        "client_secret": key["client_secret"],
+        "refresh_token": key["refresh_token"],
+        "scope": USER_SCOPES,  # ログインの範囲（cloud-platform を含む）から、Colab に要るものだけに絞る
+    }).encode()
+    return exchange(token_uri, body, now, timeout_s)
+
+
+def exchange(token_uri: str, body: bytes, now: int, timeout_s: float) -> tuple[str, int]:
     request = urllib.request.Request(
-        key["token_uri"], data=body, headers={"Content-Type": "application/x-www-form-urlencoded"})
+        token_uri, data=body, headers={"Content-Type": "application/x-www-form-urlencoded"})
     try:
         with urllib.request.urlopen(request, timeout=timeout_s) as response:
             data = json.load(response)
@@ -150,7 +182,10 @@ def refresh(args: argparse.Namespace) -> int:
                     key = json.load(handle)
                 if not isinstance(key, dict):
                     raise RuntimeError("鍵が JSON の object ではない")
-                token, expiry = mint(key, now, args.openssl, args.timeout)
+                if key.get("type") == "authorized_user":
+                    token, expiry = mint_user(key, now, args.token_uri, args.timeout)
+                else:
+                    token, expiry = mint(key, now, args.openssl, args.token_uri, args.timeout)
                 ensure_dir(target, gid)
                 write_file(os.path.join(target, "token"), token, 0o640, gid)
                 write_file(os.path.join(target, "expiry"), f"{expiry}\n", 0o640, gid)
@@ -173,6 +208,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--min-remaining", type=int, default=2700, help="残りがこの秒数より短ければ作り直す")
     parser.add_argument("--force", action="store_true", help="残りにかかわらず作り直す")
     parser.add_argument("--openssl", default="/usr/bin/openssl")
+    parser.add_argument("--token-uri", default=TOKEN_URI, help="token の窓口（テスト用。鍵・ログインの token_uri は使わない）")
     # 鍵 2〜3 つを順に作っても、shim の待ち（30 秒）に収まるように短くする
     parser.add_argument("--timeout", type=float, default=10.0, help="token の要求 1 回の待ち時間（秒）")
     args = parser.parse_args(argv)
