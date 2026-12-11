@@ -154,5 +154,20 @@ expect_line OK 'root の鍵の置き場所は作業ユーザーから読めな�
   bash -c 'chmod 000 "$1/etc/gcp-sa-token"' _ "$fixture/case$((case_no + 1))"
 expect_line WARN '仕組みが入っていない' '仕組みを入れていなければ WARN' bash -c 'rm -rf "$1/etc"' _ "$fixture/case$((case_no + 1))"
 
+# Issue #110: ユーザー本人のログイン（Colab 用）を root に移した後の確認
+expect_line NG 'refresh token の形の文字列がある' 'gcloud のログに refresh token の形の文字列があれば NG' \
+  bash -c 'mkdir -p "$1/.config/gcloud/logs/2026.12.06"; printf "body refresh_token=1//0eFAKEfakeFAKEfakeFAKEfake\n" >"$1/.config/gcloud/logs/2026.12.06/x.log"' _ "$fixture/case$((case_no + 1))"
+expect_line OK 'refresh token の形の文字列が書かれたファイルがない' 'refresh token の形の文字列が無ければ OK' \
+  bash -c 'mkdir -p "$1/.config/colab-cli"; printf "{\"token\": \"ya29.short\"}" >"$1/.config/colab-cli/sessions.json"' _ "$fixture/case$((case_no + 1))"
+expect_line OK 'ユーザー本人のログイン colab-user（Colab 用）は root の側にあり' 'root の側のログインは鍵の古さの WARN にしない' make_token colab-user 3000 200 640
+mkdir -p "$fixture/colab-bin" "$fixture/plain-colab-bin"
+ln -s "$repository_root/.local/bin/colab" "$fixture/colab-bin/colab"
+printf '#!/bin/sh\n' >"$fixture/plain-colab-bin/colab"; chmod +x "$fixture/plain-colab-bin/colab"
+verify_path="$fixture/colab-bin:$fixture/plain-colab-bin:/usr/bin:/bin"
+expect_line OK 'PATH で最初の colab は token で動かす wrapper' 'ログインを移した後、PATH で最初の colab が wrapper なら OK' make_token colab-user 3000 1 640
+verify_path="$fixture/plain-colab-bin:$fixture/colab-bin:/usr/bin:/bin"
+expect_line WARN 'PATH で最初の colab が token で動かす wrapper ではない' 'ログインを移した後、PATH で最初の colab が wrapper でなければ WARN' make_token colab-user 3000 1 640
+unset verify_path
+
 bash -n "$verify" || ng 'verify-dev-boundary.sh の構文'
 exit "$failures"

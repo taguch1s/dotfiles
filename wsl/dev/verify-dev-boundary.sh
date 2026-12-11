@@ -102,11 +102,14 @@ fi
 #   （既定の ~/.config/gcloud は dev-infra-viewer、deploy の専用の設定は dev-deployer、hc-remote の専用の設定は hc-remote-runner）。
 #   設定に auth/access_token_file があれば NG（呼び出し元が渡す鍵より優先され、Colab の鍵の呼び出しまで別の SA で動く）。
 #   仕組みが入っていて、PATH で最初の gcloud が shim でなければ WARN。
+# - ユーザー本人の Google のログイン（Colab 用、Issue #110）も root の側（colab-user）に置き、Colab の範囲だけの token を渡す。
+#   root に移した後、PATH で最初の colab が token で動かす wrapper でなければ WARN。
+#   ~/.config/gcloud・~/.config/colab-cli に refresh token の形の文字列が書かれたファイル（gcloud のログなど）があれば NG。
 # - token のファイルがほかのユーザーに読める、root の鍵の置き場所が作業ユーザーに読める、のどちらも NG。
 # 1 行ごとに「OK|NG|WARN 説明」を出す。
 gcp_lines="$(python3 - "$HOME" "${GCP_SA_TOKEN_DIR:-/run/gcp-sa-token}" "${GCP_SA_TOKEN_KEYS_DIR:-/etc/gcp-sa-token/keys}" \
   "${DEV_KEY_MAX_AGE_DAYS:-90}" <<'PY' 2>&1
-import configparser, json, os, shutil, sqlite3, stat, sys, time
+import configparser, json, os, re, shutil, sqlite3, stat, sys, time
 
 home, token_root, keys_dir, max_age = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 max_age = int(max_age) if max_age.isdigit() else 90
@@ -196,7 +199,7 @@ for root, token_name in token_configs.items():
         if kind == "service_account":
             keys.add("application_default_credentials.json")
         else:
-            users.add(f"application_default_credentials.json（type={kind}）")
+            users.add(f"application_default_credentials.json（type={kind}。Colab 用なら {doc} の「Colab のログイン」で root の側へ移す）")
     for account in sorted(keys):
         if (root, local(account)) in kept_in_gcloud:
             kept.add(account)
@@ -271,7 +274,9 @@ if os.path.isdir(token_root):
             age = int((time.time() - int(open(os.path.join(target, "key_mtime")).read().strip())) // 86400)
         except (OSError, ValueError):
             continue
-        if age > max_age:
+        if name == "colab-user":  # ユーザー本人のログイン（鍵ではない。作り直しはログインし直し）
+            out("OK", f"ユーザー本人のログイン {name}（Colab 用）は root の側にあり、{age} 日前のもの")
+        elif age > max_age:
             out("WARN", f"SA の鍵 {name} が {age} 日前のもの（{max_age} 日より古い）。{doc} の「鍵の作り直し」で作り直す")
         else:
             out("OK", f"SA の鍵 {name} は {age} 日前のもの（{max_age} 日以内）")
@@ -286,6 +291,39 @@ if os.path.isdir(token_root):
     else:
         out("WARN", f"PATH で最初の gcloud が token を渡す shim ではない: {first or 'なし'}"
             f"（~/.local/bin/gcloud を dotfiles の .local/bin/gcloud へリンクし、PATH で /usr/bin より前に置く。{doc}）")
+    # ユーザー本人のログインを root に移した後は、Colab CLI を token で動かす ~/.local/bin/colab が要る（Issue #110）
+    if os.path.isdir(os.path.join(token_root, "colab-user")):
+        first = shutil.which("colab")
+        try:
+            is_wrapper = first is not None and "dotfiles の colab-token" in open(os.path.realpath(first), errors="replace").read(65536)
+        except OSError:
+            is_wrapper = False
+        if is_wrapper:
+            out("OK", f"PATH で最初の colab は token で動かす wrapper: {first}")
+        else:
+            out("WARN", f"PATH で最初の colab が token で動かす wrapper ではない: {first or 'なし'}"
+                f"（~/.local/bin/colab を dotfiles の .local/bin/colab へリンクする。{doc} の「Colab のログイン」）")
+
+# 作業ユーザーが読める所に、Google のログインの refresh token（1// で始まる）が書かれたファイル（gcloud のログなど。Issue #110）
+refresh_like = re.compile(rb"1//[A-Za-z0-9_-]{20,}")
+leaks = []
+for top in (os.path.join(config, "gcloud"), os.path.join(config, "colab-cli")):
+    for directory, _, files in os.walk(top):
+        for name in files:
+            path = os.path.join(directory, name)
+            if name == "application_default_credentials.json" or os.path.islink(path):
+                continue  # ADC のファイルは上の gcloud の確認で数えた
+            try:
+                with open(path, "rb") as handle:
+                    if refresh_like.search(handle.read()):
+                        leaks.append(path)
+            except OSError:
+                continue
+if leaks:
+    out("NG", f"作業ユーザーが読めるファイルに refresh token の形の文字列がある（{len(leaks)} 個）: {' '.join(sorted(leaks)[:3])}"
+        f"。{doc} の「Colab のログイン」の手順で消す")
+else:
+    out("OK", "~/.config/gcloud・~/.config/colab-cli に refresh token の形の文字列が書かれたファイルがない")
 PY
 )"
 while IFS=$'\t' read -r level text; do

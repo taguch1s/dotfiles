@@ -8,6 +8,8 @@ dev ディストリ（エージェントの境界、[wsl-dev-distro.md](wsl-dev-
 
 > dev の作業ユーザー（エージェント）が読める SA の資格情報は、1 時間で切れる token だけにする。既存の SA を 1 時間の区切りで払い出し、gcloud のコマンドを流す前に token を確かめ、期限切れなら再生成する（ユーザー、2026-12-12）。SA の鍵は dev の root だけが読める所に置き、root が token を作り直す（Issue #107、[gcp-sa-token.md](gcp-sa-token.md)）。token にできない鍵は、理由を [gcp-sa-token.md](gcp-sa-token.md) の「鍵のまま残すもの」に書く。
 
+> 資格情報を守る作業は、権限の強いものから先に行う（ユーザー、2026-12-12）。dev で最も強かったユーザー本人の Google のログイン（Colab 用）は、root の側に移し、作業ユーザーには Colab の範囲だけの 1 時間の token を渡す（Issue #110、[gcp-sa-token.md](gcp-sa-token.md) の「Colab のログイン」）。
+
 理由: dev にあるものは、エージェントが使え、外へ持ち出せます（dev の egress は無制限。#26）。だから、鍵を隠すかどうかではなく、その主体に何の権限があるかが被害の上限を決めます。token にしても上限は変わらず、変わるのは、持ち出された資格情報が使える時間（鍵は admin で無効にするまで、token は 1 時間）です。dev に置いてよいのは、被害の上限を事前に固定できる資格情報だけです。権限を広げられる操作（IAM、SA の鍵、firewall、quota、課金）と秘密の値は admin から出さず、dev に置くどの SA にも持たせません。
 
 GCP 以外で例外としているものは、下の「dev にある資格情報の棚卸し」で「受け入れたリスク」としたものです。
@@ -82,7 +84,7 @@ admin で `--apply` するスクリプトは dev のエージェントが書い�
 
 ## dev にある資格情報の棚卸し（2026-12-12）
 
-Issue #107 の root の作業（[gcp-sa-token.md](gcp-sa-token.md) の「ユーザーの手順」）の後の形です。作業の前は、`dev-infra-viewer`・`dev-deployer` の鍵が作業ユーザーの場所（`~/.config/dev-infra/gcp-viewer-key.json`・`~/.config/dev-deployer/gcp-deployer-key.json` と、gcloud の `legacy_credentials`・`credentials.db`）にあります。
+Issue #107 の root の作業（[gcp-sa-token.md](gcp-sa-token.md) の「ユーザーの手順」。2026-12-12 に入れた）と、Issue #110 の root の作業（同じ文書の「Colab のログイン」。切り替える時刻はユーザーが決める）の後の形です。作業の前は、`dev-infra-viewer`・`dev-deployer` の鍵が作業ユーザーの場所（`~/.config/dev-infra/gcp-viewer-key.json`・`~/.config/dev-deployer/gcp-deployer-key.json` と、gcloud の `legacy_credentials`・`credentials.db`）にあります。
 
 | 資格情報 | 置き場所（dev） | 扱い | 被害の上限 | 無効化 |
 | --- | --- | --- | --- | --- |
@@ -91,13 +93,13 @@ Issue #107 の root の作業（[gcp-sa-token.md](gcp-sa-token.md) の「ユー�
 | GCP `hc-remote-runner` | 今の dev には無い（`~/.config/hc-remote/` は `config.toml` だけ）。置き直すときは token の形 | 権限を絞った SA | `hc-remote-*` の VM・disk だけ、quota・budget（[hc-remote-gcp.md](hc-remote-gcp.md) の「被害の上限」） | [hc-remote-gcp.md](hc-remote-gcp.md) の「鍵の作り直し・無効化」 |
 | GCP `mlbot-colab` | `~/.config/mlbot/colab-sa.json`、既定の `~/.config/gcloud` の中（設定 `mlbot-colab`） | 鍵のまま（Colab の runtime に渡して長い job で使うので token にできない。[gcp-sa-token.md](gcp-sa-token.md) の「鍵のまま残すもの」）。扱いはユーザーが決める | バケット `mlbot-data-first-impression-490413` の全体の読み書き（`roles/storage.objectUser`。mlbot-dev の `deploy/colab/setup.sh`） | admin で `gcloud iam service-accounts keys disable`・`delete`（mlbot-dev の `docs/remote_compute.md`） |
 | GCP `gsc-mcp` の SA | `~/.config/gsc-mcp/search-console-sa.json`（2026-07、project は `first-impression-490413`） | 鍵のまま（MCP サーバーが鍵のファイルを直接読む。[gcp-sa-token.md](gcp-sa-token.md) の「鍵のまま残すもの」）。扱いはユーザーが決める | 未確認（project の IAM と Search Console での権限） | admin で `gcloud iam service-accounts keys disable`・`delete` |
-| GCP のユーザー本人 | ある: `~/.config/gcloud/application_default_credentials.json`（`type=authorized_user`。Colab CLI のために 2026-12-06 に作った。scope に `cloud-platform` を含む） | 決まり（置かない）とぶつかっている。案は Issue #107 のコメント | ユーザー本人の権限（project の所有者） | `verify-dev-boundary.sh` が NG を出す。どうするかは Issue #107 のコメントの案 |
+| GCP のユーザー本人（Colab 用のログイン） | Issue #110 の root の作業の後: ログイン（refresh token）は root だけが読める `/etc/gcp-sa-token/keys/colab-user.json`。作業ユーザーには `/run/gcp-sa-token/colab-user/token`（1 時間、範囲は `openid`・`userinfo.email`・`colaboratory` だけ）。作業の前は `~/.config/gcloud/application_default_credentials.json`（`type=authorized_user`。Colab CLI のために 2026-12-06 に作った。範囲に `cloud-platform` を含む）と、gcloud のログ 1 つ（`~/.config/gcloud/logs/2026.12.06/13.34.08.060190.log`）に同じ refresh token がある | 作業ユーザーには Colab の範囲だけの 1 時間の token（[gcp-sa-token.md](gcp-sa-token.md) の「Colab のログイン」）。refresh token の範囲から `cloud-platform` は外せない（gcloud のログインが求める） | token: Colab（runtime の作成・停止・compute units の消費、runtime の中のデータ）を 1 時間。GCP には届かない。root の refresh token: ユーザー本人の権限（project の所有者） | 作業ユーザーの側に残っていれば `verify-dev-boundary.sh` が NG を出す。refresh token の取り消しは、Google アカウントの「サードパーティ製のアプリとサービス」で Google Cloud SDK のアクセスを取り消す（admin の gcloud のログインも同じ client なので一緒に切れる見込み。未確認） |
 | GitHub（`gh` のトークン） | `~/.config/gh` | 受け入れたリスク（#26。スコープは限定していない） | トークンのスコープ（ユーザーのリポジトリへの書き込みを含む） | GitHub の Settings の「Applications」→「Authorized OAuth Apps」で GitHub CLI を取り消し、dev で `gh auth logout` |
 | Modal のトークン | `~/.modal.toml` | 受け入れたリスク（ワークスペース全体で、資源を絞れない） | Modal のワークスペースの使用額（無料枠と hc-remote の記録上の予算。[hc-remote.md](hc-remote.md)）。Modal の Secret を関数に渡して読める | Modal の Settings の「API Tokens」で取り消す |
 | Claude の認証 | `~/.claude` | 受け入れたリスク（エージェントそのものの認証） | アカウントの使用量 | claude.ai の設定でセッションを取り消し、dev で `/login` し直す |
 | AWS | `~/.aws/config`（`[default]` の `login_session`）と、`aws login` の cache（`~/.aws/login/cache/`、`~/.aws/cli/cache/`。2026-12-06） | 決めていない（この表の前の版は「なし」だった）。案は Issue #107 のコメント | `aws login` したユーザーの権限 | どうするかは Issue #107 のコメントの案 |
 
-#63 で足したのは GCP の `dev-infra-viewer` だけで、GitHub・Modal・Claude・AWS の資格情報やスコープは変えていません。#107 は GCP の `dev-infra-viewer`・`dev-deployer` を token の形にし、ユーザー本人の ADC と AWS は変えていません。
+#63 で足したのは GCP の `dev-infra-viewer` だけで、GitHub・Modal・Claude・AWS の資格情報やスコープは変えていません。#107 は GCP の `dev-infra-viewer`・`dev-deployer` を token の形にし、ユーザー本人の ADC と AWS は変えていません。#110 はユーザー本人の ADC（Colab 用）を root の側に移し、Colab の範囲だけの token の形にします（AWS は変えていない）。
 
 ## 読み取り専用 SA のロール
 
