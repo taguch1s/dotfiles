@@ -1,0 +1,15 @@
+# dev: 作業ユーザー（group issei）が token の作り直しを頼む socket。繋ぐたびに gcp-sa-token-refresh@.service が 1 回動く。
+# dotfiles Issue #107、docs/gcp-sa-token.md。
+[Unit]
+Description=dev: GCP access token の作り直しを受け付ける（dotfiles docs/gcp-sa-token.md）
+
+[Socket]
+ListenStream=/run/gcp-sa-token-refresh.sock
+SocketUser=root
+SocketGroup=issei
+SocketMode=0660
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

@@ -6,7 +6,9 @@ dev ディストリ（エージェントの境界、[wsl-dev-distro.md](wsl-dev-
 
 > dev にはユーザー本人の資格情報を置かない。dev で使う認証は、権限を絞った service account（SA）を先に認証しておく。SA の権限が、そのまま被害の上限になる。
 
-理由: dev にあるものは、エージェントが使え、外へ持ち出せます（dev の egress は無制限。#26）。だから、鍵を隠すかどうかではなく、その主体に何の権限があるかだけが効きます。dev に置いてよいのは、被害の上限を事前に固定できる資格情報だけです。権限を広げられる操作（IAM、SA の鍵、firewall、quota、課金）と秘密の値は admin から出さず、dev に置くどの SA にも持たせません。
+> dev の作業ユーザー（エージェント）が読める SA の資格情報は、1 時間で切れる token だけにする。既存の SA を 1 時間の区切りで払い出し、gcloud のコマンドを流す前に token を確かめ、期限切れなら再生成する（ユーザー、2026-12-12）。SA の鍵は dev の root だけが読める所に置き、root が token を作り直す（Issue #107、[gcp-sa-token.md](gcp-sa-token.md)）。token にできない鍵は、理由を [gcp-sa-token.md](gcp-sa-token.md) の「鍵のまま残すもの」に書く。
+
+理由: dev にあるものは、エージェントが使え、外へ持ち出せます（dev の egress は無制限。#26）。だから、鍵を隠すかどうかではなく、その主体に何の権限があるかが被害の上限を決めます。token にしても上限は変わらず、変わるのは、持ち出された資格情報が使える時間（鍵は admin で無効にするまで、token は 1 時間）です。dev に置いてよいのは、被害の上限を事前に固定できる資格情報だけです。権限を広げられる操作（IAM、SA の鍵、firewall、quota、課金）と秘密の値は admin から出さず、dev に置くどの SA にも持たせません。
 
 GCP 以外で例外としているものは、下の「dev にある資格情報の棚卸し」で「受け入れたリスク」としたものです。
 
@@ -16,9 +18,9 @@ GCP の主体です。ほかのサービスは下の「dev にある資格情報
 
 | 主体 | 置き場所 | できること |
 | --- | --- | --- |
-| `dev-infra-viewer` | dev の既定の gcloud（`~/.config/gcloud`）。鍵は `~/.config/dev-infra/gcp-viewer-key.json` | 構成・状態・ログと、Cloud Storage の object の読み取り。秘密の値は読めず、変更は一切できない |
-| `hc-remote-runner` | `~/.config/hc-remote/gcloud`（鍵は `~/.config/hc-remote/gcp-key.json`） | `hc-remote-*` の VM・disk の操作。IAM 条件 + quota + budget で上限を固定する（[hc-remote-gcp.md](hc-remote-gcp.md)） |
-| `dev-deployer` | `~/.config/dev-deployer/gcloud`（`CLOUDSDK_CONFIG` で deploy のときだけ使う。鍵は `~/.config/dev-deployer/gcp-deployer-key.json`） | mlbot-dev の `cloudrun.sh` の deploy と運転の操作（Cloud Run のジョブ、Scheduler、ビルド、設定ファイル 1 つ、Artifact Registry のリポジトリ `mlbot` の読み取り）。IAM の変更・SA の鍵・Secret の値・API の有効化は無い（[deploy.md](deploy.md) の「`dev-deployer` の権限」と「上限」） |
+| `dev-infra-viewer` | dev の既定の gcloud（`~/.config/gcloud`）。token は `/run/gcp-sa-token/dev-infra-viewer/token`、鍵は root の `/etc/gcp-sa-token/keys/`（[gcp-sa-token.md](gcp-sa-token.md)） | 構成・状態・ログと、Cloud Storage の object の読み取り。秘密の値は読めず、変更は一切できない |
+| `hc-remote-runner` | `~/.config/hc-remote/gcloud`（今の dev には鍵も設定も無い。置き直すときは token の形。[gcp-sa-token.md](gcp-sa-token.md) の「鍵の作り直し・無効化」） | `hc-remote-*` の VM・disk の操作。IAM 条件 + quota + budget で上限を固定する（[hc-remote-gcp.md](hc-remote-gcp.md)） |
+| `dev-deployer` | `~/.config/dev-deployer/gcloud`（`CLOUDSDK_CONFIG` で deploy のときだけ使う。token は `/run/gcp-sa-token/dev-deployer/token`、鍵は root の `/etc/gcp-sa-token/keys/`） | mlbot-dev の `cloudrun.sh` の deploy と運転の操作（Cloud Run のジョブ、Scheduler、ビルド、設定ファイル 1 つ、Artifact Registry のリポジトリ `mlbot` の読み取り）。IAM の変更・SA の鍵・Secret の値・API の有効化は無い（[deploy.md](deploy.md) の「`dev-deployer` の権限」と「上限」） |
 | ユーザー本人 | admin（`Ubuntu-24.04`）だけ | IAM、SA の鍵、firewall、quota、課金、秘密の値、SA の作成と API の有効化（[infra-approval.md](infra-approval.md)） |
 
 ### 本番の deploy と infra の変更（Issue #71、D-20261130-0139）
@@ -67,29 +69,35 @@ admin で `--apply` するスクリプトは dev のエージェントが書い�
 | 案 | 採らない理由 |
 | --- | --- |
 | ユーザー本人の資格情報を dev に置く | 被害の上限がなくなる（project の所有者の権限、課金、秘密の値） |
-| 鍵のファイルは読ませず、CLI だけ使わせる | dev では成り立たない。hc のエージェントは sandbox なしで同じユーザーとして動くので、CLI が読めるファイルは読める。隠せたとしても、エージェントは CLI を通してその権限をすべて使える |
+| 鍵のファイルは読ませず、CLI だけ使わせる | dev では成り立たない。hc のエージェントは sandbox なしで同じユーザーとして動くので、CLI が読めるファイルは読める。隠せたとしても、エージェントは CLI を通してその権限をすべて使える。（鍵を読むのを dev の root にし、作業ユーザーには token だけを渡す形は採った。権限をすべて使えることは変わらない。[gcp-sa-token.md](gcp-sa-token.md) の「「採らない案」の 2 行との違い」） |
 | admin に常駐の中継サービスを置く | admin を起動し続けるためメモリを食う。dev から届く localhost のサービスに独自の認可が要り、作るものが大きい。「中継」は、ユーザーが admin で `--apply` することで足りる |
-| admin が短命のトークン（1 時間）を作って dev に渡す | 1 時間ごとに admin の起動と手作業が要る。組織がないので有効時間も延ばせない |
+| admin が短命のトークン（1 時間）を作って dev に渡す | 1 時間ごとに admin の起動と手作業が要る。組織がないので有効時間も延ばせない。（admin ではなく dev の root が自動で作る形は採った。有効時間が 1 時間なのは変わらない。[gcp-sa-token.md](gcp-sa-token.md)） |
+| SA のなりすまし（impersonation）で token を作る | IAM の付与（Token Creator）と IAM Service Account Credentials API の有効化が要る。SA は自分の鍵で自分の token を作れるので要らない（Issue #107） |
+| token を作り直す sudo の規則を作業ユーザーに与える | 作業ユーザーから root で動くものを増やす。`verify-dev-boundary.sh` の「パスワードなしの sudo」の確かめとも混ざる。作業ユーザーは socket に繋ぐだけにし、root の側は送られた中身を読まない（Issue #107） |
 | `hc-remote-runner` に読み取りを足して兼用する | 用途の違う権限が 1 つの鍵に混ざり、鍵の無効化も監査も分けられなくなる |
 | `roles/viewer` を付ける | 全サービスの読み取りが入り、サービスが増えるたびに勝手に広がるので、上限を固定できない |
 | 開発用の project に閉じた SA に、広い書き込みを持たせる | 開発用の project は作らない。必要になったら別の Issue で決める（2026-11-29 のユーザーの決定、D-20261129-0124） |
 | 本番の infra の変更: infra の権限（IAM の変更を含む）の鍵を dev に置き、chat の OK・hook・監督役の手順で止める | 決まりをすり抜けたときの上限が project の全権になる。hook は歯止めで、防御線ではない。SA・IAM・API の変更はまれなので admin のまま |
 | 承認つきの仕組み（Cloud Build の `infra-apply` の Approve、tag のトリガーの deploy。PR #72） | ユーザーの決定 D-20261130-0139（承認の機能は要らない。chat の OK で merge して deploy してよい）。[infra-approval.md](infra-approval.md) の「採らない案」 |
 
-## dev にある資格情報の棚卸し（2026-11-29）
+## dev にある資格情報の棚卸し（2026-12-12）
+
+Issue #107 の root の作業（[gcp-sa-token.md](gcp-sa-token.md) の「ユーザーの手順」）の後の形です。作業の前は、`dev-infra-viewer`・`dev-deployer` の鍵が作業ユーザーの場所（`~/.config/dev-infra/gcp-viewer-key.json`・`~/.config/dev-deployer/gcp-deployer-key.json` と、gcloud の `legacy_credentials`・`credentials.db`）にあります。
 
 | 資格情報 | 置き場所（dev） | 扱い | 被害の上限 | 無効化 |
 | --- | --- | --- | --- | --- |
-| GCP `dev-infra-viewer` | `~/.config/dev-infra/gcp-viewer-key.json`、既定の `~/.config/gcloud` | 権限を絞った SA | 下の「読み取り専用 SA のロール」の読み取りだけ（Cloud Storage の全バケットの object を含む）。秘密の値・データアクセスの監査ログは読めない | 下の「鍵の作り直し・無効化」 |
-| GCP `hc-remote-runner` | `~/.config/hc-remote/gcp-key.json`、`~/.config/hc-remote/gcloud` | 権限を絞った SA | `hc-remote-*` の VM・disk だけ、quota・budget（[hc-remote-gcp.md](hc-remote-gcp.md) の「被害の上限」） | [hc-remote-gcp.md](hc-remote-gcp.md) の「鍵の作り直し・無効化」 |
-| GCP `dev-deployer` | `~/.config/dev-deployer/gcp-deployer-key.json`、`~/.config/dev-deployer/gcloud` | 権限を絞った SA（ユーザーが受け入れた上限。D-20261130-0139） | [deploy.md](deploy.md) の「上限」 | [deploy.md](deploy.md) の「止め方・鍵」 |
-| GCP のユーザー本人 | 置かない（admin だけ） | 置かない | — | `verify-dev-boundary.sh` が見つけたら NG |
+| GCP `dev-infra-viewer` | token: `/run/gcp-sa-token/dev-infra-viewer/token`（既定の `~/.config/gcloud` が指す）。鍵: root だけが読める `/etc/gcp-sa-token/keys/` | 権限を絞った SA、作業ユーザーには 1 時間の token | 下の「読み取り専用 SA のロール」の読み取りだけ（Cloud Storage の全バケットの object を含む）。秘密の値・データアクセスの監査ログは読めない | [gcp-sa-token.md](gcp-sa-token.md) の「鍵の作り直し・無効化」 |
+| GCP `dev-deployer` | token: `/run/gcp-sa-token/dev-deployer/token`（`~/.config/dev-deployer/gcloud` が指す）。鍵: root の `/etc/gcp-sa-token/keys/` | 権限を絞った SA（ユーザーが受け入れた上限。D-20261130-0139）、作業ユーザーには 1 時間の token | [deploy.md](deploy.md) の「上限」 | [deploy.md](deploy.md) の「止め方・鍵」 |
+| GCP `hc-remote-runner` | 今の dev には無い（`~/.config/hc-remote/` は `config.toml` だけ）。置き直すときは token の形 | 権限を絞った SA | `hc-remote-*` の VM・disk だけ、quota・budget（[hc-remote-gcp.md](hc-remote-gcp.md) の「被害の上限」） | [hc-remote-gcp.md](hc-remote-gcp.md) の「鍵の作り直し・無効化」 |
+| GCP `mlbot-colab` | `~/.config/mlbot/colab-sa.json`、既定の `~/.config/gcloud` の中（設定 `mlbot-colab`） | 鍵のまま（Colab の runtime に渡して長い job で使うので token にできない。[gcp-sa-token.md](gcp-sa-token.md) の「鍵のまま残すもの」）。扱いはユーザーが決める | バケット `mlbot-data-first-impression-490413` の全体の読み書き（`roles/storage.objectUser`。mlbot-dev の `deploy/colab/setup.sh`） | admin で `gcloud iam service-accounts keys disable`・`delete`（mlbot-dev の `docs/remote_compute.md`） |
+| GCP `gsc-mcp` の SA | `~/.config/gsc-mcp/search-console-sa.json`（2026-07、project は `first-impression-490413`） | 鍵のまま（MCP サーバーが鍵のファイルを直接読む。[gcp-sa-token.md](gcp-sa-token.md) の「鍵のまま残すもの」）。扱いはユーザーが決める | 未確認（project の IAM と Search Console での権限） | admin で `gcloud iam service-accounts keys disable`・`delete` |
+| GCP のユーザー本人 | ある: `~/.config/gcloud/application_default_credentials.json`（`type=authorized_user`。Colab CLI のために 2026-12-06 に作った。scope に `cloud-platform` を含む） | 決まり（置かない）とぶつかっている。案は Issue #107 のコメント | ユーザー本人の権限（project の所有者） | `verify-dev-boundary.sh` が NG を出す。どうするかは Issue #107 のコメントの案 |
 | GitHub（`gh` のトークン） | `~/.config/gh` | 受け入れたリスク（#26。スコープは限定していない） | トークンのスコープ（ユーザーのリポジトリへの書き込みを含む） | GitHub の Settings の「Applications」→「Authorized OAuth Apps」で GitHub CLI を取り消し、dev で `gh auth logout` |
 | Modal のトークン | `~/.modal.toml` | 受け入れたリスク（ワークスペース全体で、資源を絞れない） | Modal のワークスペースの使用額（無料枠と hc-remote の記録上の予算。[hc-remote.md](hc-remote.md)）。Modal の Secret を関数に渡して読める | Modal の Settings の「API Tokens」で取り消す |
 | Claude の認証 | `~/.claude` | 受け入れたリスク（エージェントそのものの認証） | アカウントの使用量 | claude.ai の設定でセッションを取り消し、dev で `/login` し直す |
-| AWS | なし（`~/.aws` に資格情報はない） | 置かない | — | — |
+| AWS | `~/.aws/config`（`[default]` の `login_session`）と、`aws login` の cache（`~/.aws/login/cache/`、`~/.aws/cli/cache/`。2026-12-06） | 決めていない（この表の前の版は「なし」だった）。案は Issue #107 のコメント | `aws login` したユーザーの権限 | どうするかは Issue #107 のコメントの案 |
 
-#63 で足したのは GCP の `dev-infra-viewer` だけで、GitHub・Modal・Claude・AWS の資格情報やスコープは変えていません。
+#63 で足したのは GCP の `dev-infra-viewer` だけで、GitHub・Modal・Claude・AWS の資格情報やスコープは変えていません。#107 は GCP の `dev-infra-viewer`・`dev-deployer` を token の形にし、ユーザー本人の ADC と AWS は変えていません。
 
 ## 読み取り専用 SA のロール
 
@@ -187,19 +195,21 @@ bash ~/dotfiles/wsl/admin/setup-dev-infra-viewer-gcp.sh
 bash ~/dotfiles/wsl/admin/setup-dev-infra-viewer-gcp.sh --apply
 ```
 
-### 3. 鍵を dev に渡す（Windows の PowerShell、1 行。最後に admin を止める）
+### 3. 鍵を dev の root に渡す（Windows の PowerShell、1 行。最後に admin を止める）
+
+Issue #107 から、鍵は作業ユーザーの場所ではなく dev の root に渡します（先に [gcp-sa-token.md](gcp-sa-token.md) の「ユーザーの手順」の 1 で仕組みを入れておく）。
 
 ```powershell
-wsl -d Ubuntu-24.04 -- sh -c 'cat ~/.config/dev-infra/gcp-viewer-key.json' | wsl -d dev -- sh -c 'umask 077; mkdir -p ~/.config/dev-infra; cat > ~/.config/dev-infra/gcp-viewer-key.json'; wsl --terminate Ubuntu-24.04
+wsl -d Ubuntu-24.04 -- sh -c 'cat ~/.config/dev-infra/gcp-viewer-key.json' | wsl -d dev -u root -- bash /home/issei/dotfiles-main/wsl/dev/setup-gcp-sa-token.sh --install-key dev-infra-viewer --apply; wsl --terminate Ubuntu-24.04
 ```
 
-### 4. dev の既定の gcloud に登録する（dev）
+### 4. dev の既定の gcloud を token に向ける（dev）
 
 dev の `~/.config/gcloud` にユーザー本人の資格情報が残っていないことを先に確かめます（`verify-dev-boundary.sh` の gcloud の行が OK であること。残っていれば [hc-remote-gcp.md](hc-remote-gcp.md) の「dev の `~/.config/gcloud` からユーザー本人の資格情報を消す」）。
 
 ```bash
 bash /home/issei/dotfiles-main/wsl/dev/verify-dev-boundary.sh
-gcloud auth activate-service-account --key-file ~/.config/dev-infra/gcp-viewer-key.json
+gcloud config set auth/access_token_file /run/gcp-sa-token/dev-infra-viewer/token
 gcloud config set project first-impression-490413
 gcloud config set core/disable_usage_reporting true
 bash /home/issei/dotfiles-main/wsl/dev/verify-dev-boundary.sh
@@ -238,21 +248,11 @@ gcloud policy-intelligence troubleshoot-policy iam //cloudresourcemanager.google
 
 ## 鍵の作り直し・無効化
 
-組織に属さない project なので、SA の鍵の有効期限は強制できません。`verify-dev-boundary.sh` は、dev の `~/.config/dev-infra/gcp-viewer-key.json` と `~/.config/hc-remote/gcp-key.json` が 90 日より古いと `WARN` を出します（NG ではなく、終了コードも変わらない。D-20261129-0124-4）。日数はファイルの更新時刻（admin から渡した日）で数え、環境変数 `DEV_KEY_MAX_AGE_DAYS` で変えられます。
+組織に属さない project なので、SA の鍵の有効期限は強制できません。`verify-dev-boundary.sh` は、dev の root の鍵の日付（`/run/gcp-sa-token/<名前>/key_mtime`）と、鍵のまま残す鍵（[gcp-sa-token.md](gcp-sa-token.md) の「鍵のまま残すもの」）が 90 日より古いと `WARN` を出します（NG ではなく、終了コードも変わらない。D-20261129-0124-4）。日数は鍵のファイルの更新時刻（admin から渡した日）で数え、環境変数 `DEV_KEY_MAX_AGE_DAYS` で変えられます。
 
-### 作り直す（読み取り専用 SA。admin で新しい鍵を作り、古い鍵を消す）
+### 作り直す（admin で新しい鍵を作って dev の root に渡し、古い鍵を消す）
 
-admin で上から実行します。
-
-```bash
-mv ~/.config/dev-infra/gcp-viewer-key.json ~/.config/dev-infra/gcp-viewer-key.old.json
-bash ~/dotfiles/wsl/admin/setup-dev-infra-viewer-gcp.sh --apply
-gcloud iam service-accounts keys delete "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["private_key_id"])' ~/.config/dev-infra/gcp-viewer-key.old.json)" --iam-account=dev-infra-viewer@first-impression-490413.iam.gserviceaccount.com --quiet
-rm ~/.config/dev-infra/gcp-viewer-key.old.json
-gcloud iam service-accounts keys list --iam-account=dev-infra-viewer@first-impression-490413.iam.gserviceaccount.com --managed-by=user
-```
-
-最後の行で、ユーザーが作った鍵が 1 つだけになっていることを確かめます。そのあと「dev の読み取り専用 SA を用意する」の 3（PowerShell で鍵を渡し、admin を止める）と 4（dev で `activate-service-account`）をやり直します。hc-remote の鍵は [hc-remote-gcp.md](hc-remote-gcp.md) の「鍵の作り直し・無効化」です。
+[gcp-sa-token.md](gcp-sa-token.md) の「ユーザーの手順」の 3 です（`dev-deployer` の例と、`dev-infra-viewer` への読み替え）。新しい鍵は作業ユーザーの場所を通さず、`setup-gcp-sa-token.sh --install-key` で dev の root に渡します。hc-remote の鍵は [hc-remote-gcp.md](hc-remote-gcp.md) の「鍵の作り直し・無効化」です。
 
 ### すぐ止める（漏れたと思われるとき、admin）
 
@@ -260,7 +260,7 @@ gcloud iam service-accounts keys list --iam-account=dev-infra-viewer@first-impre
 gcloud iam service-accounts keys disable "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["private_key_id"])' ~/.config/dev-infra/gcp-viewer-key.json)" --iam-account=dev-infra-viewer@first-impression-490413.iam.gserviceaccount.com
 ```
 
-`gcloud iam service-accounts keys enable` で戻せます。戻さないなら、上の「作り直す」を行います。
+`gcloud iam service-accounts keys enable` で戻せます。戻さないなら、上の「作り直す」を行います。無効にした後、dev の root は新しい token を作れなくなりますが、作り済みの token は最大 1 時間使える場合があるものとして扱います（[gcp-sa-token.md](gcp-sa-token.md) の「鍵の作り直し・無効化」）。
 
 ### 読み取り専用 SA を全部消す（admin）
 

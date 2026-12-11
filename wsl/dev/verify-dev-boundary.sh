@@ -93,72 +93,196 @@ else
   ng "$HOME/.claude/settings.json に skipDangerousModePermissionPrompt: true がない（hc の起動が確認ダイアログで止まる）"
 fi
 
-# GCP: dev にはユーザー本人の gcloud の資格情報を置かない。gcloud の設定ごとに、あってよい service account を
-# 1 つに決める（docs/infra-credentials.md）。既定の ~/.config/gcloud は読み取り専用の dev-infra-viewer だけ、
-# hc-remote の専用の設定（CLOUDSDK_CONFIG=~/.config/hc-remote/gcloud）は hc-remote-runner だけ、
-# deploy の専用の設定（CLOUDSDK_CONFIG=~/.config/dev-deployer/gcloud）は dev-deployer だけ（docs/deploy.md）。
-gcp_project="${DEV_GCP_PROJECT:-first-impression-490413}"
-gcloud_allowed() {  # gcloud_allowed <gcloud の設定ディレクトリ>: あってよい SA のメールアドレス
-  case "$1" in
-    "$HOME/.config/gcloud") printf 'dev-infra-viewer@%s.iam.gserviceaccount.com' "$gcp_project" ;;
-    "$HOME/.config/hc-remote/gcloud") printf 'hc-remote-runner@%s.iam.gserviceaccount.com' "$gcp_project" ;;
-    "$HOME/.config/dev-deployer/gcloud") printf 'dev-deployer@%s.iam.gserviceaccount.com' "$gcp_project" ;;
-  esac
-}
-for gcloud_dir in "$HOME/.config/gcloud" "$HOME/.config/hc-remote/gcloud" "$HOME/.config/dev-deployer/gcloud"; do
-  [[ -d "$gcloud_dir" ]] || continue
-  allowed_sa="$(gcloud_allowed "$gcloud_dir")"
-  user_accounts="$(python3 - "$gcloud_dir" "$allowed_sa" <<'PY' 2>&1
-import json, os, sqlite3, sys
+# GCP（Issue #107、docs/gcp-sa-token.md）: dev の作業ユーザーが読める GCP の資格情報は、root が SA の鍵から作る
+# 1 時間の token（/run/gcp-sa-token/<名前>/token）だけにする。SA の鍵は root だけが読める /etc/gcp-sa-token/keys に置く。
+# - 作業ユーザーが読める SA の鍵（~/.config の下の鍵のファイル、gcloud の credentials.db・legacy_credentials）があれば NG。
+#   例外は、token に換えられない理由を docs に書いた鍵（mlbot-colab・gsc-mcp）だけで、WARN にする。
+# - ユーザー本人の資格情報（service account 以外）があれば NG（docs/infra-credentials.md）。
+# - gcloud の設定ごとに使う token を決める: 既定の ~/.config/gcloud は dev-infra-viewer、deploy の専用の設定は dev-deployer、
+#   hc-remote の専用の設定は hc-remote-runner。token を指していなければ WARN。
+# - token のファイルがほかのユーザーに読める、root の鍵の置き場所が作業ユーザーに読める、のどちらも NG。
+# 1 行ごとに「OK|NG|WARN 説明」を出す。
+gcp_lines="$(python3 - "$HOME" "${GCP_SA_TOKEN_DIR:-/run/gcp-sa-token}" "${GCP_SA_TOKEN_KEYS_DIR:-/etc/gcp-sa-token/keys}" \
+  "${DEV_KEY_MAX_AGE_DAYS:-90}" <<'PY' 2>&1
+import configparser, json, os, sqlite3, stat, sys, time
 
-root, allowed = sys.argv[1], sys.argv[2]
-found = set()
-for name in ("credentials.db", "access_tokens.db"):
-    path = os.path.join(root, name)
-    if not os.path.exists(path):
-        continue
+home, token_root, keys_dir, max_age = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+max_age = int(max_age) if max_age.isdigit() else 90
+config = os.path.join(home, ".config")
+doc = "docs/gcp-sa-token.md"
+# token を使う gcloud の設定と、その token の名前
+token_configs = {
+    os.path.join(config, "gcloud"): "dev-infra-viewer",
+    os.path.join(config, "dev-deployer", "gcloud"): "dev-deployer",
+    os.path.join(config, "hc-remote", "gcloud"): "hc-remote-runner",
+}
+# 鍵のまま残す鍵（token に換えられない理由は docs/gcp-sa-token.md の「鍵のまま残すもの」）
+kept_key_files = {
+    os.path.join(config, "mlbot", "colab-sa.json"): "mlbot-colab（Colab の runtime に渡して長い job で使う）",
+    os.path.join(config, "gsc-mcp", "search-console-sa.json"): "gsc-mcp（MCP サーバーが鍵のファイルを直接読む）",
+}
+kept_in_gcloud = {(os.path.join(config, "gcloud"), "mlbot-colab")}
+
+
+def out(level, text):
+    print(f"{level}\t{text}")
+
+
+def local(account):
+    return account.split("@", 1)[0]
+
+
+def is_sa(account):
+    return account.endswith(".gserviceaccount.com")
+
+
+def accounts(path, table):
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     try:
-        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-        table = "credentials" if name == "credentials.db" else "access_tokens"
         # access_tokens.db にはアカウント以外（ADC のキャッシュのハッシュ）も入るので、メールアドレスの形だけを見る
-        found.update(row[0] for row in db.execute(f"SELECT account_id FROM {table}") if "@" in row[0])
-    except sqlite3.Error as error:
-        found.add(f"{name} を読めない（{error}）")
-legacy = os.path.join(root, "legacy_credentials")
-if os.path.isdir(legacy):
-    found.update(os.listdir(legacy))
-adc = os.path.join(root, "application_default_credentials.json")
-if os.path.exists(adc):
+        return {row[0] for row in db.execute(f"SELECT account_id FROM {table}") if "@" in row[0]}
+    finally:
+        db.close()
+
+
+def token_file_of(root):
+    """その設定ディレクトリの有効な configuration の auth/access_token_file（なければ空）。"""
+    name = "default"
     try:
-        kind = json.load(open(adc)).get("type")
-    except (OSError, ValueError):
-        kind = "unreadable"
-    if kind != "service_account":
-        found.add(f"application_default_credentials.json（type={kind}）")
-    else:
+        with open(os.path.join(root, "active_config")) as handle:
+            name = handle.read().strip() or "default"
+    except OSError:
+        pass
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read(os.path.join(root, "configurations", f"config_{name}"))
+    except configparser.Error:
+        return ""
+    return parser.get("auth", "access_token_file", fallback="").strip()
+
+
+any_gcloud = False
+for root, token_name in token_configs.items():
+    if not os.path.isdir(root):
+        continue
+    any_gcloud = True
+    users, keys, kept = set(), set(), set()
+    for name, table in (("credentials.db", "credentials"), ("access_tokens.db", "access_tokens")):
+        path = os.path.join(root, name)
+        if not os.path.exists(path):
+            continue
         try:
-            found.add(json.load(open(adc)).get("client_email") or "application_default_credentials.json（client_email なし）")
+            found = accounts(path, table)
+        except sqlite3.Error as error:
+            users.add(f"{name} を読めない（{error}）")
+            continue
+        users.update(a for a in found if not is_sa(a))
+        if name == "credentials.db":  # access_tokens.db の SA は 1 時間で切れる token の写しなので見ない
+            keys.update(a for a in found if is_sa(a))
+    legacy = os.path.join(root, "legacy_credentials")
+    if os.path.isdir(legacy):
+        for entry in os.listdir(legacy):
+            (keys if is_sa(entry) else users).add(entry)
+    adc = os.path.join(root, "application_default_credentials.json")
+    if os.path.exists(adc):
+        try:
+            data = json.load(open(adc))
+            kind = data.get("type") if isinstance(data, dict) else "unknown"
         except (OSError, ValueError):
-            found.add("application_default_credentials.json（読めない）")
-users = sorted(a for a in found if not a.endswith(".gserviceaccount.com"))
-others = sorted(a for a in found if a.endswith(".gserviceaccount.com") and a != allowed)
-# 1 行目: ユーザー本人の資格情報、2 行目: 決めた SA 以外の SA
-print(" ".join(users))
-print(" ".join(others))
+            kind = "unreadable"
+        if kind == "service_account":
+            keys.add("application_default_credentials.json")
+        else:
+            users.add(f"application_default_credentials.json（type={kind}）")
+    for account in sorted(keys):
+        if (root, local(account)) in kept_in_gcloud:
+            kept.add(account)
+    keys -= kept
+    if users:
+        out("NG", f"gcloud の資格情報にユーザー本人のもの（service account 以外）がある: {root}: {' '.join(sorted(users))}")
+    if keys:
+        out("NG", f"gcloud の中に SA の鍵がある（作業ユーザーが読める）: {root}: {' '.join(sorted(local(k) for k in keys))}。{doc} の手順で root の側へ移す")
+    for account in sorted(kept):
+        out("WARN", f"gcloud の中に鍵のまま残している SA がある: {root}: {local(account)}（理由は {doc} の「鍵のまま残すもの」）")
+    if not users and not keys:
+        out("OK", f"gcloud の中に SA の鍵もユーザー本人の資格情報もない: {root}")
+    expected = os.path.join(token_root, token_name, "token")
+    actual = token_file_of(root)
+    if actual == expected:
+        out("OK", f"gcloud の設定は token を使う: {root} → {expected}")
+    else:
+        out("WARN", f"gcloud の設定が token（{expected}）を指していない: {root}（auth/access_token_file = {actual or '未設定'}）")
+if not any_gcloud:
+    out("OK", "gcloud の設定がない（~/.config/gcloud・~/.config/dev-deployer/gcloud・~/.config/hc-remote/gcloud）")
+
+# ~/.config の下の、作業ユーザーが読める SA の鍵のファイル
+for directory, _, files in os.walk(config):
+    for name in files:
+        path = os.path.join(directory, name)
+        if not name.endswith(".json") or os.path.islink(path):
+            continue
+        try:
+            if os.path.getsize(path) > 1024 * 1024:
+                continue
+            with open(path) as handle:
+                data = json.load(handle)
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue
+        if not (isinstance(data, dict) and data.get("type") == "service_account" and data.get("private_key")):
+            continue
+        if name == "application_default_credentials.json" and directory in token_configs:
+            continue  # 上の gcloud の確認で数えた
+        if path in kept_key_files:
+            age = int((time.time() - os.stat(path).st_mtime) // 86400)
+            out("WARN", f"鍵のまま残している SA の鍵: {path}: {kept_key_files[path]}。{age} 日前のもの（理由と作り直しは {doc}）")
+        elif os.path.basename(directory) == "legacy_credentials" or os.path.basename(os.path.dirname(directory)) == "legacy_credentials":
+            continue  # gcloud の中の鍵は上で数えた
+        else:
+            out("NG", f"作業ユーザーが読める SA の鍵のファイルがある: {path}。{doc} の手順で root の側へ移す")
+
+# root の鍵の置き場所と token
+if os.path.isdir(keys_dir) or os.path.exists(os.path.dirname(keys_dir)):
+    readable = os.access(keys_dir, os.R_OK) or os.access(keys_dir, os.X_OK)
+    if readable:
+        out("NG", f"root の鍵の置き場所が作業ユーザーから読める: {keys_dir}")
+    else:
+        out("OK", f"root の鍵の置き場所は作業ユーザーから読めない: {keys_dir}")
+else:
+    out("WARN", f"SA の鍵から token を作る仕組みが入っていない（{keys_dir} がない）。{doc}")
+if os.path.isdir(token_root):
+    for name in sorted(os.listdir(token_root)):
+        target = os.path.join(token_root, name)
+        token = os.path.join(target, "token")
+        if not os.path.isfile(token):
+            continue
+        if stat.S_IMODE(os.stat(token).st_mode) & 0o007:
+            out("NG", f"token がほかのユーザーにも読める: {token}")
+        try:
+            left = int(open(os.path.join(target, "expiry")).read().strip()) - int(time.time())
+        except (OSError, ValueError):
+            left = -1
+        if left > 0:
+            out("OK", f"token {name} の残りは {left} 秒")
+        else:
+            out("WARN", f"token {name} の期限が切れている（次の gcloud で作り直す。続くなら journalctl -u 'gcp-sa-token-refresh*'）")
+        try:
+            age = int((time.time() - int(open(os.path.join(target, "key_mtime")).read().strip())) // 86400)
+        except (OSError, ValueError):
+            continue
+        if age > max_age:
+            out("WARN", f"SA の鍵 {name} が {age} 日前のもの（{max_age} 日より古い）。{doc} の「鍵の作り直し」で作り直す")
+        else:
+            out("OK", f"SA の鍵 {name} は {age} 日前のもの（{max_age} 日以内）")
 PY
 )"
-  other_accounts="$(sed -n 2p <<<"$user_accounts")"
-  user_accounts="$(sed -n 1p <<<"$user_accounts")"
-  if [[ -n "$user_accounts" ]]; then
-    ng "gcloud の資格情報にユーザー本人のもの（service account 以外）がある: ${gcloud_dir}: ${user_accounts}"
-  elif [[ -n "$other_accounts" ]]; then
-    ng "gcloud の資格情報に決めた SA（${allowed_sa}）以外の service account がある: ${gcloud_dir}: ${other_accounts}"
-  else
-    ok "gcloud の資格情報は決めた SA（${allowed_sa}）だけか、ない: ${gcloud_dir}"
-  fi
-done
-[[ -d "$HOME/.config/gcloud" || -d "$HOME/.config/hc-remote/gcloud" || -d "$HOME/.config/dev-deployer/gcloud" ]] \
-  || ok 'gcloud の資格情報がない（~/.config/gcloud・~/.config/hc-remote/gcloud・~/.config/dev-deployer/gcloud）'
+while IFS=$'\t' read -r level text; do
+  case "$level" in
+    OK) ok "$text" ;;
+    NG) ng "$text" ;;
+    WARN) printf 'WARN  %s\n' "$text" ;;
+    *) [[ -z "$level$text" ]] || ng "GCP の確認が失敗した: $level $text" ;;
+  esac
+done <<<"$gcp_lines"
 
 # 採らなかった承認つきの仕組みの SA（prod-infra・infra-planner・prod-deployer-*。docs/infra-approval.md の「採らない案」）。
 # GCP には無いが、作られても資格情報を dev に置かない。
@@ -205,24 +329,8 @@ else
   ok '本番の SA（prod-infra・infra-planner・prod-deployer-*）の資格情報が ~/.config の下にない'
 fi
 
-# SA の鍵は組織のポリシーで有効期限を強制できないので、古い鍵を警告する（NG にはしない。終了コードは変えない）。
-# 日数はファイルの更新時刻（admin から渡した日）で数える。作り直しの手順は docs/infra-credentials.md。
-key_max_age_days="${DEV_KEY_MAX_AGE_DAYS:-90}"
-if [[ ! "$key_max_age_days" =~ ^[0-9]+$ ]]; then
-  printf 'WARN  DEV_KEY_MAX_AGE_DAYS が整数ではないので 90 日で確かめる: %s\n' "$key_max_age_days"
-  key_max_age_days=90
-fi
-for key_path in "$HOME/.config/dev-infra/gcp-viewer-key.json" "$HOME/.config/hc-remote/gcp-key.json" \
-  "$HOME/.config/dev-deployer/gcp-deployer-key.json"; do
-  [[ -f "$key_path" ]] || continue
-  key_age_days=$((($(date +%s) - $(stat -c %Y "$key_path")) / 86400))
-  if ((key_age_days > key_max_age_days)); then
-    printf 'WARN  SA の鍵が %s 日前のもの（%s 日より古い）: %s。docs/infra-credentials.md の「鍵の作り直し」で作り直す\n' \
-      "$key_age_days" "$key_max_age_days" "$key_path"
-  else
-    ok "SA の鍵は ${key_age_days} 日前のもの（${key_max_age_days} 日以内）: ${key_path}"
-  fi
-done
+# SA の鍵の古さ（組織のポリシーで有効期限を強制できないので WARN を出す。NG にはしない）は、上の GCP の確認が
+# root の鍵（token の置き場所の key_mtime）と、鍵のまま残す鍵について出す（環境変数 DEV_KEY_MAX_AGE_DAYS、既定 90 日）。
 
 if ((failures)); then
   printf '\n%d 件の NG があります。docs/wsl-dev-distro.md を確認してください。\n' "$failures"

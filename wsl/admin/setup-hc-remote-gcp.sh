@@ -484,8 +484,8 @@ fi
 
 section "このあと"
 if ((apply)); then
-  info "1. 鍵を dev に渡す（Windows の PowerShell、1 行）:"
-  info "   wsl -d Ubuntu-24.04 -- sh -c 'cat ~/.config/hc-remote/gcp-key.json' | wsl -d dev -- sh -c 'umask 077; mkdir -p ~/.config/hc-remote; cat > ~/.config/hc-remote/gcp-key.json'; wsl --terminate Ubuntu-24.04"
+  info "1. 鍵を dev の root に渡す（Windows の PowerShell、1 行。docs/gcp-sa-token.md）:"
+  info "   wsl -d Ubuntu-24.04 -- sh -c 'cat ~/.config/hc-remote/gcp-key.json' | wsl -d dev -u root -- bash /home/issei/dotfiles-main/wsl/dev/setup-gcp-sa-token.sh --install-key hc-remote-runner --apply; wsl --terminate Ubuntu-24.04"
   info "2. dev で専用の gcloud 設定を作り、疎通を確かめる: docs/hc-remote-gcp.md の「dev で使う」"
   info "3. 実行時に admin は要らない。admin の作業が終わったら PowerShell で wsl --terminate Ubuntu-24.04"
 else

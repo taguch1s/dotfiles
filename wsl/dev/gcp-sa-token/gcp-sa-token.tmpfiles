@@ -1,0 +1,3 @@
+# dev: token の置き場所。起動のたびに空で作る（tmpfs）。root が書き、作業ユーザー（group issei）が読む。
+# /etc/tmpfiles.d/gcp-sa-token.conf に置く。dotfiles Issue #107、docs/gcp-sa-token.md。
+d /run/gcp-sa-token 0750 root issei -

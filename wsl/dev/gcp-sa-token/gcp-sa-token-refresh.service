@@ -1,0 +1,15 @@
+# dev: SA の鍵（/etc/gcp-sa-token/keys、root だけが読める）から 1 時間の access token を作り、
+# /run/gcp-sa-token/<名前>/token に置く。gcp-sa-token-refresh.timer が起動する（dotfiles Issue #107、docs/gcp-sa-token.md）。
+# wsl/dev/setup-gcp-sa-token.sh が /etc/systemd/system に置く。
+[Unit]
+Description=dev: SA の鍵から 1 時間の GCP access token を作る（dotfiles docs/gcp-sa-token.md）
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/gcp-sa-token-refresh
+TimeoutStartSec=120
+ProtectSystem=strict
+ReadWritePaths=/run/gcp-sa-token
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
