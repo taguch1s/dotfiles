@@ -75,8 +75,10 @@
 !/.local/bin/hc-remote
 !/.local/bin/agent-handoff-dir
 !/.local/bin/gcloud
+!/.local/bin/colab
 !/.local/libexec/
 !/.local/libexec/agent-browser-guard.ps1
+!/.local/libexec/colab-token.py
 !/.codex/
 !/.codex/AGENTS.md
 !/.codex/config.toml

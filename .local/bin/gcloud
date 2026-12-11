@@ -54,10 +54,18 @@ configuration=""
 own_credential=""      # 呼び出し元が渡した自分の資格情報（あれば token を渡さない）
 command_group=""       # 最初のコマンドの語（config・version など）
 command_sub=""         # 2 つ目のコマンドの語
+command_words=()       # コマンドの語（フラグとその値を除く）
+other_flag=""          # --quiet・--verbosity 以外のフラグ（ADC の token を答えるかの判断に使う）
 uses_adc=""            # 引数に auth application-default が続いて並ぶ
+adc_token="${GCP_SA_TOKEN_ADC_NAME:-colab-user}"  # ユーザー本人の Google のログイン（Colab）の token の名前（Issue #110）
 args=("$@")
 for ((i = 0; i < ${#args[@]}; i++)); do
   [[ "${args[i]}" != auth || "${args[i + 1]:-}" != application-default ]] || uses_adc=1
+  case "${args[i]}" in
+    --quiet|-q|--verbosity=*) ;;
+    --verbosity) i=$((i + 1)); continue ;;
+    -*) other_flag=1 ;;
+  esac
   case "${args[i]}" in
     --) break ;;  # これより後は gcloud ではなく、ssh などに渡す引数
     --flags-file|--flags-file=*) own_credential="${args[i]%%=*}（中の資格情報は読まない）"; [[ "${args[i]}" == *=* ]] || i=$((i + 1)) ;;
@@ -70,7 +78,8 @@ for ((i = 0; i < ${#args[@]}; i++)); do
     --project|--verbosity|--format|--billing-project|--trace-token|--region|--zone|--location)
       i=$((i + 1)) ;;
     -*) ;;
-    *) if [[ -z "$command_group" ]]; then command_group="${args[i]}"; elif [[ -z "$command_sub" ]]; then command_sub="${args[i]}"; fi ;;
+    *) command_words+=("${args[i]}")
+       if [[ -z "$command_group" ]]; then command_group="${args[i]}"; elif [[ -z "$command_sub" ]]; then command_sub="${args[i]}"; fi ;;
   esac
 done
 [[ -n "$token_file" ]] || token_file="${CLOUDSDK_AUTH_ACCESS_TOKEN_FILE:-}"
@@ -88,6 +97,18 @@ fi
 # （mlbot-dev の Colab の runtime を生かす合図）には渡さない
 case "$command_group" in config|version|help|topic|info|components) own_credential="${own_credential:-なし（token を使わないコマンド）}" ;; esac
 [[ -z "$uses_adc" ]] || own_credential="${own_credential:-ADC}"
+
+# ユーザー本人の Google のログイン（ADC のファイル）を root に移した後（Issue #110）は、
+# `auth application-default print-access-token`（mlbot-dev の Colab の runtime を生かす合図）に、
+# root がそのログインから作る 1 時間の token（Colab の範囲だけ）を答える。ADC のファイルがある（入れる前・戻した後）、
+# GOOGLE_APPLICATION_CREDENTIALS がある、--scopes などのフラグがある、ほかの application-default のコマンドは、本物の gcloud に渡す。
+adc_answer=""
+if [[ -n "$uses_adc" && "${command_words[*]}" == "auth application-default print-access-token" && -z "$other_flag" \
+  && -z "${GOOGLE_APPLICATION_CREDENTIALS:-}" && ! -e "$config_dir/application_default_credentials.json" \
+  && -d "$token_root/$adc_token" ]]; then
+  adc_answer=1
+  token_file="$token_root/$adc_token/token"
+fi
 
 if [[ -z "$token_file" && -z "$own_credential" && "$configuration" == default ]] \
   && name="$(token_for_dir "$config_dir")" && [[ -d "$token_root/$name" ]]; then
@@ -156,6 +177,11 @@ if [[ "$token_file" == "$token_root"/*/token ]]; then
       say "token の残りが ${left} 秒のまま動かす（作り直しの結果: $reply）"
     fi
   fi
+fi
+
+if [[ -n "$adc_answer" ]]; then
+  printf '%s\n' "$(<"$token_file")"
+  exit 0
 fi
 
 gcloud_bin="$(real_gcloud)" || { say 'PATH に本物の gcloud がない'; exit 127; }
