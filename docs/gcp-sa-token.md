@@ -216,7 +216,7 @@ root: /etc/gcp-sa-token/keys/colab-user.json（ADC のファイルをそのま�
     `auth application-default print-access-token` に token を答える（mlbot-dev の runtime を生かす合図）
 ```
 
-- Colab CLI（google-colab-cli 0.8.1）には token だけを受け取る口がありません。ADC の探し方（`GOOGLE_APPLICATION_CREDENTIALS`、gcloud の ADC のファイル、GCE の metadata server）は、どれも refresh token なしでは使えません（metadata server の形は、Colab CLI が最初の検証で `compute_engine` の資格情報を捨てるので使えない）。そのため CLI の 1 関数を包みます。google-auth の `Credentials(refresh_handler=…)` は、この用途（外から token を受け取る）のための口です。Colab CLI の版が上がってこの関数が無くなると、包む側が理由を出して終了コード 1 で止まります（別の資格情報で黙って動くことはない）。`uv tool upgrade` で `~/.local/bin/colab` が uv のリンクに戻ると、Colab CLI はログインが見つからずに止まり、`verify-dev-boundary.sh` が `WARN` を出します。`setup-gcp-sa-token.sh --apply` を実行し直すと戻ります。
+- Colab CLI（google-colab-cli 0.8.1）には token だけを受け取る口がありません。ADC の探し方（`GOOGLE_APPLICATION_CREDENTIALS`、gcloud の ADC のファイル、GCE の metadata server）は、どれも refresh token なしでは使えません（metadata server の形は、Colab CLI が最初の検証で `compute_engine` の資格情報を捨てるので使えない）。そのため CLI の 1 関数を包みます。google-auth の `Credentials(refresh_handler=…)` は、この用途（外から token を受け取る）のための口です。Colab CLI の版が上がってこの関数が無くなると、包む側が理由を出して終了コード 1 で止まります（別の資格情報で黙って動くことはない）。`~/.local/bin/colab` は今（2026-12-12）、uv tool の colab（`~/.local/share/uv/tools/google-colab-cli/bin/colab`）へのリンクで、切り替えの dry-run の 5 行目はこれを dotfiles の `.local/bin/colab` へのリンクに替えることを示します。切り替えた後に `uv tool upgrade`・`uv tool install --force` などでこのリンクが uv のものに戻ると（uv が上書きするか断るかは未確認）、Colab CLI はログインが見つからずに止まり（「No valid default credentials found」）、`verify-dev-boundary.sh` が `WARN  PATH で最初の colab が token で動かす wrapper ではない: /home/issei/.local/bin/colab（~/.local/bin/colab を dotfiles の .local/bin/colab へリンクする。docs/gcp-sa-token.md の「Colab のログイン」）` を出します。`setup-gcp-sa-token.sh --apply` を実行し直すと、確かめてからリンクを戻します。
 - mlbot-dev の変更は要りません。mlbot-dev が使うのは、PATH の `colab --auth adc …` と `gcloud auth application-default print-access-token` の 2 つだけです（`src/mlbot/remote/colab_backend.py`）。
 - 範囲を絞るのは、Google の token の窓口が refresh のときに元より狭い範囲（`scope`）を受け付けるからです（`gcloud auth application-default print-access-token --scopes=…` と同じ）。
 - 作り直しのスクリプトは、token の窓口を `https://oauth2.googleapis.com/token` に固定し、鍵・ログインに書かれた `token_uri` を読みません。鍵・ログインは作業ユーザーの場所から写したものなので、書き換えられた宛先に root が refresh token や署名を送らないためです（SA の鍵にも効く）。作業ユーザーの場所のファイルを消すのは、root ではなく作業ユーザーとして行います。
@@ -232,7 +232,7 @@ root: /etc/gcp-sa-token/keys/colab-user.json（ADC のファイルをそのま�
 - 対照: 包まない `colab` と本物の `gcloud auth application-default print-access-token` は、ログインが見つからずに失敗した
 - 動いている `mlbot-remote fetch --wait`（3 つ）は、PATH で `~/.local/bin/gcloud`・`~/.local/bin/colab` を使う
 
-確かめていないこと: `colab new`・`stop`・コードの送り込み（runtime を作る・止めるので行わない）。同じ `colab.research.google.com` の `/tun/m/assign`・`unassign` を同じ token で呼ぶので動く見込みです。動かなければ下の「戻し方」の 1 行目で戻します。
+- runtime を作り直す流れ（2026-12-12、同じ条件で 1 回だけ）: mlbot-dev の `colab_backend.py` が Colab に取り上げられた runtime を作り直すときと同じ形で、`colab --auth adc new -s dotfiles-scopetest-034427`（GPU・high-mem なしの CPU の runtime 1 つ）→ `upload -s … <手元の小さな text> /content/dotfiles-scope-test.txt` → `exec -s … -f <1 行の print> --timeout 120`（送った中身が表示された）→ `stop -s …` が、どれも終了コード 0 で通り、`sessions` からテストの runtime が消えた。全体で 13 秒、残高は前後とも 60.49 units。ほかの session には触れず、Colab CLI の状態は使い捨ての HOME にだけ書かれた（本物の `~/.config/colab-cli/sessions.json` は更新時刻・大きさとも変わらなかった）。これで mlbot-dev が使う Colab CLI の 6 つの操作（`usage`・`sessions`・`new`・`upload`・`exec`・`stop`）と合図が、すべて `cloud-platform` なしの token で動くことを確かめた。切り替えの前の確かめ（`check-colab-token.sh`）は runtime を作らないので、`new`・`upload`・`exec`・`stop` は含めない（手順に runtime の作成は入れない）。
 
 ### ログインの情報が残っている所（2026-12-12、読むだけで調べた）
 
@@ -296,7 +296,7 @@ wsl -d dev -- bash -lc 'colab --auth adc usage'
 
 ### dev では確かめられないこと（root が要る）
 
-`setup-gcp-sa-token.sh --apply` の中で、root から作業ユーザーとして `check-colab-token.sh` を動かせること（`runuser` の下の `bwrap`）、systemd の service がログインから token を作れること（作り直しのスクリプトそのものは、作業ユーザーの権限で、ログインのファイルをその場で読んで確かめた）。上の手順の 4〜6 行目で確かめます。
+Colab の操作そのもの（6 つと合図）は上で確かめました。残るのは、`setup-gcp-sa-token.sh --apply` の中で、root から作業ユーザーとして `check-colab-token.sh` を動かせること（`runuser` の下の `bwrap`）、systemd の service がログインから token を作れること（作り直しのスクリプトそのものは、作業ユーザーの権限で、ログインのファイルをその場で読んで確かめた）。上の手順の 4〜6 行目で確かめます。
 
 ## 鍵の作り直し・無効化（これから）
 
