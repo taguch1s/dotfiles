@@ -1,0 +1,359 @@
+#!/usr/bin/env bash
+# dev の GCP の SA の鍵を root だけが読める所へ移し、root が 1 時間の access token を作って作業ユーザーに渡す形にする
+# （dotfiles Issue #107）。Windows 側から root で実行する。引数なしは dry-run（変更を表示するだけ）:
+#   wsl -d dev -u root -- bash /home/issei/dotfiles-main/wsl/dev/setup-gcp-sa-token.sh
+#   wsl -d dev -u root -- bash /home/issei/dotfiles-main/wsl/dev/setup-gcp-sa-token.sh --apply
+# 鍵の作り直しで admin から新しい鍵を渡すとき（標準入力に鍵の JSON）:
+#   ... | wsl -d dev -u root -- bash /home/issei/dotfiles-main/wsl/dev/setup-gcp-sa-token.sh --install-key dev-deployer --apply
+# 戻すとき: --uninstall（dry-run）→ --uninstall --apply。
+# 何度実行しても同じ状態になる。設計・手順・戻し方は docs/gcp-sa-token.md。
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: setup-gcp-sa-token.sh [--apply]
+       setup-gcp-sa-token.sh --install-key NAME [--apply]   (標準入力に SA の鍵の JSON)
+       setup-gcp-sa-token.sh --uninstall [--apply]
+
+--apply        変更する（付けなければ dry-run で、変更を表示するだけ）
+--install-key  admin で作った NAME の SA の鍵を標準入力から root の置き場所に入れ、token を作り直す
+--uninstall    入れたものを外し、鍵を作業ユーザーの元の場所に戻す（戻し方）
+EOF
+}
+
+die() { printf 'setup-gcp-sa-token: %s\n' "$*" >&2; exit 1; }
+step() { printf '\n== %s\n' "$*"; }
+same() { printf '  変更なし: %s\n' "$*"; }
+
+apply=0
+mode=install
+key_name=""
+while (($#)); do
+  case "$1" in
+    --apply) apply=1; shift ;;
+    --install-key) (($# >= 2)) || die '--install-key に名前を指定してください'; mode=install-key; key_name="$2"; shift 2 ;;
+    --uninstall) mode=uninstall; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+done
+
+# テストは GCP_SA_TOKEN_TEST_ROOT（root の側のファイルの置き場所の頭）と GCP_SA_TOKEN_TEST_HOME で一時ディレクトリに向ける。
+test_root="${GCP_SA_TOKEN_TEST_ROOT:-}"
+user="issei"
+project="first-impression-490413"
+gcloud_bin="${GCP_SA_TOKEN_GCLOUD:-/usr/bin/gcloud}"
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+src_dir="$repo/wsl/dev/gcp-sa-token"
+etc_dir="$test_root/etc/gcp-sa-token"
+keys_dir="$etc_dir/keys"
+run_dir="$test_root/run/gcp-sa-token"
+sbin="$test_root/usr/local/sbin/gcp-sa-token-refresh"
+unit_dir="$test_root/etc/systemd/system"
+tmpfiles="$test_root/etc/tmpfiles.d/gcp-sa-token.conf"
+units=(gcp-sa-token-refresh.service gcp-sa-token-refresh@.service gcp-sa-token-refresh.socket gcp-sa-token-refresh.timer)
+
+if [[ -n "$test_root" ]]; then
+  home="${GCP_SA_TOKEN_TEST_HOME:?GCP_SA_TOKEN_TEST_HOME を指定してください}"
+else
+  ((EUID == 0)) || die 'root で実行してください（Windows 側から wsl -d dev -u root -- bash ...）'
+  home="$(getent passwd "$user" | cut -d: -f6)"
+  [[ -n "$home" ]] || die "ユーザーがいません: $user"
+fi
+[[ "$(cat "$test_root/etc/dotfiles-role" 2>/dev/null)" == dev ]] \
+  || die "$test_root/etc/dotfiles-role が dev ではない（dev ディストリの中で実行してください）"
+
+# 名前 | 作業ユーザーが持っていた鍵 | その SA を使う gcloud の設定ディレクトリ
+accounts=(
+  "dev-infra-viewer|$home/.config/dev-infra/gcp-viewer-key.json|$home/.config/gcloud"
+  "dev-deployer|$home/.config/dev-deployer/gcp-deployer-key.json|$home/.config/dev-deployer/gcloud"
+  "hc-remote-runner|$home/.config/hc-remote/gcp-key.json|$home/.config/hc-remote/gcloud"
+)
+
+run() {  # run <説明> <コマンド...>: dry-run では表示だけ
+  local what="$1"; shift
+  if ((apply)); then
+    printf '  + %s\n' "$what"
+    "$@"
+  else
+    printf '  (dry-run) %s\n' "$what"
+  fi
+}
+
+as_user() {  # 作業ユーザーとして動かす（root の権限を持たない）
+  runuser -u "$user" -- env HOME="$home" "$@"
+}
+
+key_email() {  # key_email <鍵の JSON>: type が service_account の鍵の client_email（違えば空）
+  /usr/bin/python3 -I - "$1" <<'PY' 2>/dev/null
+import json, sys
+try:
+    # Windows の PowerShell を通した鍵は先頭に BOM が付くことがある
+    data = json.load(open(sys.argv[1], encoding="utf-8-sig"))
+except (OSError, ValueError):
+    sys.exit(1)
+if isinstance(data, dict) and data.get("type") == "service_account" and isinstance(data.get("client_email"), str):
+    print(data["client_email"])
+PY
+}
+
+install_file() {  # install_file <元> <先> <mode>
+  if [[ -f "$2" ]] && cmp -s "$1" "$2"; then
+    same "$2"
+  else
+    run "install -m $3 $1 $2" install -D -m "$3" "$1" "$2"
+    if ((apply)) && [[ -z "$test_root" ]]; then chown root:root "$2"; fi
+  fi
+}
+
+remove_path() {  # remove_path <path>
+  if [[ -e "$1" || -L "$1" ]]; then run "rm -rf $1" rm -rf "$1"; else same "$1 はない"; fi
+}
+
+gcloud_has_account() {  # gcloud_has_account <設定ディレクトリ> <SA>: その設定に SA の資格情報（鍵）がある
+  [[ -d "$1" ]] || return 1
+  [[ -d "$1/legacy_credentials/$2" ]] && return 0
+  [[ -n "$(as_user env CLOUDSDK_CONFIG="$1" "$gcloud_bin" auth list --filter="account:$2" --format='value(account)' 2>/dev/null)" ]]
+}
+
+token_left() {  # token_left <名前>: token の残り秒（無ければ -1）
+  local expiry
+  expiry="$(cat "$run_dir/$1/expiry" 2>/dev/null || true)"
+  [[ "$expiry" =~ ^[0-9]+$ && -s "$run_dir/$1/token" ]] || { echo -1; return; }
+  echo $((expiry - $(date +%s)))
+}
+
+refresh_now() {
+  run 'systemctl start gcp-sa-token-refresh.service（token を今すぐ作る）' systemctl start gcp-sa-token-refresh.service
+}
+
+install_root_files() {
+  step 'root の側のファイル（作り直しのスクリプト・systemd・token の置き場所）'
+  install_file "$src_dir/gcp-sa-token-refresh" "$sbin" 0755
+  local unit changed=0
+  for unit in "${units[@]}"; do
+    if ! { [[ -f "$unit_dir/$unit" ]] && cmp -s "$src_dir/$unit" "$unit_dir/$unit"; }; then changed=1; fi
+    install_file "$src_dir/$unit" "$unit_dir/$unit" 0644
+  done
+  install_file "$src_dir/gcp-sa-token.tmpfiles" "$tmpfiles" 0644
+  if [[ -d "$keys_dir" ]] && [[ "$(stat -c %a "$keys_dir")" == 700 ]]; then
+    same "$keys_dir（0700）"
+  else
+    run "install -d -m 0700 $keys_dir" install -d -m 0700 "$keys_dir"
+    if ((apply)); then chmod 0700 "$etc_dir"; fi
+  fi
+  if ((changed)); then run 'systemctl daemon-reload' systemctl daemon-reload; else same 'systemd の unit'; fi
+  if [[ -d "$run_dir" ]]; then same "$run_dir"; else run "systemd-tmpfiles --create $tmpfiles" systemd-tmpfiles --create "$tmpfiles"; fi
+  local name
+  for name in gcp-sa-token-refresh.socket gcp-sa-token-refresh.timer; do
+    if systemctl is-enabled --quiet "$name" 2>/dev/null && systemctl is-active --quiet "$name" 2>/dev/null; then
+      if ((changed)); then
+        run "systemctl restart $name（unit が変わったので読み直す）" systemctl restart "$name"
+      else
+        same "$name（有効・動作中）"
+      fi
+    else
+      run "systemctl enable --now $name" systemctl enable --now "$name"
+    fi
+  done
+}
+
+import_keys() {  # import_keys [check]: check は確かめるだけ（何かを変える前に、移せない鍵で止まるため）
+  local check="${1:-}" entry name user_key gcloud_dir email dest
+  [[ -n "$check" ]] || step '鍵を root だけが読める所へ移す（まず写し、token が作れてから元を消す）'
+  for entry in "${accounts[@]}"; do
+    IFS='|' read -r name user_key gcloud_dir <<<"$entry"
+    dest="$keys_dir/$name.json"
+    if [[ ! -f "$user_key" ]]; then
+      [[ -n "$check" ]] && continue
+      if [[ -f "$dest" ]]; then same "$name: 鍵は root の側だけにある"; else same "$name: 鍵がない（使っていない）"; fi
+      continue
+    fi
+    email="$(key_email "$user_key")"
+    [[ "$email" == "$name@$project.iam.gserviceaccount.com" ]] \
+      || die "$user_key が $name の SA の鍵ではない（type が service_account で client_email が $name@$project… の鍵だけを移す）"
+    if [[ -f "$dest" ]]; then
+      cmp -s "$user_key" "$dest" \
+        || die "$name: $user_key と $dest の中身が違う。どちらが今の鍵かを確かめ、古い方を消してから実行し直す（docs/gcp-sa-token.md）"
+      [[ -n "$check" ]] || same "$name: $dest（同じ鍵）"
+    elif [[ -n "$check" ]]; then
+      :
+    else
+      run "install -m 0600 $user_key $dest" install -m 0600 "$user_key" "$dest"
+    fi
+  done
+}
+
+unset_token_files() {  # unset_token_files <gcloud の設定ディレクトリ>: どの configuration にも auth/access_token_file を残さない
+  local file cname
+  for file in "$1"/configurations/config_*; do
+    [[ -f "$file" ]] && grep -qE '^[[:space:]]*access_token_file[[:space:]]*=' "$file" || continue
+    cname="${file##*/config_}"
+    run "($user) CLOUDSDK_CONFIG=$1 gcloud --configuration $cname config unset auth/access_token_file（鍵を渡す呼び出しより優先されるので消す）" \
+      as_user env CLOUDSDK_CONFIG="$1" "$gcloud_bin" --configuration "$cname" config unset auth/access_token_file
+  done
+}
+
+switch_gcloud() {
+  # token は gcloud の設定に書かない。設定の auth/access_token_file は、呼び出し元が渡す鍵
+  # （CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE。mlbot-dev の Colab など）より優先され、その呼び出しまで別の SA で動かすため。
+  # token は ~/.local/bin/gcloud が、呼び出し元が自分の資格情報を渡さないときだけ環境変数で渡す。
+  step 'gcloud の中の鍵を消し、作業ユーザーの側の鍵を消す（token は ~/.local/bin/gcloud が渡す）'
+  local entry name user_key gcloud_dir sa
+  for entry in "${accounts[@]}"; do
+    IFS='|' read -r name user_key gcloud_dir <<<"$entry"
+    [[ -f "$keys_dir/$name.json" || -f "$user_key" ]] || continue
+    sa="$name@$project.iam.gserviceaccount.com"
+    if [[ -d "$gcloud_dir" ]]; then
+      unset_token_files "$gcloud_dir"
+      if gcloud_has_account "$gcloud_dir" "$sa"; then
+        run "($user) CLOUDSDK_CONFIG=$gcloud_dir gcloud auth revoke $sa（手元の資格情報を消すだけ。GCP の鍵は消えない）" \
+          as_user env CLOUDSDK_CONFIG="$gcloud_dir" "$gcloud_bin" auth revoke "$sa" --quiet
+        if ((apply)) && [[ -d "$gcloud_dir/legacy_credentials/$sa" ]]; then as_user rm -rf "$gcloud_dir/legacy_credentials/$sa"; fi
+      else
+        same "$gcloud_dir: $name の鍵は gcloud の中にない"
+      fi
+    else
+      same "$gcloud_dir はない（作るときは docs/gcp-sa-token.md）"
+    fi
+    if [[ -f "$user_key" ]]; then
+      run "rm $user_key（root の側に写した。古い鍵は admin で無効にする）" rm -f "$user_key"
+    fi
+  done
+}
+
+check_tokens() {  # --apply で、作業ユーザーの側を変える前に、移す鍵すべての token ができたことを確かめる
+  ((apply)) || return 0
+  local entry name user_key
+  for entry in "${accounts[@]}"; do
+    IFS='|' read -r name user_key _ <<<"$entry"
+    [[ -f "$keys_dir/$name.json" || -f "$user_key" ]] || continue
+    (($(token_left "$name") > 0)) \
+      || die "$name の token が作れていない（journalctl -u gcp-sa-token-refresh.service を確かめる）。作業ユーザーの側（gcloud・鍵・リンク）は変えていない"
+  done
+}
+
+link_shim() {
+  step "gcloud の前に token を確かめる ~/.local/bin/gcloud（$repo/.local/bin/gcloud へのリンク）"
+  local link="$home/.local/bin/gcloud" target="$repo/.local/bin/gcloud"
+  if [[ -L "$link" && "$(readlink "$link")" == "$target" ]]; then
+    same "$link -> $target"
+  elif [[ -e "$link" || -L "$link" ]]; then
+    die "$link が既にある（$target へのリンクではない）。中身を確かめて消してから実行し直す"
+  else
+    run "($user) ln -s $target $link" as_user ln -s "$target" "$link"
+  fi
+}
+
+show_status() {
+  step 'token の状態'
+  local entry name left
+  for entry in "${accounts[@]}"; do
+    IFS='|' read -r name _ _ <<<"$entry"
+    [[ -f "$keys_dir/$name.json" ]] || continue
+    left="$(token_left "$name")"
+    if ((left > 0)); then printf '  %s: 残り %s 秒\n' "$name" "$left"; else printf '  %s: token がない\n' "$name"; fi
+  done
+}
+
+case "$mode" in
+  install)
+    import_keys check
+    install_root_files
+    import_keys
+    step 'token を作る'
+    refresh_now
+    check_tokens
+    link_shim  # 鍵を消す前に、token を渡すリンクを置く（置けなければ鍵を消さずに止まる）
+    switch_gcloud
+    ;;
+  install-key)
+    [[ "$key_name" =~ ^(dev-infra-viewer|dev-deployer|hc-remote-runner)$ ]] \
+      || die "--install-key の名前は dev-infra-viewer・dev-deployer・hc-remote-runner のどれか: $key_name"
+    [[ -d "$keys_dir" ]] || die "$keys_dir がない。先に引数なし（dry-run）→ --apply で入れる"
+    step "$key_name の新しい鍵を標準入力から入れる"
+    incoming="$(mktemp)"
+    trap 'rm -f "$incoming"' EXIT
+    chmod 0600 "$incoming"
+    cat >"$incoming"
+    email="$(key_email "$incoming")"
+    [[ "$email" == "$key_name@$project.iam.gserviceaccount.com" ]] \
+      || die "標準入力が $key_name の SA の鍵ではない（type が service_account で client_email が $key_name@$project… の鍵だけを入れる）"
+    key="$keys_dir/$key_name.json"
+    # 前の --install-key が途中で止まると脇に置いたものが残る。上書きすると本物の古い鍵を失うので、先に止める
+    [[ ! -e "$key.prev" && ! -e "$run_dir/.$key_name.prev" ]] \
+      || die "前の --install-key の途中のもの（$key.prev か $run_dir/.$key_name.prev）が残っている。どちらの鍵が今の鍵かを確かめ、要らない方を消してから実行し直す（docs/gcp-sa-token.md）"
+    if [[ -f "$key" ]] && cmp -s "$incoming" "$key"; then
+      same "$key（同じ鍵）"
+      refresh_now
+    elif ((apply)); then
+      # 古い鍵と token を脇に置き、新しい鍵で token を作れたら消す。作れなければ古い鍵と token に戻す。
+      # 古い token の残りが長くても新しい鍵で作り直すよう、token は脇に置く（作り直しは残りの短いものだけを作る）。
+      [[ ! -f "$key" ]] || cp -p "$key" "$key.prev"
+      [[ ! -d "$run_dir/$key_name" ]] || { rm -rf "${run_dir:?}/.$key_name.prev"; mv "$run_dir/$key_name" "$run_dir/.$key_name.prev"; }
+      printf '  + install -m 0600 <標準入力> %s（古い鍵は %s.prev に置き、新しい鍵で token を作れたら消す）\n' "$key" "$key"
+      install -m 0600 "$incoming" "$key"
+      printf '  + systemctl start gcp-sa-token-refresh.service（新しい鍵で token を作る）\n'
+      # ほかの鍵の失敗で start が失敗しても、この名前の token ができていれば新しい鍵は使える（古い token は脇に置いてある）
+      systemctl start gcp-sa-token-refresh.service || true
+      if [[ -s "$run_dir/$key_name/token" ]]; then
+        rm -f "$key.prev"
+        rm -rf "${run_dir:?}/.$key_name.prev"
+      else
+        if [[ -f "$key.prev" ]]; then mv "$key.prev" "$key"; else rm -f "$key"; fi
+        rm -rf "${run_dir:?}/$key_name"
+        [[ ! -d "$run_dir/.$key_name.prev" ]] || mv "$run_dir/.$key_name.prev" "$run_dir/$key_name"
+        die "新しい鍵で token を作れなかった（journalctl -u gcp-sa-token-refresh.service）。古い鍵と token に戻した。GCP で鍵が有効か、作ってすぐなら数分待ってからやり直す"
+      fi
+    else
+      printf '  (dry-run) install -m 0600 <標準入力> %s（古い鍵は token を作れるまで残す）\n' "$key"
+      printf '  (dry-run) systemctl start gcp-sa-token-refresh.service（新しい鍵で token を作る。作れなければ古い鍵に戻す）\n'
+    fi
+    ;;
+  uninstall)
+    step '鍵を作業ユーザーの元の場所に戻し、gcloud の設定を鍵に戻す'
+    for entry in "${accounts[@]}"; do
+      IFS='|' read -r name user_key gcloud_dir <<<"$entry"
+      [[ -f "$keys_dir/$name.json" ]] || { same "$name: root の側に鍵がない"; continue; }
+      if [[ -f "$user_key" ]] && cmp -s "$keys_dir/$name.json" "$user_key"; then
+        same "$user_key"
+      else
+        run "($user) $user_key に鍵を戻す（0600）" \
+          as_user sh -c 'umask 077; mkdir -p "$(dirname "$1")"; cat >"$1"' _ "$user_key" <"$keys_dir/$name.json"
+      fi
+      if [[ -d "$gcloud_dir" ]]; then
+        unset_token_files "$gcloud_dir"
+        run "($user) CLOUDSDK_CONFIG=$gcloud_dir gcloud auth activate-service-account --key-file $user_key" \
+          as_user env CLOUDSDK_CONFIG="$gcloud_dir" "$gcloud_bin" auth activate-service-account --key-file "$user_key"
+      fi
+    done
+    step 'root の側を外す'
+    for name in gcp-sa-token-refresh.timer gcp-sa-token-refresh.socket; do
+      if systemctl is-enabled --quiet "$name" 2>/dev/null || systemctl is-active --quiet "$name" 2>/dev/null; then
+        run "systemctl disable --now $name" systemctl disable --now "$name"
+      else
+        same "$name は止まっている"
+      fi
+    done
+    for unit in "${units[@]}"; do remove_path "$unit_dir/$unit"; done
+    remove_path "$sbin"
+    remove_path "$tmpfiles"
+    remove_path "$run_dir"
+    remove_path "$test_root/run/gcp-sa-token-refresh.sock"
+    remove_path "$etc_dir"
+    run 'systemctl daemon-reload' systemctl daemon-reload
+    link="$home/.local/bin/gcloud"
+    if [[ -L "$link" && "$(readlink "$link")" == "$repo/.local/bin/gcloud" ]]; then
+      run "($user) rm $link" as_user rm -f "$link"
+    else
+      same "$link はリンクしていない"
+    fi
+    ;;
+esac
+
+[[ "$mode" == uninstall ]] || show_status
+if ((apply)); then
+  printf '\n完了。dev の作業ユーザーで次を実行して確かめる: bash %s/wsl/dev/verify-dev-boundary.sh\n' "$repo"
+else
+  printf '\ndry-run です（何も変えていない）。表示を確かめてから --apply を付けて実行する。\n'
+fi

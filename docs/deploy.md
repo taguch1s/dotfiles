@@ -19,7 +19,7 @@ SA の作成・IAM の付与・API の有効化（mlbot-dev の `cloudrun.sh set
 
 ## dev から deploy する
 
-dev の既定の gcloud は読み取り専用の `dev-infra-viewer` のままです。deploy のときだけ、環境変数 `CLOUDSDK_CONFIG` で `dev-deployer` の専用の設定に切り替えます（hc-remote と同じ形。コマンドの前に付けた 1 回だけ効く）。
+dev の既定の gcloud は読み取り専用の `dev-infra-viewer` のままです。deploy のときだけ、環境変数 `CLOUDSDK_CONFIG` で `dev-deployer` の専用の設定に切り替えます（hc-remote と同じ形。コマンドの前に付けた 1 回だけ効く）。この設定で呼ぶと、`~/.local/bin/gcloud` が dev の root が作る 1 時間の token（`/run/gcp-sa-token/dev-deployer/token`）を渡します（Issue #107、[gcp-sa-token.md](gcp-sa-token.md)。token は設定には書かない）。gcloud を動かす前に `~/.local/bin/gcloud` が残りを確かめ、30 分より短ければ作り直してから動かすので、1 つのコマンドは少なくとも 30 分使えます。30 分を超える `cloudrun.sh image`（`gcloud builds submit`）は、ログの表示が途中で切れることがあります。ビルドは GCP の側で続くので、`gcloud builds describe <ID>` で結果を確かめます。
 
 ```bash
 CLOUDSDK_CONFIG=$HOME/.config/dev-deployer/gcloud bash deploy/bot/cloudrun.sh image
@@ -98,23 +98,22 @@ dry-run の表示で、「付けない権限は入っていない」と、`(dry-
 bash ~/dotfiles/wsl/admin/setup-dev-deployer-gcp.sh --apply
 ```
 
-鍵を dev に渡します（Windows の PowerShell、1 行。最後に admin を止める）。
+鍵を dev の root に渡します（Windows の PowerShell、1 行。最後に admin を止める）。Issue #107 から、鍵は作業ユーザーの場所に置きません。先に [gcp-sa-token.md](gcp-sa-token.md) の「ユーザーの手順」の 1 で仕組みを入れておきます。
 
 ```powershell
-wsl -d Ubuntu-24.04 -- sh -c 'cat ~/.config/dev-deployer/gcp-deployer-key.json' | wsl -d dev -- sh -c 'umask 077; mkdir -p ~/.config/dev-deployer; cat > ~/.config/dev-deployer/gcp-deployer-key.json'; wsl --terminate Ubuntu-24.04
+wsl -d Ubuntu-24.04 -- sh -c 'cat ~/.config/dev-deployer/gcp-deployer-key.json' | wsl -d dev -u root -- bash /home/issei/dotfiles-main/wsl/dev/setup-gcp-sa-token.sh --install-key dev-deployer --apply; wsl --terminate Ubuntu-24.04
 ```
 
-dev の専用の gcloud の設定に登録します（dev。既定の `~/.config/gcloud` は変えない）。
+dev の専用の gcloud の設定を作ります（dev。既定の `~/.config/gcloud` は変えない）。token は設定に書きません。`~/.local/bin/gcloud` が、この `CLOUDSDK_CONFIG` の呼び出しに `dev-deployer` の token を渡します（[gcp-sa-token.md](gcp-sa-token.md) の「仕組み」）。
 
 ```bash
-CLOUDSDK_CONFIG=$HOME/.config/dev-deployer/gcloud gcloud auth activate-service-account --key-file $HOME/.config/dev-deployer/gcp-deployer-key.json
 CLOUDSDK_CONFIG=$HOME/.config/dev-deployer/gcloud gcloud config set project first-impression-490413
 CLOUDSDK_CONFIG=$HOME/.config/dev-deployer/gcloud gcloud config set core/disable_usage_reporting true
 bash /home/issei/dotfiles-main/wsl/dev/verify-dev-boundary.sh
-gcloud config get account
+CLOUDSDK_CONFIG=$HOME/.config/dev-deployer/gcloud gcloud run jobs list --region=asia-northeast1
 ```
 
-`verify-dev-boundary.sh` の `~/.config/dev-deployer/gcloud` の行が OK で、最後の行（既定の gcloud）が `dev-infra-viewer@…` のままであれば終わりです。`mlbot-builder` がまだ無ければ、admin で mlbot-dev の `cloudrun.sh setup` を実行した後に、`setup-dev-deployer-gcp.sh --apply` をもう一度実行します（鍵は作り直さない）。
+`verify-dev-boundary.sh` に `gcloud の中に SA の鍵がある` と `gcloud の設定に auth/access_token_file がある` の NG が無く、最後の行が成功すれば終わりです。`mlbot-builder` がまだ無ければ、admin で mlbot-dev の `cloudrun.sh setup` を実行した後に、`setup-dev-deployer-gcp.sh --apply` をもう一度実行します（鍵は作り直さない）。
 
 ## 戻し方
 
@@ -125,8 +124,9 @@ gcloud config get account
 ## 止め方・鍵
 
 - すぐ止める（漏れたと思われるとき、admin）: `gcloud iam service-accounts disable dev-deployer@first-impression-490413.iam.gserviceaccount.com --project=first-impression-490413`（`enable` で戻せる）。
-- 鍵の作り直し: [infra-credentials.md](infra-credentials.md) の「鍵の作り直し・無効化」の読み取り専用 SA の手順と同じ形で、path を `~/.config/dev-deployer/gcp-deployer-key.json`、SA を `dev-deployer@…`、スクリプトを `setup-dev-deployer-gcp.sh` に読み替える。dev では上の `activate-service-account` をやり直す。`verify-dev-boundary.sh` は 90 日より古い鍵に `WARN` を出す。
-- 全部消す（admin）: project の付与 6 件を `gcloud projects remove-iam-policy-binding first-impression-490413 --member=serviceAccount:dev-deployer@first-impression-490413.iam.gserviceaccount.com --role=<ロール> --all` で外し、`gcloud iam service-accounts delete dev-deployer@first-impression-490413.iam.gserviceaccount.com`、`gcloud iam roles delete devDeployer`（`devDeployerSource`・`devDeployerConfigObject` も）を `--project=first-impression-490413` で実行する。SA 単位・バケット単位の付与は SA を消すと効かなくなる。dev では `rm -rf ~/.config/dev-deployer`。
+- SA を無効にしても、dev の root が作り済みの token は最大 1 時間使える場合があるものとして扱う（新しい token は作れなくなる。[gcp-sa-token.md](gcp-sa-token.md) の「鍵の作り直し・無効化」）。
+- 鍵の作り直し: [gcp-sa-token.md](gcp-sa-token.md) の「ユーザーの手順」の 3（`dev-deployer` の例）。admin で新しい鍵を作り、`setup-gcp-sa-token.sh --install-key dev-deployer --apply` で dev の root に渡し、古い鍵を消す。dev の gcloud の設定はそのまま（token を指している）。`verify-dev-boundary.sh` は 90 日より古い鍵に `WARN` を出す。
+- 全部消す（admin）: project の付与 6 件を `gcloud projects remove-iam-policy-binding first-impression-490413 --member=serviceAccount:dev-deployer@first-impression-490413.iam.gserviceaccount.com --role=<ロール> --all` で外し、`gcloud iam service-accounts delete dev-deployer@first-impression-490413.iam.gserviceaccount.com`、`gcloud iam roles delete devDeployer`（`devDeployerSource`・`devDeployerConfigObject` も）を `--project=first-impression-490413` で実行する。SA 単位・バケット単位の付与は SA を消すと効かなくなる。dev では `rm -rf ~/.config/dev-deployer` と、dev の root の鍵を消す（Windows の PowerShell で `wsl -d dev -u root -- rm /etc/gcp-sa-token/keys/dev-deployer.json`。次の作り直しで token も消える）。
 - 一覧から外したロール: project の付与は `--apply` が外す（dry-run にも出る）。actAs・バケットの付与は外さないので、admin で `gcloud iam service-accounts remove-iam-policy-binding`・`gcloud storage buckets remove-iam-policy-binding` で外す。
 
 ## 採らない案

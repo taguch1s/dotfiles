@@ -78,5 +78,81 @@ expect NG 'credentials.db に infra-planner があれば NG' credentials_db gclo
 expect NG 'legacy_credentials に infra-planner があれば NG' legacy "$planner_sa"
 expect OK '名前の一部が似ているだけ（my-prod-infra）なら OK' gcloud_config my-prod-infra@p.iam.gserviceaccount.com
 
+# Issue #107: 作業ユーザーが読める SA の鍵は NG（鍵のまま残す 2 つは WARN）、token の設定・置き場所の確認。
+# expect_line <OK|NG|WARN> <行に含まれる文字列> <説明> <準備のコマンド...>: 新しい HOME・token の置き場所で verify を実行する
+expect_line() {
+  local want="$1" text="$2" description="$3" out
+  shift 3
+  case_no=$((case_no + 1))
+  home="$fixture/case$case_no"
+  tokens="$home/run/gcp-sa-token"
+  etc="$home/etc/gcp-sa-token"
+  mkdir -p "$home/.config" "$etc/keys" "$tokens"
+  chmod 700 "$etc/keys"
+  "$@"
+  out="$(PATH="${verify_path:-$PATH}" HOME="$home" GCP_SA_TOKEN_DIR="$tokens" GCP_SA_TOKEN_KEYS_DIR="$etc/keys" bash "$verify" 2>&1 || true)"
+  chmod -R u+rwx "$home/etc" 2>/dev/null || true
+  if grep -E "^$want +" <<<"$out" | grep -qF -- "$text"; then
+    ok "$description"
+  else
+    ng "$description: $(grep -F -- "$text" <<<"$out" || echo "「$text」の行がない")"
+  fi
+}
+viewer=dev-infra-viewer@first-impression-490413.iam.gserviceaccount.com
+sa_key() {  # sa_key <path> <SA>: 秘密の鍵の欄を持つ SA の鍵の形（中身は作り物）
+  mkdir -p "$(dirname "$1")"
+  printf '{"type": "service_account", "client_email": "%s", "private_key": "x"}\n' "$2" >"$1"
+}
+token_config() {  # token_config <設定ディレクトリ> <token のファイル>
+  mkdir -p "$1/configurations"
+  printf '[auth]\naccess_token_file = %s\n' "$2" >"$1/configurations/config_default"
+}
+make_token() {  # make_token <名前> <残り秒> <鍵の日数> <mode>
+  mkdir -p "$tokens/$1"
+  printf 'ya29.fake' >"$tokens/$1/token"
+  chmod "$4" "$tokens/$1/token"
+  echo $(($(date +%s) + $2)) >"$tokens/$1/expiry"
+  echo $(($(date +%s) - $3 * 86400)) >"$tokens/$1/key_mtime"
+}
+expect_line NG '作業ユーザーが読める SA の鍵のファイルがある' '作業ユーザーが読める SA の鍵のファイルは NG' \
+  bash -c 'mkdir -p "$1/.config/dev-infra"; printf "{\"type\": \"service_account\", \"private_key\": \"x\"}" >"$1/.config/dev-infra/gcp-viewer-key.json"' _ "$fixture/case$((case_no + 1))"
+expect_line WARN 'colab-sa.json: mlbot-colab' '鍵のまま残す mlbot-colab の鍵は WARN' \
+  bash -c 'mkdir -p "$1/.config/mlbot"; printf "{\"type\": \"service_account\", \"private_key\": \"x\"}" >"$1/.config/mlbot/colab-sa.json"' _ "$fixture/case$((case_no + 1))"
+expect_line WARN 'search-console-sa.json: gsc-mcp' '鍵のまま残す gsc-mcp の鍵は WARN' \
+  bash -c 'mkdir -p "$1/.config/gsc-mcp"; printf "{\"type\": \"service_account\", \"private_key\": \"x\"}" >"$1/.config/gsc-mcp/search-console-sa.json"' _ "$fixture/case$((case_no + 1))"
+expect_line NG 'gcloud の中に SA の鍵がある' '既定の gcloud の legacy_credentials に dev-infra-viewer があれば NG' legacy "$viewer"
+expect_line WARN '鍵のまま残している SA がある' '既定の gcloud の mlbot-colab は WARN' legacy mlbot-colab@first-impression-490413.iam.gserviceaccount.com
+expect_line OK 'gcloud の中に SA の鍵もユーザー本人の資格情報もない' '既定の gcloud に mlbot-colab だけなら NG にしない' legacy mlbot-colab@first-impression-490413.iam.gserviceaccount.com
+expect_line NG 'gcloud の中に SA の鍵がある' 'deploy の gcloud の credentials.db に dev-deployer があれば NG' \
+  credentials_db dev-deployer/gcloud dev-deployer@first-impression-490413.iam.gserviceaccount.com
+expect_line OK 'gcloud の中に SA の鍵もユーザー本人の資格情報もない' 'access_tokens.db の SA（1 時間の token の写し）は NG にしない' \
+  bash -c 'mkdir -p "$1/.config/gcloud"; python3 -c "import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute(\"CREATE TABLE access_tokens (account_id TEXT PRIMARY KEY, access_token TEXT, token_expiry TIMESTAMP, rapt_token TEXT, id_token TEXT)\")
+db.execute(\"INSERT INTO access_tokens (account_id) VALUES (?)\", (sys.argv[2],))
+db.commit()" "$1/.config/gcloud/access_tokens.db" "$2"' _ "$fixture/case$((case_no + 1))" "$viewer"
+expect_line NG 'ユーザー本人のもの' 'ユーザー本人の ADC は NG' \
+  bash -c 'mkdir -p "$1/.config/gcloud"; printf "{\"type\": \"authorized_user\"}" >"$1/.config/gcloud/application_default_credentials.json"' _ "$fixture/case$((case_no + 1))"
+expect_line NG 'gcloud の設定に auth/access_token_file がある' '既定の gcloud の設定に token のファイルがあれば NG（鍵を渡す呼び出しより優先される）' \
+  token_config "$fixture/case$((case_no + 1))/.config/gcloud" /run/gcp-sa-token/dev-infra-viewer/token
+expect_line NG 'gcloud の設定に auth/access_token_file がある' 'deploy の gcloud の設定に token のファイルがあれば NG' \
+  token_config "$fixture/case$((case_no + 1))/.config/dev-deployer/gcloud" /run/gcp-sa-token/dev-deployer/token
+mkdir -p "$fixture/shim-bin" "$fixture/plain-bin"
+ln -s "$repository_root/.local/bin/gcloud" "$fixture/shim-bin/gcloud"
+printf '#!/bin/sh\n' >"$fixture/plain-bin/gcloud"; chmod +x "$fixture/plain-bin/gcloud"
+verify_path="$fixture/shim-bin:$fixture/plain-bin:/usr/bin:/bin"
+expect_line OK 'PATH で最初の gcloud は token を渡す shim' 'PATH で最初の gcloud が shim なら OK' make_token dev-deployer 3000 1 640
+verify_path="$fixture/plain-bin:$fixture/shim-bin:/usr/bin:/bin"
+expect_line WARN 'PATH で最初の gcloud が token を渡す shim ではない' 'PATH で最初の gcloud が shim でなければ WARN' make_token dev-deployer 3000 1 640
+unset verify_path
+expect_line OK 'token dev-deployer の残りは' '残りのある token は OK' make_token dev-deployer 3000 1 640
+expect_line WARN 'token dev-deployer の期限が切れている' '期限の切れた token は WARN' make_token dev-deployer -5 1 640
+expect_line NG 'token がほかのユーザーにも読める' 'ほかのユーザーに読める token は NG' make_token dev-deployer 3000 1 644
+expect_line WARN 'SA の鍵 dev-deployer が 120 日前のもの' '90 日より古い root の鍵は WARN' make_token dev-deployer 3000 120 640
+expect_line NG 'root の鍵の置き場所が作業ユーザーから読める' '作業ユーザーが読める鍵の置き場所は NG' nothing
+expect_line OK 'root の鍵の置き場所は作業ユーザーから読めない' '鍵の置き場所が読めなければ OK' \
+  bash -c 'chmod 000 "$1/etc/gcp-sa-token"' _ "$fixture/case$((case_no + 1))"
+expect_line WARN '仕組みが入っていない' '仕組みを入れていなければ WARN' bash -c 'rm -rf "$1/etc"' _ "$fixture/case$((case_no + 1))"
+
 bash -n "$verify" || ng 'verify-dev-boundary.sh の構文'
 exit "$failures"

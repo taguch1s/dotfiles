@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# dev: 呼び出し元が自分の資格情報（鍵・account・token・既定以外の configuration）を何も渡さないとき、
+# 設定のディレクトリに対応する /run/gcp-sa-token/<名前>/token（root が SA の鍵から作る 1 時間の token）を
+# 環境変数 CLOUDSDK_AUTH_ACCESS_TOKEN_FILE で渡す。残りが短ければ root の作り直しを socket で頼み、最大 30 秒待つ。
+# 資格情報を渡す呼び出し（Colab の鍵など）は、そのまま本物の gcloud に渡す。~/.local/bin/gcloud にリンクして使う。
+# Claude Code の sandbox の中で ~/.config/gcloud が読めないときは、読み取り専用の dev-infra-viewer の token と project を渡す。
+# 設計と手順は docs/gcp-sa-token.md（dotfiles Issue #107）。
+set -uo pipefail
+
+token_root="${GCP_SA_TOKEN_DIR:-/run/gcp-sa-token}"
+socket="${GCP_SA_TOKEN_SOCKET:-/run/gcp-sa-token-refresh.sock}"
+min_remaining="${GCP_SA_TOKEN_MIN_REMAINING:-1800}"  # 1 つのコマンドが少なくとも 30 分は使えるように
+wait_s="${GCP_SA_TOKEN_WAIT:-30}"
+sandbox_token="${GCP_SA_TOKEN_SANDBOX_NAME:-dev-infra-viewer}"
+sandbox_project="${GCP_SA_TOKEN_SANDBOX_PROJECT:-first-impression-490413}"
+
+say() { printf 'gcloud（dotfiles の gcp-sa-token）: %s\n' "$*" >&2; }
+
+real_gcloud() {  # PATH にある、このスクリプト以外の最初の gcloud
+  local self candidate
+  self="$(readlink -f "${BASH_SOURCE[0]}")"
+  while IFS= read -r candidate; do
+    [[ "$(readlink -f "$candidate")" == "$self" ]] || { printf '%s\n' "$candidate"; return 0; }
+  done < <(type -ap gcloud)
+  return 1
+}
+
+ini_value() {  # ini_value <file> <section> <key>
+  awk -v want="$2" -v key="$3" '
+    /^[[:space:]]*\[.*\][[:space:]]*$/ {
+      section = $0; gsub(/^[[:space:]]*\[|\][[:space:]]*$/, "", section); in_section = (section == want); next
+    }
+    in_section && index($0, "=") {
+      name = substr($0, 1, index($0, "=") - 1); value = substr($0, index($0, "=") + 1)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", name); gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+      if (name == key) { print value; exit }
+    }' "$1" 2>/dev/null
+}
+
+# gcloud の設定のディレクトリ → token の名前。token は gcloud の設定には書かない（設定の auth/access_token_file は、
+# 呼び出し元が渡した鍵 CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE より優先され、Colab の鍵の呼び出しまで viewer で動いてしまう）。
+# このスクリプトが、呼び出し元が自分の資格情報を何も渡さないときだけ、環境変数で token を渡す。
+token_for_dir() {  # token_for_dir <設定のディレクトリ>: 対応する token の名前（なければ失敗）
+  case "${1%/}" in
+    "$HOME/.config/gcloud") echo dev-infra-viewer ;;
+    "$HOME/.config/dev-deployer/gcloud") echo dev-deployer ;;
+    "$HOME/.config/hc-remote/gcloud") echo hc-remote-runner ;;
+    *) return 1 ;;
+  esac
+}
+
+token_file=""          # 呼び出し元が渡した token のファイル
+configuration=""
+own_credential=""      # 呼び出し元が渡した自分の資格情報（あれば token を渡さない）
+command_group=""       # 最初のコマンドの語（config・version など）
+command_sub=""         # 2 つ目のコマンドの語
+uses_adc=""            # 引数に auth application-default が続いて並ぶ
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  [[ "${args[i]}" != auth || "${args[i + 1]:-}" != application-default ]] || uses_adc=1
+  case "${args[i]}" in
+    --) break ;;  # これより後は gcloud ではなく、ssh などに渡す引数
+    --flags-file|--flags-file=*) own_credential="${args[i]%%=*}（中の資格情報は読まない）"; [[ "${args[i]}" == *=* ]] || i=$((i + 1)) ;;
+    --access-token-file=*) token_file="${args[i]#*=}" ;;
+    --access-token-file) token_file="${args[i + 1]:-}"; i=$((i + 1)) ;;
+    --configuration=*) configuration="${args[i]#*=}" ;;
+    --configuration) configuration="${args[i + 1]:-}"; i=$((i + 1)) ;;
+    --credential-file-override=*|--account=*|--impersonate-service-account=*) own_credential="${args[i]%%=*}" ;;
+    --credential-file-override|--account|--impersonate-service-account) own_credential="${args[i]}"; i=$((i + 1)) ;;
+    --project|--verbosity|--format|--billing-project|--trace-token|--region|--zone|--location)
+      i=$((i + 1)) ;;
+    -*) ;;
+    *) if [[ -z "$command_group" ]]; then command_group="${args[i]}"; elif [[ -z "$command_sub" ]]; then command_sub="${args[i]}"; fi ;;
+  esac
+done
+[[ -n "$token_file" ]] || token_file="${CLOUDSDK_AUTH_ACCESS_TOKEN_FILE:-}"
+for name in CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE CLOUDSDK_CORE_ACCOUNT CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT; do
+  [[ -z "${!name:-}" ]] || own_credential="$name"
+done
+[[ -n "$configuration" ]] || configuration="${CLOUDSDK_ACTIVE_CONFIG_NAME:-}"
+config_dir="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}"
+if [[ -z "$configuration" ]]; then
+  configuration="default"
+  [[ -r "$config_dir/active_config" ]] && configuration="$(<"$config_dir/active_config")"
+fi
+
+# token を使わないコマンド（設定の読み書き・版・説明）と、ユーザー本人の ADC を使う auth application-default
+# （mlbot-dev の Colab の runtime を生かす合図）には渡さない
+case "$command_group" in config|version|help|topic|info|components) own_credential="${own_credential:-なし（token を使わないコマンド）}" ;; esac
+[[ -z "$uses_adc" ]] || own_credential="${own_credential:-ADC}"
+
+if [[ -z "$token_file" && -z "$own_credential" && "$configuration" == default ]] \
+  && name="$(token_for_dir "$config_dir")" && [[ -d "$token_root/$name" ]]; then
+  config_file="$config_dir/configurations/config_default"
+  if [[ -r "$config_file" ]]; then
+    account="$(ini_value "$config_file" core account)"
+    # 設定の account が別の主体（ユーザーが選んだもの）か、設定に鍵・なりすまし・token があれば、その主体のまま動かす
+    if [[ (-z "$account" || "$account" == "$name@"*) \
+      && -z "$(ini_value "$config_file" auth credential_file_override)" \
+      && -z "$(ini_value "$config_file" auth impersonate_service_account)" \
+      && -z "$(ini_value "$config_file" auth access_token_file)" ]]; then
+      token_file="$token_root/$name/token"
+    fi
+  elif [[ -z "${CLOUDSDK_CONFIG:-}" && ! -r "$config_dir/configurations" && "$name" == "$sandbox_token" ]]; then
+    # Claude Code の sandbox は ~/.config/gcloud を隠す。読み取り専用の token と project を環境変数で渡す
+    # （gcloud は設定のディレクトリに書けなくても動く。ログのファイルは作らない）。
+    token_file="$token_root/$name/token"
+    export CLOUDSDK_CORE_PROJECT="${CLOUDSDK_CORE_PROJECT:-$sandbox_project}"
+    export CLOUDSDK_CORE_DISABLE_FILE_LOGGING=1
+  fi
+  [[ -z "$token_file" ]] || export CLOUDSDK_AUTH_ACCESS_TOKEN_FILE="$token_file"
+fi
+
+remaining() {  # remaining <token のディレクトリ>: 残りの秒数（期限が読めなければ -1）
+  local expiry now
+  [[ -r "$1/token" && -r "$1/expiry" ]] || { echo -1; return; }
+  expiry="$(<"$1/expiry")"
+  [[ "$expiry" =~ ^[0-9]+$ ]] || { echo -1; return; }
+  printf -v now '%(%s)T' -1
+  echo $((expiry - now))
+}
+
+request_refresh() {  # root の作り直しを頼み、返事の 1 行を出す（繋げなければ失敗）
+  /usr/bin/python3 -I - "$socket" "$wait_s" <<'PY'
+import socket, sys
+path, wait_s = sys.argv[1], float(sys.argv[2])
+try:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(wait_s)
+        conn.connect(path)
+        conn.shutdown(socket.SHUT_WR)
+        reply = b""
+        while chunk := conn.recv(4096):
+            reply += chunk
+except OSError as error:
+    print(f"socket {path} に繋げなかった（{error}）")
+    sys.exit(1)
+lines = reply.decode(errors="replace").strip().splitlines()
+print(lines[-1] if lines else "返事がなかった")
+sys.exit(0 if lines and lines[-1].startswith("ok") else 1)
+PY
+}
+
+if [[ "$token_file" == "$token_root"/*/token ]]; then
+  token_dir="${token_file%/token}"
+  left="$(remaining "$token_dir")"
+  if ((left < min_remaining)); then
+    reply="$(request_refresh)"
+    status=$?
+    left="$(remaining "$token_dir")"
+    if ((left < 60)); then
+      say "token の期限が切れていて、作り直せなかった: $token_file（$reply）"
+      say "dev の root で wsl/dev/setup-gcp-sa-token.sh を入れたか、journalctl -u 'gcp-sa-token-refresh*' を確かめる（docs/gcp-sa-token.md）"
+      exit 1
+    elif ((status != 0 || left < min_remaining)); then
+      say "token の残りが ${left} 秒のまま動かす（作り直しの結果: $reply）"
+    fi
+  fi
+fi
+
+gcloud_bin="$(real_gcloud)" || { say 'PATH に本物の gcloud がない'; exit 127; }
+exec "$gcloud_bin" "$@"

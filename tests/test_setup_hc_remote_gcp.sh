@@ -212,7 +212,7 @@ check '鍵のディレクトリは 0700' test "$(stat -c %a "$home/.config/hc-re
 check 'budget の API を有効にする' called "^services enable billingbudgets.googleapis.com --project $project\$"
 check 'budget をラベル hc-remote=1・1000JPY で作る' called "^billing budgets create --billing-account=000000-111111-222222 --billing-project=$project --display-name=hc-remote --budget-amount=1000JPY --filter-projects=projects/$project --filter-labels=hc-remote=1 --calendar-period=month "
 check 'VM・project の metadata を変えない' not_called '^compute (instances (create|delete|add-metadata)|project-info)'
-check 'dev へ鍵を渡す PowerShell の 1 行を表示する' out_has "wsl -d dev -- sh -c 'umask 077; mkdir -p ~/.config/hc-remote; cat > ~/.config/hc-remote/gcp-key.json'"
+check 'dev の root へ鍵を渡す PowerShell の 1 行を表示する' out_has "wsl -d dev -u root -- bash /home/issei/dotfiles-main/wsl/dev/setup-gcp-sa-token.sh --install-key hc-remote-runner --apply"
 
 # 3. --apply（すべてある状態）: 何度実行しても同じ（作り直さない。ロールの権限だけ定義にそろえる）
 run_setup iap cloudquotas quota-capped sa role-hcRemoteRunner role-hcRemoteReader role-hcRemoteSubnetUser firewall billing budgets-api budget currency=USD -- --apply
@@ -321,54 +321,35 @@ lines="$(gcloud_lines "$adc_home")"
 check 'ユーザーの application default credentials があれば NG' grep -q '^NG .*application_default_credentials' <<<"$lines"
 
 viewer=dev-infra-viewer@$project.iam.gserviceaccount.com
+# Issue #107: gcloud の中の SA の鍵（credentials.db・legacy_credentials・SA の ADC）は、どの SA でも NG（token を使う）
 sa_home="$fixture/verify-sa"
 make_credentials_db "$sa_home/.config/gcloud" "$viewer"
 make_credentials_db "$sa_home/.config/hc-remote/gcloud" "$sa"
-printf '{"type": "service_account", "client_email": "%s"}\n' "$viewer" >"$sa_home/.config/gcloud/application_default_credentials.json"
 lines="$(gcloud_lines "$sa_home")"
-check '決めた SA だけなら OK（既定は dev-infra-viewer、hc-remote は hc-remote-runner）' \
-  test "$(grep -c '^OK .*決めた SA' <<<"$lines")" -eq 2
-check '決めた SA だけなら NG を出さない' bash -c '! grep -q "^NG" <<<"$1"' _ "$lines"
-
-swap_home="$fixture/verify-swap"
-make_credentials_db "$swap_home/.config/gcloud" "$sa"
-make_credentials_db "$swap_home/.config/hc-remote/gcloud" "$viewer"
-lines="$(gcloud_lines "$swap_home")"
-check '既定の gcloud に hc-remote-runner があれば NG' grep -q "^NG .*/.config/gcloud: $sa" <<<"$lines"
-check 'hc-remote の gcloud に dev-infra-viewer があれば NG' grep -q "^NG .*hc-remote/gcloud: $viewer" <<<"$lines"
-
-other_home="$fixture/verify-other-sa"
-make_credentials_db "$other_home/.config/gcloud" "$viewer" "deployer@$project.iam.gserviceaccount.com"
-lines="$(gcloud_lines "$other_home")"
-check '決めた SA 以外の SA があれば NG' grep -q "^NG .*決めた SA.*以外.*deployer@$project" <<<"$lines"
+check 'gcloud の中の SA の鍵は NG（既定の gcloud）' grep -q "^NG .*SA の鍵がある.*/.config/gcloud: dev-infra-viewer" <<<"$lines"
+check 'gcloud の中の SA の鍵は NG（hc-remote の gcloud）' grep -q "^NG .*SA の鍵がある.*hc-remote/gcloud: hc-remote-runner" <<<"$lines"
 
 other_adc_home="$fixture/verify-other-adc"
 mkdir -p "$other_adc_home/.config/gcloud"
 printf '{"type": "service_account", "client_email": "deployer@%s.iam.gserviceaccount.com"}\n' "$project" \
   >"$other_adc_home/.config/gcloud/application_default_credentials.json"
 lines="$(gcloud_lines "$other_adc_home")"
-check '決めた SA 以外の SA の application default credentials があれば NG' grep -q "^NG .*deployer@$project" <<<"$lines"
+check 'SA の application default credentials は NG' grep -q "^NG .*SA の鍵がある.*application_default_credentials.json" <<<"$lines"
 
-# 鍵の古さ: 90 日（DEV_KEY_MAX_AGE_DAYS で変えられる）より古ければ WARN。NG にはしない
+# 鍵のまま残す鍵の古さ: WARN に日数を出す。終了コードは鍵の古さで変わらない
 key_lines() {  # key_lines <HOME> [DEV_KEY_MAX_AGE_DAYS]: 鍵の行と NG の件数の行だけを出す
   HOME="$1" DEV_KEY_MAX_AGE_DAYS="${2:-90}" bash "$verify" 2>&1 | grep -E '鍵|件の NG' || true
 }
 key_home="$fixture/verify-keys"
-mkdir -p "$key_home/.config/dev-infra" "$key_home/.config/hc-remote"
-echo '{}' >"$key_home/.config/dev-infra/gcp-viewer-key.json"
-echo '{}' >"$key_home/.config/hc-remote/gcp-key.json"
-touch -d '100 days ago' "$key_home/.config/dev-infra/gcp-viewer-key.json"
-touch -d '10 days ago' "$key_home/.config/hc-remote/gcp-key.json"
+mkdir -p "$key_home/.config/mlbot"
+printf '{"type": "service_account", "private_key": "x"}\n' >"$key_home/.config/mlbot/colab-sa.json"
+touch -d '100 days ago' "$key_home/.config/mlbot/colab-sa.json"
 lines="$(key_lines "$key_home")"
-check '90 日より古い鍵は WARN' grep -q '^WARN .*100 日前.*dev-infra/gcp-viewer-key.json' <<<"$lines"
-check '90 日以内の鍵は OK' grep -q '^OK .*10 日前.*hc-remote/gcp-key.json' <<<"$lines"
-check '古い鍵は NG にしない' bash -c '! grep -q "^NG.*鍵" <<<"$1"' _ "$lines"
-lines="$(key_lines "$key_home" 5)"
-check 'DEV_KEY_MAX_AGE_DAYS で日数を変えられる' grep -q '^WARN .*10 日前のもの（5 日より古い）.*hc-remote/gcp-key.json' <<<"$lines"
-# 終了コードは鍵の古さで変わらない: 鍵の有無だけが違う 2 つの HOME で同じ終了コードになる
+check '鍵のまま残す鍵は日数つきの WARN' grep -q '^WARN .*colab-sa.json.*100 日前' <<<"$lines"
+check '鍵のまま残す鍵は NG にしない' bash -c '! grep -q "^NG.*colab-sa" <<<"$1"' _ "$lines"
 plain_status=0; HOME="$empty_home" bash "$verify" >/dev/null 2>&1 || plain_status=$?
 old_key_status=0; HOME="$key_home" DEV_KEY_MAX_AGE_DAYS=5 bash "$verify" >/dev/null 2>&1 || old_key_status=$?
-check '古い鍵で終了コードが変わらない' test "$plain_status" -eq "$old_key_status"
+check '鍵のまま残す鍵で終了コードが変わらない' test "$plain_status" -eq "$old_key_status"
 
 hc_user_home="$fixture/verify-hc-user"
 make_credentials_db "$hc_user_home/.config/hc-remote/gcloud" user@example.com

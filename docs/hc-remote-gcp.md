@@ -190,27 +190,28 @@ SA ごと止めるときは `gcloud iam service-accounts disable "$SA"` です�
 
 ## dev で使う
 
-### 1. 鍵を dev に渡す（Windows の PowerShell、1 行）
+2026-12-12 の dev には、`hc-remote-runner` の鍵も `~/.config/hc-remote/gcloud` もありません（`~/.config/hc-remote/` は `config.toml` だけ）。置き直すときは、鍵を作業ユーザーの場所ではなく dev の root に渡し、gcloud は root が作る 1 時間の token を使います（Issue #107、[gcp-sa-token.md](gcp-sa-token.md)。先にその「ユーザーの手順」の 1 で仕組みを入れておく）。
+
+### 1. 鍵を dev の root に渡す（Windows の PowerShell、1 行）
 
 admin を一時的に起動して鍵を読むだけで、読み終わったら admin を止めます。
 
 ```powershell
-wsl -d Ubuntu-24.04 -- sh -c 'cat ~/.config/hc-remote/gcp-key.json' | wsl -d dev -- sh -c 'umask 077; mkdir -p ~/.config/hc-remote; cat > ~/.config/hc-remote/gcp-key.json'; wsl --terminate Ubuntu-24.04
+wsl -d Ubuntu-24.04 -- sh -c 'cat ~/.config/hc-remote/gcp-key.json' | wsl -d dev -u root -- bash /home/issei/dotfiles-main/wsl/dev/setup-gcp-sa-token.sh --install-key hc-remote-runner --apply; wsl --terminate Ubuntu-24.04
 ```
 
-Windows PowerShell 5.1 は途中で改行を CRLF に変えることがありますが、JSON なので gcloud はそのまま読めます。
+Windows PowerShell 5.1 は途中で改行を CRLF に変えることがありますが、JSON なのでそのまま読めます。
 
 ### 2. 専用の gcloud 設定を作る（dev）
 
 ```bash
 export CLOUDSDK_CONFIG=~/.config/hc-remote/gcloud
-gcloud auth activate-service-account --key-file ~/.config/hc-remote/gcp-key.json
 gcloud config set project first-impression-490413
 gcloud config set compute/zone asia-northeast1-a
 gcloud config set core/disable_usage_reporting true
 ```
 
-hc-remote（#56）は、この `CLOUDSDK_CONFIG` を自分で指定して gcloud を呼びます。シェルの既定の `~/.config/gcloud` には `hc-remote-runner` を入れません。既定の設定は読み取り専用 SA `dev-infra-viewer` だけに使います（[infra-credentials.md](infra-credentials.md) の「dev の読み取り専用 SA を用意する」）。
+hc-remote（#56）は、この `CLOUDSDK_CONFIG` を自分で指定して gcloud を呼びます。token は設定に書かず、`~/.local/bin/gcloud` がこの `CLOUDSDK_CONFIG` の呼び出しに `hc-remote-runner` の token を渡します（[gcp-sa-token.md](gcp-sa-token.md)）。シェルの既定の `~/.config/gcloud` には `hc-remote-runner` を入れません。既定の設定は読み取り専用 SA `dev-infra-viewer` だけに使います（[infra-credentials.md](infra-credentials.md) の「dev の読み取り専用 SA を用意する」）。
 
 ### 3. dev の `~/.config/gcloud` からユーザー本人の資格情報を消す（dev）
 
@@ -220,7 +221,7 @@ dev は admin の複製なので、admin のユーザー本人の gcloud の資�
 rm -rf ~/.config/gcloud
 ```
 
-`wsl/dev/verify-dev-boundary.sh` は、`~/.config/gcloud` と `~/.config/hc-remote/gcloud` に service account 以外のアカウントの資格情報（`credentials.db`・`access_tokens.db`・`legacy_credentials/`・ユーザーの `application_default_credentials.json`）があれば NG にします。service account も設定ごとに 1 つに決めていて、`~/.config/gcloud` は `dev-infra-viewer`、`~/.config/hc-remote/gcloud` は `hc-remote-runner` 以外があれば NG にします。鍵（`~/.config/hc-remote/gcp-key.json`）が 90 日より古ければ `WARN` を出します（NG にはしない。[infra-credentials.md](infra-credentials.md) の「鍵の作り直し・無効化」）。
+`wsl/dev/verify-dev-boundary.sh` は、`~/.config/gcloud`・`~/.config/dev-deployer/gcloud`・`~/.config/hc-remote/gcloud` に service account 以外のアカウントの資格情報（`credentials.db`・`access_tokens.db`・`legacy_credentials/`・ユーザーの `application_default_credentials.json`）があれば NG にします。SA の鍵（`credentials.db`・`legacy_credentials/`）と、`~/.config` の下の SA の鍵のファイル（`~/.config/hc-remote/gcp-key.json` など）も NG です（token にできない理由を書いた 2 つは `WARN`。[gcp-sa-token.md](gcp-sa-token.md)）。設定が token（`~/.config/hc-remote/gcloud` は `/run/gcp-sa-token/hc-remote-runner/token`）を指していなければ `WARN`、root の鍵が 90 日より古ければ `WARN` を出します（NG にはしない。[infra-credentials.md](infra-credentials.md) の「鍵の作り直し・無効化」）。`gcloud compute ssh/scp --tunnel-through-iap` が token で動くかは、置き直すときに下の 4 と [hc-remote.md](hc-remote.md) の「実機で確かめる」で確かめます。
 
 ### 4. 疎通を確かめる（dev）
 
@@ -273,7 +274,7 @@ rm ~/.config/hc-remote/gcp-key.json
 bash ~/dotfiles/wsl/admin/setup-hc-remote-gcp.sh --apply                # 新しい鍵を作る（ほかは既にあるので変わらない）
 ```
 
-admin の端末で行い、そのあと「dev で使う」の 1（最後に admin を止める）と 2（`activate-service-account`）をやり直します。鍵が dev から漏れたと思われるときは、まず `disable` します。
+admin の端末で行い、そのあと「dev で使う」の 1（`--install-key` で dev の root に渡し、最後に admin を止める）をやり直します。dev の gcloud の設定は token を指したままで変えません。鍵が dev から漏れたと思われるときは、まず `disable` します（作り済みの token は最大 1 時間使える場合がある。[gcp-sa-token.md](gcp-sa-token.md)）。
 
 ### 鍵を作れないとき
 

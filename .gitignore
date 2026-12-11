@@ -74,6 +74,7 @@
 !/.local/bin/dotfiles-autosync
 !/.local/bin/hc-remote
 !/.local/bin/agent-handoff-dir
+!/.local/bin/gcloud
 !/.local/libexec/
 !/.local/libexec/agent-browser-guard.ps1
 !/.codex/

@@ -1,0 +1,188 @@
+#!/usr/bin/python3 -I
+"""dev の root が、SA の鍵からその SA 自身の 1 時間の access token を作り、作業ユーザーが読める所に置く（Issue #107）。
+
+- 鍵: --keys-dir（既定 /etc/gcp-sa-token/keys、root だけが読める）の <名前>.json。<名前> が token の置き場所の名前になる。
+- token: --out-dir（既定 /run/gcp-sa-token）/<名前>/token（0640、group は --group）。期限は同じ場所の expiry（UNIX 時刻）。
+  鍵の更新時刻を key_mtime に書く（verify-dev-boundary.sh が古い鍵に WARN を出すため）。
+- 残りが --min-remaining 秒（既定 2700）以上ある token は作り直さない（--force で必ず作り直す）。
+- 鍵で JWT に署名し（openssl）、鍵の token_uri（https://oauth2.googleapis.com/token）で access token に換える。
+  SA が自分の鍵で自分の token を得るので、IAM の付与（getAccessToken など）と API の有効化は要らない。
+- 標準出力の最後の 1 行に結果（ok / failed と、名前ごとの残り秒）を書く。socket から起動されたときは、それが呼び出し元への返事になる。
+
+root で動くので、標準ライブラリと /usr/bin/openssl だけを使い、作業ユーザーが書ける場所のコードを読まない（-I）。
+手順と設計は docs/gcp-sa-token.md。
+"""
+
+import argparse
+import base64
+import fcntl
+import grp
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+SCOPE = "https://www.googleapis.com/auth/cloud-platform"
+LIFETIME_S = 3600  # Google の上限（JWT の exp は iat から 1 時間まで）
+NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+
+
+def b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def sign(pem: str, data: bytes, openssl: str) -> bytes:
+    """RS256 の署名。鍵はファイルに書かず、pipe で openssl に渡す。"""
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, pem.encode())  # 鍵は数 KB で、pipe の容量（64 KiB）に収まる
+    finally:
+        os.close(write_fd)
+    try:
+        done = subprocess.run(
+            [openssl, "dgst", "-sha256", "-sign", f"/dev/fd/{read_fd}"],
+            input=data, capture_output=True, pass_fds=(read_fd,), check=False, timeout=30,
+        )
+    finally:
+        os.close(read_fd)
+    if done.returncode != 0:
+        raise RuntimeError(f"openssl の署名が失敗した（終了コード {done.returncode}）")
+    return done.stdout
+
+
+def mint(key: dict, now: int, openssl: str, timeout_s: float) -> tuple[str, int]:
+    """(access token, 期限の UNIX 時刻)。期限は要求を送る前の時刻から数える（短めになる側）。"""
+    for field in ("type", "client_email", "private_key", "private_key_id", "token_uri"):
+        if not isinstance(key.get(field), str) or not key[field]:
+            raise RuntimeError(f"鍵に {field} がない")
+    if key["type"] != "service_account":
+        raise RuntimeError(f"鍵の type が service_account ではない（{key['type']}）")
+    header = {"alg": "RS256", "typ": "JWT", "kid": key["private_key_id"]}
+    claims = {"iss": key["client_email"], "scope": SCOPE, "aud": key["token_uri"],
+              "iat": now, "exp": now + LIFETIME_S}
+    signing_input = f"{b64(json.dumps(header).encode())}.{b64(json.dumps(claims).encode())}"
+    assertion = f"{signing_input}.{b64(sign(key['private_key'], signing_input.encode(), openssl))}"
+    body = urllib.parse.urlencode({
+        "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        "assertion": assertion,
+    }).encode()
+    request = urllib.request.Request(
+        key["token_uri"], data=body, headers={"Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout_s) as response:
+            data = json.load(response)
+    except urllib.error.HTTPError as error:
+        # 返事の error と error_description だけを出す（秘密の値は含まれない）
+        try:
+            detail = json.load(error)
+            reason = f"{detail.get('error')}: {detail.get('error_description')}"
+        except ValueError:
+            reason = "本文なし"
+        raise RuntimeError(f"token の要求が HTTP {error.code} で失敗した（{reason}）") from None
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        raise RuntimeError(f"token の要求が届かなかった（{getattr(error, 'reason', error)}）") from None
+    token, expires_in = data.get("access_token"), data.get("expires_in")
+    if not isinstance(token, str) or not token or not isinstance(expires_in, (int, float)):
+        raise RuntimeError("token の返事に access_token・expires_in がない")
+    return token, now + int(expires_in)
+
+
+def write_file(path: str, content: str, mode: int, gid: int) -> None:
+    """同じディレクトリの一時ファイルに書いて置き換える（読む側が途中の内容を見ない）。"""
+    tmp = f"{path}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, content.encode())
+        os.fchown(fd, -1, gid)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def ensure_dir(path: str, gid: int) -> None:
+    os.makedirs(path, mode=0o750, exist_ok=True)
+    if os.path.islink(path) or not os.path.isdir(path):
+        raise RuntimeError(f"ディレクトリではない: {path}")
+    os.chown(path, -1, gid)
+    os.chmod(path, 0o750)
+
+
+def read_expiry(path: str) -> int | None:
+    try:
+        with open(path) as handle:
+            return int(handle.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def refresh(args: argparse.Namespace) -> int:
+    gid = grp.getgrnam(args.group).gr_gid
+    names = sorted(entry[:-5] for entry in os.listdir(args.keys_dir) if entry.endswith(".json"))
+    bad = [name for name in names if not NAME.match(name)]
+    names = [name for name in names if NAME.match(name)]
+    ensure_dir(args.out_dir, gid)
+    results, failed = [], list(bad)
+    with open(os.path.join(args.out_dir, ".lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # timer と socket から同時に起動されても、作るのは 1 回
+        # 鍵を外した名前の token を消す（戻すときに古い token を残さない）
+        for entry in os.listdir(args.out_dir):
+            if NAME.match(entry) and entry not in names and os.path.isdir(os.path.join(args.out_dir, entry)):
+                shutil.rmtree(os.path.join(args.out_dir, entry))
+                print(f"鍵が無いので token を消した: {entry}", file=sys.stderr)
+        for name in names:
+            key_path = os.path.join(args.keys_dir, f"{name}.json")
+            target = os.path.join(args.out_dir, name)
+            now = int(time.time())
+            expiry = read_expiry(os.path.join(target, "expiry"))
+            token_exists = os.path.isfile(os.path.join(target, "token"))
+            if not args.force and token_exists and expiry is not None and expiry - now >= args.min_remaining:
+                results.append(f"{name}={expiry - now}")
+                continue
+            try:
+                with open(key_path, encoding="utf-8-sig") as handle:  # PowerShell を通した鍵の BOM
+                    key = json.load(handle)
+                if not isinstance(key, dict):
+                    raise RuntimeError("鍵が JSON の object ではない")
+                token, expiry = mint(key, now, args.openssl, args.timeout)
+                ensure_dir(target, gid)
+                write_file(os.path.join(target, "token"), token, 0o640, gid)
+                write_file(os.path.join(target, "expiry"), f"{expiry}\n", 0o640, gid)
+                write_file(os.path.join(target, "key_mtime"), f"{int(os.stat(key_path).st_mtime)}\n", 0o640, gid)
+                results.append(f"{name}={expiry - now}")
+                print(f"token を作った: {name}（残り {expiry - now} 秒）", file=sys.stderr)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                failed.append(name)
+                print(f"token を作れなかった: {name}: {error}", file=sys.stderr)
+    status = "failed " + ",".join(failed) if failed else "ok"
+    print(" ".join([status, *results]), flush=True)
+    return 1 if failed else 0
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--keys-dir", default="/etc/gcp-sa-token/keys")
+    parser.add_argument("--out-dir", default="/run/gcp-sa-token")
+    parser.add_argument("--group", default="issei", help="token を読める group（dev の作業ユーザーの group）")
+    parser.add_argument("--min-remaining", type=int, default=2700, help="残りがこの秒数より短ければ作り直す")
+    parser.add_argument("--force", action="store_true", help="残りにかかわらず作り直す")
+    parser.add_argument("--openssl", default="/usr/bin/openssl")
+    # 鍵 2〜3 つを順に作っても、shim の待ち（30 秒）に収まるように短くする
+    parser.add_argument("--timeout", type=float, default=10.0, help="token の要求 1 回の待ち時間（秒）")
+    args = parser.parse_args(argv)
+    try:
+        return refresh(args)
+    except (OSError, KeyError, RuntimeError) as error:
+        print(f"gcp-sa-token-refresh: {error}", file=sys.stderr)
+        print(f"failed {error}", flush=True)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

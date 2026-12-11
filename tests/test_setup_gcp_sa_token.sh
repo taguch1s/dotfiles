@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+# wsl/dev/setup-gcp-sa-token.sh（root で入れる、SA の鍵を root の側へ移して token に切り替えるスクリプト）を、
+# 一時ディレクトリの root・HOME と、作り物の runuser・systemctl・systemd-tmpfiles・gcloud で確かめる（Issue #107）。
+# - dry-run は変更を全部表示し、何も変えない
+# - --apply の後にもう一度 --apply しても変わらない（何度実行しても同じ状態）
+# - 移せない鍵・token が作れないときは、作業ユーザーの鍵と gcloud の設定を変える前に止まる
+# - --install-key・--uninstall
+set -euo pipefail
+
+repository_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+setup="$repository_root/wsl/dev/setup-gcp-sa-token.sh"
+fixture="$(mktemp -d)"
+trap 'rm -rf "$fixture"' EXIT
+
+failures=0
+ng() { printf 'NG   %s\n' "$*" >&2; failures=1; }
+ok() { printf 'OK   %s\n' "$*"; }
+check() {  # check <説明> <条件のコマンド...>
+  local description="$1"; shift
+  if "$@"; then ok "$description"; else ng "$description"; fi
+}
+
+fakes="$fixture/bin"
+mkdir -p "$fakes"
+cat >"$fakes/runuser" <<'EOF'
+#!/usr/bin/env bash
+# runuser -u <user> -- <command...>
+[[ "$1" == -u && "$3" == -- ]] || { echo "runuser: unexpected $*" >&2; exit 2; }
+shift 3
+exec "$@"
+EOF
+cat >"$fakes/systemctl" <<'EOF'
+#!/usr/bin/env bash
+printf 'systemctl %s\n' "$*" >>"$FAKE_LOG"
+state="$FAKE_LOG.systemd"  # 有効・動作中の状態（root の外に置き、dry-run の比較に入れない）
+case "$1" in
+  is-enabled|is-active) [[ -f "$state/${*: -1}.$1" ]]; exit $? ;;
+  enable) mkdir -p "$state"; for unit in "${@:3}"; do touch "$state/$unit.is-enabled" "$state/$unit.is-active"; done ;;
+  disable) for unit in "${@:3}"; do rm -f "$state/$unit.is-enabled" "$state/$unit.is-active"; done ;;
+  start)
+    # gcp-sa-token-refresh.service の作り物: 鍵ごとに token を置く（FAKE_NO_TOKEN=1 なら作れない）
+    [[ "${FAKE_NO_TOKEN:-}" == 1 ]] && exit 1
+    for key in "$GCP_SA_TOKEN_TEST_ROOT"/etc/gcp-sa-token/keys/*.json; do
+      [[ -f "$key" ]] || continue
+      name="$(basename "$key" .json)"
+      mkdir -p "$GCP_SA_TOKEN_TEST_ROOT/run/gcp-sa-token/$name"
+      printf 'ya29.fake' >"$GCP_SA_TOKEN_TEST_ROOT/run/gcp-sa-token/$name/token"
+      echo $(($(date +%s) + 3599)) >"$GCP_SA_TOKEN_TEST_ROOT/run/gcp-sa-token/$name/expiry"
+    done ;;
+esac
+exit 0
+EOF
+cat >"$fakes/systemd-tmpfiles" <<'EOF'
+#!/usr/bin/env bash
+printf 'systemd-tmpfiles %s\n' "$*" >>"$FAKE_LOG"
+mkdir -p "$GCP_SA_TOKEN_TEST_ROOT/run/gcp-sa-token"
+EOF
+# gcloud の作り物: 設定ディレクトリの configurations/config_*・fake_accounts で状態を持つ
+cat >"$fakes/gcloud" <<'EOF'
+#!/usr/bin/env bash
+printf 'gcloud CLOUDSDK_CONFIG=%s %s\n' "$CLOUDSDK_CONFIG" "$*" >>"$FAKE_LOG"
+dir="$CLOUDSDK_CONFIG"
+cfg=default
+if [[ "$1" == --configuration ]]; then cfg="$2"; shift 2; fi
+case "$1 $2" in
+  "config unset")
+    f="$dir/configurations/config_$cfg"
+    if [[ -f "$f" ]]; then grep -v access_token_file "$f" >"$f.new" || true; mv "$f.new" "$f"; fi ;;
+  "auth list") account="${3#--filter=account:}"; grep -xF "$account" "$dir/fake_accounts" 2>/dev/null || true ;;
+  "auth revoke") grep -vxF "$3" "$dir/fake_accounts" >"$dir/fake_accounts.new" || true; mv "$dir/fake_accounts.new" "$dir/fake_accounts" ;;
+  "auth activate-service-account") python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["client_email"])' "$4" >>"$dir/fake_accounts" ;;
+esac
+EOF
+chmod +x "$fakes"/*
+
+project=first-impression-490413
+case_root="" case_home=""
+new_case() {  # new_case: dev の root と HOME を作る。dev-infra-viewer と dev-deployer の鍵と gcloud の設定がある状態
+  case_root="$fixture/case$((++case_no))/root"
+  case_home="$fixture/case$case_no/home"
+  mkdir -p "$case_root/etc" "$case_home/.local/bin"
+  echo dev >"$case_root/etc/dotfiles-role"
+  user_key dev-infra-viewer "$case_home/.config/dev-infra/gcp-viewer-key.json"
+  user_key dev-deployer "$case_home/.config/dev-deployer/gcp-deployer-key.json"
+  mkdir -p "$case_home/.config/gcloud/legacy_credentials/dev-infra-viewer@$project.iam.gserviceaccount.com" "$case_home/.config/dev-deployer/gcloud"
+  echo "dev-infra-viewer@$project.iam.gserviceaccount.com" >"$case_home/.config/gcloud/fake_accounts"
+  echo "mlbot-colab@$project.iam.gserviceaccount.com" >>"$case_home/.config/gcloud/fake_accounts"
+  echo "dev-deployer@$project.iam.gserviceaccount.com" >"$case_home/.config/dev-deployer/gcloud/fake_accounts"
+}
+case_no=0
+user_key() {  # user_key <SA の名前> <path>: 鍵の形の JSON（中身は作り物）
+  mkdir -p "$(dirname "$2")"
+  printf '{"type": "service_account", "client_email": "%s@%s.iam.gserviceaccount.com", "private_key_id": "%s"}\n' \
+    "$1" "$project" "kid-$1" >"$2"
+  chmod 600 "$2"
+}
+run_setup() {  # run_setup <引数...>: 出力を $out、終了コードを $status に
+  status=0
+  out="$(PATH="$fakes:$PATH" FAKE_LOG="$fixture/case$case_no/log" GCP_SA_TOKEN_TEST_ROOT="$case_root" \
+    GCP_SA_TOKEN_TEST_HOME="$case_home" GCP_SA_TOKEN_GCLOUD="$fakes/gcloud" bash "$setup" "$@" 2>&1)" || status=$?
+}
+snapshot() {  # 変わっていないことを比べるための一覧（path・mode・中身の hash）
+  find "$fixture/case$case_no/root" "$fixture/case$case_no/home" -printf '%p %m %l\n' | sort
+  find "$fixture/case$case_no/root" "$fixture/case$case_no/home" -type f -exec sha256sum {} + | sort
+}
+mutating_calls() { grep -E 'systemctl (enable|disable|start|daemon-reload)|systemd-tmpfiles|config (set|unset)|auth (revoke|activate)' "$fixture/case$case_no/log" 2>/dev/null || true; }
+
+# 1. dry-run: 変更を全部表示し、何も変えない
+new_case
+before="$(snapshot)"
+run_setup
+check 'dry-run は終了コード 0' test "$status" = 0
+for expected in \
+  "(dry-run) install -m 0755 $repository_root/wsl/dev/gcp-sa-token/gcp-sa-token-refresh $case_root/usr/local/sbin/gcp-sa-token-refresh" \
+  "(dry-run) install -m 0644 $repository_root/wsl/dev/gcp-sa-token/gcp-sa-token-refresh.timer $case_root/etc/systemd/system/gcp-sa-token-refresh.timer" \
+  "(dry-run) install -m 0644 $repository_root/wsl/dev/gcp-sa-token/gcp-sa-token-refresh.socket $case_root/etc/systemd/system/gcp-sa-token-refresh.socket" \
+  "(dry-run) install -m 0644 $repository_root/wsl/dev/gcp-sa-token/gcp-sa-token.tmpfiles $case_root/etc/tmpfiles.d/gcp-sa-token.conf" \
+  "(dry-run) install -d -m 0700 $case_root/etc/gcp-sa-token/keys" \
+  '(dry-run) systemctl daemon-reload' \
+  '(dry-run) systemctl enable --now gcp-sa-token-refresh.socket' \
+  '(dry-run) systemctl enable --now gcp-sa-token-refresh.timer' \
+  "(dry-run) install -m 0600 $case_home/.config/dev-infra/gcp-viewer-key.json $case_root/etc/gcp-sa-token/keys/dev-infra-viewer.json" \
+  "(dry-run) install -m 0600 $case_home/.config/dev-deployer/gcp-deployer-key.json $case_root/etc/gcp-sa-token/keys/dev-deployer.json" \
+  '(dry-run) systemctl start gcp-sa-token-refresh.service' \
+  "(dry-run) (issei) CLOUDSDK_CONFIG=$case_home/.config/gcloud gcloud auth revoke dev-infra-viewer@$project.iam.gserviceaccount.com" \
+  "(dry-run) (issei) CLOUDSDK_CONFIG=$case_home/.config/dev-deployer/gcloud gcloud auth revoke dev-deployer@$project.iam.gserviceaccount.com" \
+  "(dry-run) rm $case_home/.config/dev-infra/gcp-viewer-key.json" \
+  "(dry-run) rm $case_home/.config/dev-deployer/gcp-deployer-key.json" \
+  "(dry-run) (issei) ln -s $repository_root/.local/bin/gcloud $case_home/.local/bin/gcloud"; do
+  check "dry-run が表示する: ${expected:10:90}" grep -qF -- "$expected" <<<"$out"
+done
+check 'dry-run は何も変えない（ファイル）' test "$before" = "$(snapshot)"
+check 'dry-run は変更系のコマンドを呼ばない' test -z "$(mutating_calls)"
+check 'dry-run は hc-remote-runner（鍵がない）を飛ばす' bash -c '! grep -q "hc-remote/gcloud gcloud" <<<"$1"' _ "$out"
+check 'gcloud の設定に token を書かない（鍵を渡す呼び出しより優先されるため）' bash -c '! grep -q "access_token_file" <<<"$1"' _ "$out"
+check 'リンクを置いてから鍵を消す' bash -c '[[ "$(grep -n "ln -s" <<<"$1" | cut -d: -f1)" -lt "$(grep -n "auth revoke" <<<"$1" | head -1 | cut -d: -f1)" ]]' _ "$out"
+
+# 2. --apply: root の側に鍵を移し、gcloud を token に切り替え、作業ユーザーの鍵を消す
+original_viewer="$(cat "$case_home/.config/dev-infra/gcp-viewer-key.json")"
+run_setup --apply
+check '--apply は終了コード 0' test "$status" = 0 || printf '%s\n' "$out" >&2
+check '作り直しのスクリプトを 0755 で置く' test "$(stat -c %a "$case_root/usr/local/sbin/gcp-sa-token-refresh")" = 755
+check 'systemd の unit を 4 つ置く' test "$(find "$case_root/etc/systemd/system" -name 'gcp-sa-token-refresh*' | wc -l)" = 4
+check '鍵の置き場所は 0700' test "$(stat -c %a "$case_root/etc/gcp-sa-token/keys")" = 700
+check '鍵は 0600 で、中身は元の鍵' bash -c '[[ "$(stat -c %a "$1")" == 600 && "$(cat "$1")" == "$2" ]]' _ "$case_root/etc/gcp-sa-token/keys/dev-infra-viewer.json" "$original_viewer"
+check '作業ユーザーの鍵を消す' bash -c '[[ ! -e "$1" && ! -e "$2" ]]' _ "$case_home/.config/dev-infra/gcp-viewer-key.json" "$case_home/.config/dev-deployer/gcp-deployer-key.json"
+check 'gcloud の設定に access_token_file を書かない' bash -c '! grep -rq access_token_file "$1" "$2"' _ "$case_home/.config/gcloud" "$case_home/.config/dev-deployer/gcloud"
+check 'gcloud の中の SA の鍵を消す（mlbot-colab は残す）' test "$(cat "$case_home/.config/gcloud/fake_accounts")" = "mlbot-colab@$project.iam.gserviceaccount.com"
+check 'legacy_credentials の残りも消す' test ! -e "$case_home/.config/gcloud/legacy_credentials/dev-infra-viewer@$project.iam.gserviceaccount.com"
+check 'shim をリンクする' test "$(readlink "$case_home/.local/bin/gcloud")" = "$repository_root/.local/bin/gcloud"
+check 'socket と timer を有効にする' grep -qF 'systemctl enable --now gcp-sa-token-refresh.timer' "$fixture/case$case_no/log"
+check 'token の状態を表示する' grep -qE 'dev-deployer: 残り 3[0-9]{3} 秒' <<<"$out"
+
+# 3. もう一度 --apply: 何も変わらない
+: >"$fixture/case$case_no/log"
+before="$(snapshot | grep -v '/run/gcp-sa-token/')"
+run_setup --apply
+check '2 回目の --apply は終了コード 0' test "$status" = 0
+check '2 回目の --apply は変更を表示しない（token の作り直しの依頼だけ）' \
+  test -z "$(grep -E '^  \+ ' <<<"$out" | grep -v 'systemctl start gcp-sa-token-refresh.service' || true)"
+check '2 回目の --apply はファイルを変えない（token の置き場所を除く）' test "$before" = "$(snapshot | grep -v '/run/gcp-sa-token/')"
+check '2 回目の --apply は gcloud の設定を変えない' bash -c '! grep -qE "config (set|unset)|auth revoke" "$1"' _ "$fixture/case$case_no/log"
+# 設定に auth/access_token_file が残っていれば（鍵を渡す呼び出しより優先される）、消す
+mkdir -p "$case_home/.config/gcloud/configurations"
+printf '[core]\nproject = p\n[auth]\naccess_token_file = /run/gcp-sa-token/dev-infra-viewer/token\n' >"$case_home/.config/gcloud/configurations/config_default"
+printf '[auth]\naccess_token_file = /run/gcp-sa-token/dev-infra-viewer/token\n' >"$case_home/.config/gcloud/configurations/config_other"
+printf '[core]\naccount = mlbot-colab@x\n' >"$case_home/.config/gcloud/configurations/config_mlbot-colab"
+run_setup --apply
+check '設定に残った access_token_file を、どの configuration からも消す' bash -c '[[ "$1" == 0 ]] && ! grep -rq access_token_file "$2" && grep -q "configuration other config unset auth/access_token_file" <<<"$3" && grep -q "project = p" "$2/config_default"' _ "$status" "$case_home/.config/gcloud/configurations" "$out"
+check 'access_token_file の無い configuration には触れない' bash -c '! grep -q "configuration mlbot-colab" "$1"' _ "$fixture/case$case_no/log"
+
+# 4. root の側の鍵と作業ユーザーの鍵が違う: 何も変えずに止まる
+new_case
+mkdir -p "$case_root/etc/gcp-sa-token/keys"
+user_key dev-deployer "$case_root/etc/gcp-sa-token/keys/dev-deployer.json"
+printf ' ' >>"$case_root/etc/gcp-sa-token/keys/dev-deployer.json"
+before="$(snapshot)"
+run_setup --apply
+check '鍵が食い違えば止まる' bash -c '[[ "$1" == 1 && "$2" == *"中身が違う"* ]]' _ "$status" "$out"
+check '鍵が食い違えば何も変えない' test "$before" = "$(snapshot)"
+
+# 5. 別の SA の鍵が置かれている: 何も変えずに止まる
+new_case
+user_key someone-else "$case_home/.config/dev-deployer/gcp-deployer-key.json"
+before="$(snapshot)"
+run_setup --apply
+check '名前の違う SA の鍵なら止まる' bash -c '[[ "$1" == 1 && "$2" == *"dev-deployer の SA の鍵ではない"* ]]' _ "$status" "$out"
+check '名前の違う SA の鍵なら何も変えない' test "$before" = "$(snapshot)"
+
+# 6. token が作れない: 作業ユーザーの鍵と gcloud の設定を変えずに止まる
+new_case
+FAKE_NO_TOKEN=1 run_setup --apply
+check 'token が作れなければ止まる' bash -c '[[ "$1" != 0 ]]' _ "$status"
+check 'token が作れなければ作業ユーザーの鍵を残す' test -f "$case_home/.config/dev-infra/gcp-viewer-key.json"
+check 'token が作れなければ gcloud の中の鍵を残す' grep -q "dev-infra-viewer@" "$case_home/.config/gcloud/fake_accounts"
+check 'token が作れなければリンクを置かない' test ! -e "$case_home/.local/bin/gcloud"
+
+# 7. --install-key: 標準入力の鍵を入れ、名前の違う鍵は断る
+new_case
+run_setup --apply >/dev/null
+user_key dev-deployer "$fixture/new-key.json"
+printf ' ' >>"$fixture/new-key.json"
+status=0
+out="$(PATH="$fakes:$PATH" FAKE_LOG="$fixture/case$case_no/log" GCP_SA_TOKEN_TEST_ROOT="$case_root" GCP_SA_TOKEN_TEST_HOME="$case_home" \
+  GCP_SA_TOKEN_GCLOUD="$fakes/gcloud" bash "$setup" --install-key dev-deployer <"$fixture/new-key.json" 2>&1)" || status=$?
+check '--install-key の dry-run は鍵を変えない' bash -c '[[ "$1" == 0 ]] && ! cmp -s "$2" "$3"' _ "$status" "$fixture/new-key.json" "$case_root/etc/gcp-sa-token/keys/dev-deployer.json"
+out="$(PATH="$fakes:$PATH" FAKE_LOG="$fixture/case$case_no/log" GCP_SA_TOKEN_TEST_ROOT="$case_root" GCP_SA_TOKEN_TEST_HOME="$case_home" \
+  GCP_SA_TOKEN_GCLOUD="$fakes/gcloud" bash "$setup" --install-key dev-deployer --apply <"$fixture/new-key.json" 2>&1)" || status=$?
+check '--install-key --apply は新しい鍵を 0600 で入れる' bash -c '[[ "$1" == 0 && "$(stat -c %a "$3")" == 600 ]] && cmp -s "$2" "$3"' _ "$status" "$fixture/new-key.json" "$case_root/etc/gcp-sa-token/keys/dev-deployer.json"
+status=0
+out="$(PATH="$fakes:$PATH" FAKE_LOG="$fixture/case$case_no/log" GCP_SA_TOKEN_TEST_ROOT="$case_root" GCP_SA_TOKEN_TEST_HOME="$case_home" \
+  GCP_SA_TOKEN_GCLOUD="$fakes/gcloud" bash "$setup" --install-key dev-infra-viewer --apply <"$fixture/new-key.json" 2>&1)" || status=$?
+check '--install-key は名前の違う鍵を断る' bash -c '[[ "$1" == 1 && "$2" == *"dev-infra-viewer の SA の鍵ではない"* ]]' _ "$status" "$out"
+# 新しい鍵で token を作れない: 古い鍵と token に戻して止まる
+cp "$case_root/etc/gcp-sa-token/keys/dev-deployer.json" "$fixture/current-key.json"
+cp "$case_root/run/gcp-sa-token/dev-deployer/token" "$fixture/current-token"
+user_key dev-deployer "$fixture/bad-key.json"
+printf '  ' >>"$fixture/bad-key.json"
+status=0
+out="$(FAKE_NO_TOKEN=1 PATH="$fakes:$PATH" FAKE_LOG="$fixture/case$case_no/log" GCP_SA_TOKEN_TEST_ROOT="$case_root" GCP_SA_TOKEN_TEST_HOME="$case_home" \
+  GCP_SA_TOKEN_GCLOUD="$fakes/gcloud" bash "$setup" --install-key dev-deployer --apply <"$fixture/bad-key.json" 2>&1)" || status=$?
+check '新しい鍵で token を作れなければ止まる' bash -c '[[ "$1" == 1 && "$2" == *"古い鍵と token に戻した"* ]]' _ "$status" "$out"
+check '新しい鍵で token を作れなければ古い鍵に戻す' cmp -s "$fixture/current-key.json" "$case_root/etc/gcp-sa-token/keys/dev-deployer.json"
+check '新しい鍵で token を作れなければ古い token を残す' cmp -s "$fixture/current-token" "$case_root/run/gcp-sa-token/dev-deployer/token"
+check '脇に置いたものを残さない' test -z "$(find "$case_root" -name '*.prev')"
+# Windows の PowerShell を通して BOM が付いた鍵も入れられる
+{ printf '\xef\xbb\xbf'; cat "$fixture/new-key.json"; printf ' '; } >"$fixture/bom-key.json"
+status=0
+out="$(PATH="$fakes:$PATH" FAKE_LOG="$fixture/case$case_no/log" GCP_SA_TOKEN_TEST_ROOT="$case_root" GCP_SA_TOKEN_TEST_HOME="$case_home" \
+  GCP_SA_TOKEN_GCLOUD="$fakes/gcloud" bash "$setup" --install-key dev-deployer --apply <"$fixture/bom-key.json" 2>&1)" || status=$?
+check 'BOM の付いた鍵も入れられる' bash -c '[[ "$1" == 0 ]] && cmp -s "$2" "$3"' _ "$status" "$fixture/bom-key.json" "$case_root/etc/gcp-sa-token/keys/dev-deployer.json"
+cp "$fixture/new-key.json" "$case_root/etc/gcp-sa-token/keys/dev-deployer.json"
+# 前の --install-key の途中のもの（.prev）が残っていれば、何も変えずに止まる
+cp "$fixture/current-key.json" "$case_root/etc/gcp-sa-token/keys/dev-deployer.json.prev"
+status=0
+out="$(PATH="$fakes:$PATH" FAKE_LOG="$fixture/case$case_no/log" GCP_SA_TOKEN_TEST_ROOT="$case_root" GCP_SA_TOKEN_TEST_HOME="$case_home" \
+  GCP_SA_TOKEN_GCLOUD="$fakes/gcloud" bash "$setup" --install-key dev-deployer --apply <"$fixture/bom-key.json" 2>&1)" || status=$?
+check '途中のものが残っていれば止まる' bash -c '[[ "$1" == 1 && "$2" == *"途中のもの"* ]] && cmp -s "$3" "$4"' _ "$status" "$out" \
+  "$fixture/current-key.json" "$case_root/etc/gcp-sa-token/keys/dev-deployer.json.prev"
+rm "$case_root/etc/gcp-sa-token/keys/dev-deployer.json.prev"
+# unit が変わっていれば、動いている socket と timer を読み直す
+printf '# changed\n' >>"$case_root/etc/systemd/system/gcp-sa-token-refresh.timer"
+run_setup --apply
+check 'unit が変われば socket と timer を restart する' bash -c '[[ "$1" == 0 ]] && grep -q "systemctl restart gcp-sa-token-refresh.timer" "$2"' _ "$status" "$fixture/case$case_no/log"
+
+# 8. --uninstall: dry-run は何も変えず、--apply で元の形（作業ユーザーの鍵と gcloud の鍵）に戻す
+before="$(snapshot)"
+: >"$fixture/case$case_no/log"
+run_setup --uninstall
+check '--uninstall の dry-run は何も変えない' bash -c '[[ "$1" == 0 && "$2" == "$3" ]]' _ "$status" "$before" "$(snapshot)"
+check '--uninstall の dry-run は変更系のコマンドを呼ばない' test -z "$(mutating_calls)"
+run_setup --uninstall --apply
+check '--uninstall --apply は終了コード 0' test "$status" = 0 || printf '%s\n' "$out" >&2
+check '鍵を作業ユーザーの元の場所に 0600 で戻す' bash -c '[[ "$(stat -c %a "$1")" == 600 ]] && cmp -s "$1" "$2"' _ "$case_home/.config/dev-deployer/gcp-deployer-key.json" "$fixture/new-key.json"
+check 'gcloud の設定を鍵に戻す' grep -qx "dev-deployer@$project.iam.gserviceaccount.com" "$case_home/.config/dev-deployer/gcloud/fake_accounts"
+check 'root の側を消す' bash -c '[[ ! -e "$1/etc/gcp-sa-token" && ! -e "$1/usr/local/sbin/gcp-sa-token-refresh" && -z "$(find "$1/etc/systemd/system" -name "gcp-sa-token*")" ]]' _ "$case_root"
+check 'shim のリンクを消す' test ! -e "$case_home/.local/bin/gcloud"
+
+# 9. dev でないディストリでは止まる
+new_case
+echo admin >"$case_root/etc/dotfiles-role"
+run_setup
+check 'dev でなければ止まる' bash -c '[[ "$1" == 1 && "$2" == *"dev ではない"* ]]' _ "$status" "$out"
+
+bash -n "$setup" || ng 'setup-gcp-sa-token.sh の構文'
+exit "$failures"

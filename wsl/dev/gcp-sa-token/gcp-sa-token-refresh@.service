@@ -1,0 +1,18 @@
+# dev: 作業ユーザーが gcp-sa-token-refresh.socket に繋ぐと 1 回動き、残りの短い token を作り直して、
+# 結果の 1 行（ok / failed と名前ごとの残り秒）を socket に返す。作業ユーザーは鍵を読まずに作り直しを起こせる。
+# 送られた中身は読まない（引数も受け取らない）。dotfiles Issue #107、docs/gcp-sa-token.md。
+[Unit]
+Description=dev: 作業ユーザーの求めで GCP access token を作り直す（dotfiles docs/gcp-sa-token.md）
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/gcp-sa-token-refresh
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+TimeoutStartSec=60
+ProtectSystem=strict
+ReadWritePaths=/run/gcp-sa-token
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes

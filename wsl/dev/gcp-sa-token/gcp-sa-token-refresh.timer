@@ -1,0 +1,13 @@
+# dev: 起動の後と 10 分ごとに token を確かめ、残りが 45 分より短ければ作り直す（token は 1 時間で切れる）。
+# OnCalendar は時計の時刻で数えるので、PC のスリープ明けに時計が進むと、過ぎた分がすぐ動く。
+# dotfiles Issue #107、docs/gcp-sa-token.md。
+[Unit]
+Description=dev: GCP access token を 10 分ごとに確かめる（dotfiles docs/gcp-sa-token.md）
+
+[Timer]
+OnBootSec=15s
+OnCalendar=*:0/10
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
