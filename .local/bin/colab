@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# dev: Colab CLI（uv tool の google-colab-cli）を、root が作る 1 時間の token（/run/gcp-sa-token/colab-user）で動かす。
+# token のディレクトリがあれば、Colab CLI の Python で .local/libexec/colab-token.py を動かす（`--auth adc` の資格情報を
+# token に差し替える。refresh token は読まない）。無ければ（入れる前・戻した後）本物の colab をそのまま動かす。
+# ~/.local/bin/colab にリンクして使う（wsl/dev/setup-gcp-sa-token.sh が置く）。設計と手順は docs/gcp-sa-token.md（Issue #110）。
+set -uo pipefail
+
+token_dir="${COLAB_TOKEN_DIR:-/run/gcp-sa-token/colab-user}"
+tool_dir="${COLAB_TOOL_DIR:-$HOME/.local/share/uv/tools/google-colab-cli}"
+here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+
+if [[ -d "$token_dir" ]]; then
+  [[ -x "$tool_dir/bin/python" ]] \
+    || { printf 'colab（dotfiles の colab-token）: Colab CLI がない: %s（uv tool install google-colab-cli）\n' "$tool_dir" >&2; exit 127; }
+  export COLAB_TOKEN_DIR="$token_dir"
+  exec "$tool_dir/bin/python" -I "$here/../libexec/colab-token.py" "$@"
+fi
+exec "$tool_dir/bin/colab" "$@"

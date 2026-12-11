@@ -4,6 +4,7 @@ dev の作業ユーザー（エージェント）が読める GCP の SA の資�
 
 - 得られるもの: dev から資格情報が漏れても、1 時間で使えなくなる。今までの鍵は、admin で無効にするまで使えた。
 - 得られないもの: dev のセッションがその SA の権限で行うことは止まらない。「SA の権限が、そのまま被害の上限になる」は変わらない。dev の root は鍵を読めるので、root になれる人（Windows 側の `wsl -d dev -u root`）には鍵が見える。
+- ユーザー本人の Google のログイン（Colab CLI 用の ADC）も、同じ仕組みで root の側に移し、作業ユーザーには Colab の範囲だけの 1 時間の token を渡します（Issue #110。下の「Colab のログイン」）。
 
 ## 仕組み
 
@@ -25,7 +26,7 @@ token は gcloud の設定（`auth/access_token_file`）には書きません。
 
 - フラグ `--credential-file-override`・`--account`・`--impersonate-service-account`・`--access-token-file`・`--flags-file`（中身は読まないので、あれば渡さない）。`--` より後（`compute ssh` が ssh に渡す引数）は見ない
 - 既定の設定の `auth/credential_file_override`・`auth/impersonate_service_account`・`auth/access_token_file`
-- `auth application-default …`（ユーザー本人の ADC を使う。Colab の runtime を生かす合図）
+- `auth application-default …`（ユーザー本人の ADC を使う。Colab の runtime を生かす合図）。ただし、ログインを root に移した後（ADC のファイルが無く `/run/gcp-sa-token/colab-user` がある）は、`auth application-default print-access-token`（`--quiet`・`--verbosity` 以外のフラグなし）に shim が colab-user の token を答える（下の「Colab のログイン」）
 - 環境変数 `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`・`CLOUDSDK_CORE_ACCOUNT`・`CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT`・`CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`（空は無いのと同じ）
 - `default` 以外の configuration（`--configuration`・`CLOUDSDK_ACTIVE_CONFIG_NAME`・`gcloud config configurations activate`）
 - 設定の `account` が、その設定の token の SA 以外（ユーザーが別の主体を選んでいる）
@@ -65,7 +66,8 @@ token は gcloud の設定（`auth/access_token_file`）には書きません。
 | deploy（[deploy.md](deploy.md)。`CLOUDSDK_CONFIG=~/.config/dev-deployer/gcloud bash deploy/bot/cloudrun.sh …`・`deploy/fetch/cloudrun.sh`・`deploy/recorder/gcp.sh`。中の `gcloud auth print-access-token` で Cloud Storage・Cloud Run の API を curl で呼ぶ） | PATH（スクリプトの中の `gcloud`） | `CLOUDSDK_CONFIG` だけ | `dev-deployer` の token | 動く見込み（`print-access-token` は token を返す）。読み取りは手順 2 で、変える操作（`cloudrun.sh image`・`schedule` など）は次の deploy で確かめる。`gcloud builds submit` が 30 分を超えるとログの表示が途中で切れうる（上の表） |
 | `hc-remote` の gcp backend（`.local/bin/hc-remote`。`gcloud compute …`、`compute ssh/scp --tunnel-through-iap`） | PATH（`[gcp] gcloud` の既定は `gcloud`） | `CLOUDSDK_CONFIG=~/.config/hc-remote/gcloud` | `hc-remote-runner` の token | 今は dev に鍵も設定も無い。置き直すときは鍵を root の側に入れる（下）。`compute ssh` が VM の metadata に鍵を足す流れ（OS Login は使わない）と IAP の tunnel が token で動くかは、そのときに確かめる |
 | mlbot-dev の `mlbot-remote` の colab backend（`src/mlbot/remote/colab_backend.py`・`gcs_store.py`。code・mirror の upload、sync） | PATH（`configs/remote.toml` の `[backends.colab]` に `gcloud` は無く、既定の `gcloud`） | `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=~/.config/mlbot/colab-sa.json` | `mlbot-colab` の鍵（今のまま） | 鍵のまま（下）。shim は token を渡さない（上の確かめ。絶対 path でも同じ） |
-| 同じく、Colab の runtime を生かす合図（`gcloud auth application-default print-access-token`） | PATH | ユーザー本人の ADC | ADC（今のまま） | shim は `auth application-default` に token を渡さない。`CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` があっても ADC の token が返ることも確かめた |
+| 同じく、Colab の runtime を生かす合図（`gcloud auth application-default print-access-token`） | PATH | ユーザー本人の ADC | ログインを root に移すまでは ADC。移した後は colab-user の token（Colab の範囲だけ） | 動く（下の「Colab のログイン」で確かめた）。移す前は shim が本物の gcloud に渡す（`CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` があっても ADC の token が返ることも確かめた） |
+| 同じく、Colab CLI（`colab --auth adc …`。`configs/remote.toml` の `colab = "colab"`） | PATH の `colab` | ユーザー本人の ADC | 移した後は colab-user の token（`~/.local/bin/colab` の包む形） | 動く（`usage`・`sessions` を確かめた。下の「Colab のログイン」） |
 | mlbot-dev の `deploy/recorder/beat.sh`（`ws-alive-beat.service`） | PATH（systemd の user service の PATH なら `/usr/bin/gcloud`） | 専用の `CLOUDSDK_CONFIG=~/.config/mlbot/gcloud` と `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` | `ws-alive` の鍵（今のまま。dev には無い） | 変わらない（shim の表にない設定。どちらの呼び方でも鍵で動く） |
 | 既定の設定の `mlbot-colab` の configuration（`gcloud --configuration mlbot-colab …`） | PATH | `default` 以外の configuration | `mlbot-colab`（gcloud の中の鍵、今のまま） | 鍵のまま（下）。shim は token を渡さない |
 | Codex の MCP サーバー `gsc`（`npx mcp-server-gsc`、`GOOGLE_APPLICATION_CREDENTIALS` で鍵を指す） | gcloud を使わない | 鍵のファイル | `~/.config/gsc-mcp/search-console-sa.json` の SA（project は `first-impression-490413`） | 鍵のまま（下） |
@@ -118,7 +120,8 @@ wsl -d dev -- bash -lc 'bash /home/issei/dotfiles-main/wsl/dev/verify-dev-bounda
 
   gcloud の設定の `config set` は出ません（token は設定に書かない。上の「仕組み」）。
 - 3 行目は、鍵を root の側に写し、すべての token を作れたことを確かめてから、`~/.local/bin/gcloud` のリンクを置き、作業ユーザーの側の鍵（鍵のファイルと gcloud の中の写し）を消します。token が作れない、またはリンクを置けない（別のものがある）ときは、作業ユーザーの側（gcloud・鍵・リンク）を変えずに止まります。何度実行しても同じ状態になります。
-- 4 行目で、`gcloud の中に SA の鍵がある`・`作業ユーザーが読める SA の鍵のファイルがある` の NG が消え、`PATH で最初の gcloud は token を渡す shim` が OK になり、`gcloud の設定に auth/access_token_file がある` の NG が出なければ終わりです。ユーザー本人の ADC の NG と、鍵のまま残す 2 つの `WARN` は残ります（Issue #107 のコメントの案）。
+- 4 行目で、`gcloud の中に SA の鍵がある`・`作業ユーザーが読める SA の鍵のファイルがある` の NG が消え、`PATH で最初の gcloud は token を渡す shim` が OK になり、`gcloud の設定に auth/access_token_file がある` の NG が出なければ終わりです。ユーザー本人の ADC の NG は、下の「Colab のログイン」の手順で消えます。鍵のまま残す 2 つの `WARN` は残ります。
+- 2026-12-12 の後にこの手順を実行し直すと、ユーザー本人のログイン（ADC のファイル）があれば、下の「Colab のログイン」の切り替えも行います（その手順の dry-run の表示を確かめる）。
 
 ### 2. 確かめる（dev の端末。エージェントに頼んでもよい）
 
@@ -186,7 +189,114 @@ wsl -d dev -u root -- bash /home/issei/dotfiles-main/wsl/dev/setup-gcp-sa-token.
 wsl -d dev -- bash -lc 'bash /home/issei/dotfiles-main/wsl/dev/verify-dev-boundary.sh'
 ```
 
-root の側の鍵（3 で作り直していれば新しい鍵）を作業ユーザーの元の場所（0600）に戻し、gcloud に鍵を入れ直し（`activate-service-account`。設定に `auth/access_token_file` が残っていれば `config unset` も表示する）、root の側のファイル・systemd・`~/.local/bin/gcloud` のリンクを外します。Colab の鍵と設定は、入れるときにも戻すときにも変えません。1 行目の dry-run で、戻すものを確かめてから 2 行目を実行します。戻した後の `verify-dev-boundary.sh` は、作業ユーザーが読める鍵を NG にします（戻した状態は Issue #107 の前の状態）。
+root の側の鍵（3 で作り直していれば新しい鍵）と、ユーザー本人のログイン（下の「Colab のログイン」で移していれば）を作業ユーザーの元の場所（0600）に戻し、`~/.local/bin/colab` を uv tool の colab に戻し、gcloud に鍵を入れ直し（`activate-service-account`。設定に `auth/access_token_file` が残っていれば `config unset` も表示する）、root の側のファイル・systemd・`~/.local/bin/gcloud` のリンクを外します。Colab の鍵と設定は、入れるときにも戻すときにも変えません。1 行目の dry-run で、戻すものを確かめてから 2 行目を実行します。戻した後の `verify-dev-boundary.sh` は、作業ユーザーが読める鍵を NG にします（戻した状態は Issue #107 の前の状態）。
+
+## Colab のログイン（Issue #110）
+
+dev でいちばん強い資格情報だった、ユーザー本人の Google のログイン（`~/.config/gcloud/application_default_credentials.json`、`type=authorized_user`。Colab CLI のために 2026-12-06 に作り、範囲に `cloud-platform` を含む。期限のない refresh token）を root の側に移します。作業ユーザー（エージェント）が読めるのは、root がそのログインから作る、範囲を Colab だけに絞った 1 時間の token だけになります。
+
+- 得られるもの: token が漏れても、1 時間で切れ、GCP（`cloud-platform`）には届かない。届くのは Colab（runtime の作成・停止、compute units の消費、runtime の中のデータ）だけ。
+- 得られないもの: 作業ユーザーは token で Colab を 1 時間ずつ使い続けられる。root の refresh token には `cloud-platform` が残る（root になれる人には見える）。
+
+### 仕組み
+
+```
+root: /etc/gcp-sa-token/keys/colab-user.json（ADC のファイルをそのまま移したもの）
+  │  gcp-sa-token-refresh が type=authorized_user を見分け、refresh token で
+  │  範囲を openid・userinfo.email・colaboratory に絞った 1 時間の token を作る（作り直しのきっかけは上と同じ）
+  ▼
+/run/gcp-sa-token/colab-user/token・expiry（0640 root:issei）
+  ▲
+作業ユーザー:
+  ~/.local/bin/colab（dotfiles の .local/bin/colab）: token のディレクトリがあれば、Colab CLI の Python で
+    .local/libexec/colab-token.py を動かす。Colab CLI の ADC を読む関数（colab_cli.auth._get_adc_credentials）だけを、
+    token のファイルを読む google.oauth2 の Credentials に差し替え、残りは Colab CLI のまま動かす。
+    期限が近づくと refresh_handler がファイルを読み直す（残りが短ければ socket で作り直しを頼む）
+  ~/.local/bin/gcloud（shim）: ADC のファイルが無く token のディレクトリがあるとき、
+    `auth application-default print-access-token` に token を答える（mlbot-dev の runtime を生かす合図）
+```
+
+- Colab CLI（google-colab-cli 0.8.1）には token だけを受け取る口がありません。ADC の探し方（`GOOGLE_APPLICATION_CREDENTIALS`、gcloud の ADC のファイル、GCE の metadata server）は、どれも refresh token なしでは使えません（metadata server の形は、Colab CLI が最初の検証で `compute_engine` の資格情報を捨てるので使えない）。そのため CLI の 1 関数を包みます。google-auth の `Credentials(refresh_handler=…)` は、この用途（外から token を受け取る）のための口です。Colab CLI の版が上がってこの関数が無くなると、包む側が理由を出して終了コード 1 で止まります（別の資格情報で黙って動くことはない）。`~/.local/bin/colab` は今（2026-12-12）、uv tool の colab（`~/.local/share/uv/tools/google-colab-cli/bin/colab`）へのリンクで、切り替えの dry-run の 5 行目はこれを dotfiles の `.local/bin/colab` へのリンクに替えることを示します。切り替えた後に `uv tool upgrade`・`uv tool install --force` などでこのリンクが uv のものに戻ると（uv が上書きするか断るかは未確認）、Colab CLI はログインが見つからずに止まり（「No valid default credentials found」）、`verify-dev-boundary.sh` が `WARN  PATH で最初の colab が token で動かす wrapper ではない: /home/issei/.local/bin/colab（~/.local/bin/colab を dotfiles の .local/bin/colab へリンクする。docs/gcp-sa-token.md の「Colab のログイン」）` を出します。`setup-gcp-sa-token.sh --apply` を実行し直すと、確かめてからリンクを戻します。
+- mlbot-dev の変更は要りません。mlbot-dev が使うのは、PATH の `colab --auth adc …` と `gcloud auth application-default print-access-token` の 2 つだけです（`src/mlbot/remote/colab_backend.py`）。
+- 範囲を絞るのは、Google の token の窓口が refresh のときに元より狭い範囲（`scope`）を受け付けるからです（`gcloud auth application-default print-access-token --scopes=…` と同じ）。
+- 作り直しのスクリプトは、token の窓口を `https://oauth2.googleapis.com/token` に固定し、鍵・ログインに書かれた `token_uri` を読みません。鍵・ログインは作業ユーザーの場所から写したものなので、書き換えられた宛先に root が refresh token や署名を送らないためです（SA の鍵にも効く）。作業ユーザーの場所のファイルを消すのは、root ではなく作業ユーザーとして行います。
+
+### 確かめたこと（2026-12-12、読むだけの操作）
+
+使い捨ての HOME と `CLOUDSDK_CONFIG` で、`bwrap` で `~/.config/gcloud`・`~/.config/colab-cli` を空に見せた（ログインを読めない）状態で、Colab の範囲だけの token で次が通りました（今の `wsl/dev/check-colab-token.sh --from-adc` と同じ内容）。token は、`gcloud auth application-default print-access-token --scopes=openid,…/userinfo.email,…/colaboratory` のものと、`gcp-sa-token-refresh` がログインのファイルをその場で読んで作ったものの 2 つで確かめ、tokeninfo で範囲に `cloud-platform` が無いことを確かめました。
+
+- `colab --auth adc usage`: 残高と `Active assignments: 3`
+- `colab --auth adc sessions`: 動いている runtime 3 つ（Colab CLI の設定は `use_public_api: false` で、`colab.research.google.com` の `/tun/m/…` を使う）
+- `gcloud auth application-default print-access-token`（shim）: token のファイルと同じ値
+- runtime を生かす合図の URL に存在しない endpoint で送ると、その token で 404（認証は通る）、壊れた token で 401。動いている runtime には送っていない
+- 対照: 包まない `colab` と本物の `gcloud auth application-default print-access-token` は、ログインが見つからずに失敗した
+- 動いている `mlbot-remote fetch --wait`（3 つ）は、PATH で `~/.local/bin/gcloud`・`~/.local/bin/colab` を使う
+
+- runtime を作り直す流れ（2026-12-12、同じ条件で 1 回だけ）: mlbot-dev の `colab_backend.py` が Colab に取り上げられた runtime を作り直すときと同じ形で、`colab --auth adc new -s dotfiles-scopetest-034427`（GPU・high-mem なしの CPU の runtime 1 つ）→ `upload -s … <手元の小さな text> /content/dotfiles-scope-test.txt` → `exec -s … -f <1 行の print> --timeout 120`（送った中身が表示された）→ `stop -s …` が、どれも終了コード 0 で通り、`sessions` からテストの runtime が消えた。全体で 13 秒、残高は前後とも 60.49 units。ほかの session には触れず、Colab CLI の状態は使い捨ての HOME にだけ書かれた（本物の `~/.config/colab-cli/sessions.json` は更新時刻・大きさとも変わらなかった）。これで mlbot-dev が使う Colab CLI の 6 つの操作（`usage`・`sessions`・`new`・`upload`・`exec`・`stop`）と合図が、すべて `cloud-platform` なしの token で動くことを確かめた。切り替えの前の確かめ（`check-colab-token.sh`）は runtime を作らないので、`new`・`upload`・`exec`・`stop` は含めない（手順に runtime の作成は入れない）。
+
+### ログインの情報が残っている所（2026-12-12、読むだけで調べた）
+
+| 場所 | 中身 | 扱い |
+| --- | --- | --- |
+| `~/.config/gcloud/application_default_credentials.json` | refresh token | root に移し、作業ユーザーの側から消す |
+| `~/.config/gcloud/logs/2026.12.06/13.34.08.060190.log` | 今の refresh token と同じ値（2 か所） | 切り替えのときに消す（`setup-gcp-sa-token.sh` が、ログインと同じ refresh token が書かれたファイルを `~/.config/gcloud`・`~/.config/colab-cli` から探して消す） |
+| gcloud のほかのログ（約 1,250 ファイル） | access token の形の文字列 | 1 時間で切れるので消さない |
+| `~/.config/gcloud/access_tokens.db` | ユーザーの access token の行 1 つ（2026-12-06 に期限切れ） | 使えないので変えない |
+| `~/.config/gcloud/credentials.db` | SA の行 1 つ（`mlbot-colab`、上の「鍵のまま残すもの」） | 変えない |
+| `~/.config/colab-cli/` | token・refresh token の形の文字列はない。`sessions.json` に runtime ごとの接続用の token | 変えない（Colab CLI が runtime に繋ぐのに使う） |
+
+`verify-dev-boundary.sh` は、`~/.config/gcloud`・`~/.config/colab-cli` に refresh token の形（`1//` で始まる）の文字列が書かれたファイルがあれば NG を出します。探すのはこの 2 つのディレクトリだけです（ほかの場所の写しは探さない）。
+
+- 提案（ユーザーが決める。この Issue では行わない）: 切り替えても、2026-12-06 から切り替えまでの間に作業ユーザーが読めた refresh token は、Google の側で取り消すまで使えます（`cloud-platform` を含む）。SA の鍵の手順 3（古い鍵を admin で作り直す）に当たるものとして、ログインし直して古い refresh token を取り消し、新しいログインを作業ユーザーの場所を通さずに root に渡す手順が要ります。取り消しが同じ client（Google Cloud SDK）の admin の gcloud のログインまで切るかは未確認なので、別の Issue で確かめてから決めます。
+
+### `cloud-platform` をログインから外せるか
+
+- 外せません（gcloud を使う限り）。`gcloud auth application-default login` は、`--scopes` に `cloud-platform` が無いと「cloud-platform scope is required but not requested」で止まります（gcloud 565.0.0 の `surface/auth/application_default/login.py`）。Colab CLI 自身のログイン（`--auth oauth2`）も `cloud-platform` を求めます。
+- そのため、root が token を作るときに範囲を絞ります（上）。作業ユーザーに届く token には `cloud-platform` がありません。
+- 提案（ユーザーの作業、別の Issue）: refresh token からも外すには、自分の OAuth client で、gcloud を使わずに Colab の範囲だけのログインを作ります。
+
+### 動いている Colab の job
+
+止めずに切り替えられる見込みです。`mlbot-remote` は `colab` と `gcloud` を呼ぶたびに新しいプロセスを起こして PATH で探し、資格情報を持ち続けません。切り替えた後の呼び出しから token に替わります。runtime の側は `mlbot-colab` の SA の鍵で動き、変わりません。`setup-gcp-sa-token.sh --apply` は、(1) root の token で見張りの 1 周を確かめ、(2) `~/.local/bin/colab` を 1 回の rename で包む形に替え（colab が無い瞬間を作らない）、(3) ADC のファイルとログを消します。どの時点でも `colab` と合図の token の取得は動きます（(2) の前は ADC、後は token）。動いている `mlbot-remote` が `~/.local/bin` の gcloud・colab を使わない（PATH で `/usr/bin` が先）と、(1) の確かめが NG を出して切り替えません。
+
+### ユーザーの手順（Windows の PowerShell。切り替える時刻はユーザーが決める）
+
+この Issue の PR が main に入った後に、上から 1 行ずつ貼って実行します。
+
+```powershell
+wsl -d dev -- git -C /home/issei/dotfiles-main pull --ff-only
+wsl -d dev -- bash -lc 'bash /home/issei/dotfiles-main/wsl/dev/check-colab-token.sh --from-adc'
+wsl -d dev -u root -- bash /home/issei/dotfiles-main/wsl/dev/setup-gcp-sa-token.sh
+wsl -d dev -u root -- bash /home/issei/dotfiles-main/wsl/dev/setup-gcp-sa-token.sh --apply
+wsl -d dev -- bash -lc 'bash /home/issei/dotfiles-main/wsl/dev/verify-dev-boundary.sh'
+wsl -d dev -- bash -lc 'colab --auth adc sessions'
+```
+
+- 2 行目は切り替えの前の確かめです（何も変えない）。今のログインから Colab の範囲だけの token を 1 つ作り（一時ディレクトリに置き、終わりに消す）、ログインを隠した使い捨ての HOME で、見張りの 1 周（`colab usage`・`colab sessions`・合図の token の取得と認証）と、動いている `mlbot-remote` の PATH を確かめます。全部 `OK` で、最後に「見張りの 1 周が、ログインを読めない状態で token だけで通った」が出れば進みます。
+- 3 行目は dry-run です。2026-12-12 に #107 を入れた dev では、`(dry-run) …` の行が次のものだけであることを確かめます（root で動かすスクリプトは作業ユーザーが書き換えられる checkout にあるので、違えば `--apply` しない）:
+  1. `install -m 0755 …/wsl/dev/gcp-sa-token/gcp-sa-token-refresh /usr/local/sbin/gcp-sa-token-refresh`（作り直しのスクリプトの更新）
+  2. `install -m 0600 /home/issei/.config/gcloud/application_default_credentials.json /etc/gcp-sa-token/keys/colab-user.json`
+  3. `systemctl start gcp-sa-token-refresh.service`
+  4. `(issei) bash /home/issei/dotfiles-main/wsl/dev/check-colab-token.sh --token-dir /run/gcp-sa-token/colab-user`（root の token での確かめ。通らなければ 5〜7 を行わない）
+  5. `(issei) ln -s /home/issei/dotfiles-main/.local/bin/colab /home/issei/.local/bin/colab`（今のリンクは uv tool の colab）
+  6. `(issei) rm /home/issei/.config/gcloud/application_default_credentials.json`
+  7. `(issei) rm /home/issei/.config/gcloud/logs/2026.12.06/13.34.08.060190.log`（ログインの refresh token が書かれている）
+- 4 行目は、token を作れない、確かめが通らない、`~/.local/bin/colab` が uv tool の colab へのリンクでない、のどれかなら、作業ユーザーの側の Colab（ログイン・リンク・ログ）を変えずに止まります。何度実行しても同じ状態になります。
+- 5 行目で、`ユーザー本人のもの` と `refresh token の形の文字列がある` の NG が消え、`PATH で最初の colab は token で動かす wrapper` と `ユーザー本人のログイン colab-user（Colab 用）は root の側にあり` が OK になれば終わりです。6 行目で動いている runtime が見えることを確かめます。その後も、`mlbot-remote fetch --wait` のログに合図の失敗が出ていないかを見ます。
+
+### 戻し方（Windows の PowerShell）
+
+```powershell
+wsl -d dev -u root -- bash /home/issei/dotfiles-main/wsl/dev/setup-gcp-sa-token.sh --uninstall-login
+wsl -d dev -u root -- bash /home/issei/dotfiles-main/wsl/dev/setup-gcp-sa-token.sh --uninstall-login --apply
+wsl -d dev -- bash -lc 'colab --auth adc usage'
+```
+
+1 行目の dry-run で戻すものを確かめ、2 行目で、ログインを元の場所（0600）に戻し、`~/.local/bin/colab` を uv tool の colab に戻し、root の側のログインと Colab の token を消します。SA の token（#107）はそのままです。3 行目で残高が出れば、Colab は切り替える前の形で動いています。消したログのファイルは戻りません（ログなので要らない）。全部（#107 も）戻すときは、上の「戻し方」の `--uninstall` です（ログインも戻す）。
+
+### dev では確かめられないこと（root が要る）
+
+Colab の操作そのもの（6 つと合図）は上で確かめました。残るのは、`setup-gcp-sa-token.sh --apply` の中で、root から作業ユーザーとして `check-colab-token.sh` を動かせること（`runuser` の下の `bwrap`）、systemd の service がログインから token を作れること（作り直しのスクリプトそのものは、作業ユーザーの権限で、ログインのファイルをその場で読んで確かめた）。上の手順の 4〜6 行目で確かめます。
 
 ## 鍵の作り直し・無効化（これから）
 
@@ -199,7 +309,8 @@ root の側の鍵（3 で作り直していれば新しい鍵）を作業ユー�
 - `tests/test_gcp_sa_token_refresh.py`: その場で作った RSA の鍵と手元の作り物の token の窓口で、JWT の署名・claims、token のファイルの権限、残りが十分なら作り直さないこと、失敗時に秘密を出さないこと。
 - `tests/test_setup_gcp_sa_token.sh`: 一時ディレクトリの root・HOME と作り物の `runuser`・`systemctl`・`gcloud` で、dry-run が変更を全部表示して何も変えないこと、2 回目の `--apply` が何も変えないこと、移せない鍵・token が作れないときに作業ユーザーの鍵と設定を変えずに止まること、`--install-key`・`--uninstall`。
 - `tests/test_gcloud_shim.sh`: 設定のディレクトリに対応する token を渡すこと、呼び出し元が自分の資格情報（鍵・account・なりすまし・token・別の configuration・別の account・表にない設定・ADC）を渡すと token を渡さないこと、残りが短ければ作り直しを頼むこと、待ちの上限、sandbox のときの環境変数。
-- `tests/test_verify_dev_boundary.sh`: 作業ユーザーが読める鍵の NG、鍵のまま残す 2 つの `WARN`、設定の `auth/access_token_file` の NG、PATH で最初の gcloud が shim か、token の権限・期限・鍵の日付。
+- `tests/test_verify_dev_boundary.sh`: 作業ユーザーが読める鍵の NG、鍵のまま残す 2 つの `WARN`、設定の `auth/access_token_file` の NG、PATH で最初の gcloud が shim か、token の権限・期限・鍵の日付。refresh token の形の文字列が書かれたファイルの NG、ログインを移した後に PATH で最初の colab が wrapper か（Issue #110）。
+- Issue #110 で足したもの: `tests/test_gcp_sa_token_refresh.py` にログイン（`authorized_user`）から範囲を絞った token を作ること、`tests/test_gcloud_shim.sh` に ADC を移した後の `auth application-default print-access-token`、`tests/test_setup_gcp_sa_token.sh` にログインの移し替え（dry-run、確かめが通らなければ変えない、2 回目は変えない、`--uninstall-login`・`--uninstall`）、`tests/test_colab_token.py`（`.local/bin/colab` と `.local/libexec/colab-token.py` を作り物の Colab CLI で）。
 
 ## dev では確かめられないこと（root が要る）
 

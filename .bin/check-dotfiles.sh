@@ -37,6 +37,11 @@ bash "$root/tests/test_verify_dev_boundary.sh"
 bash "$root/tests/test_setup_gcp_sa_token.sh"
 socket_test test_gcloud_shim.sh
 PYTHONDONTWRITEBYTECODE=1 python3 "$root/tests/test_gcp_sa_token_refresh.py"
+if [[ -n "$unix_socket_denied" ]]; then
+  printf 'SKIP  test_colab_token.py: unix ソケットを作れない（PermissionError: %s）。sandbox の外で実行してください\n' "$unix_socket_denied"
+else
+  PYTHONDONTWRITEBYTECODE=1 python3 "$root/tests/test_colab_token.py"
+fi
 PYTHONDONTWRITEBYTECODE=1 python3 "$root/tests/test_hc_permission.py"
 PYTHONDONTWRITEBYTECODE=1 python3 "$root/tests/test_claude_topic_goal.py"
 PYTHONDONTWRITEBYTECODE=1 python3 "$root/tests/test_claude_token_metrics.py"

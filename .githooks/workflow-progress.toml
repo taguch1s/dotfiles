@@ -137,3 +137,7 @@ handoff = "issue-105-handoff-at-task-boundary.md"
 [[issue_branch]]
 branch = "feature/issue-107-gcp-short-lived-token"
 handoff = "issue-107-gcp-short-lived-token.md"
+
+[[issue_branch]]
+branch = "feature/issue-110-colab-adc-token"
+handoff = "issue-110-colab-adc-token.md"

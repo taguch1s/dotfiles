@@ -215,5 +215,50 @@ out="$(shim CLOUDSDK_CONFIG="$home/.config/dev-deployer/gcloud" gcloud run jobs 
 out="$(env -i PATH="$fixture/shim:$fixture/shim:$fixture/real:/usr/bin:/bin" HOME="$fixture/empty" GCP_SA_TOKEN_DIR="$fixture/none" gcloud version 2>&1)"
 [[ "$out" == "REAL token= project= args=version" ]] && ok '自分自身を本物と取り違えない' || ng "本物の探し方: $out"
 
+# 13. ユーザー本人のログイン（ADC のファイル）を root に移した後（Issue #110）: auth application-default print-access-token
+# （Colab の runtime を生かす合図）に colab-user の token を答える。ほかの呼び出しには渡さない
+make_config "$home/.config/gcloud"
+make_token dev-infra-viewer 3000
+make_token colab-user 3000
+printf 'ya29.colab' >"$tokens/colab-user/token"
+adc_file="$home/.config/gcloud/application_default_credentials.json"
+printf '{"type": "authorized_user"}\n' >"$adc_file"
+out="$(shim gcloud auth application-default print-access-token)"
+[[ "$out" == "REAL token= project= args=auth application-default print-access-token" ]] \
+  && ok 'ADC のファイルがある間（入れる前）は本物に渡す' || ng "ADC のファイルがある: $out"
+rm -f "$adc_file"; rm -f "$log"
+for case in \
+  'gcloud auth application-default print-access-token' \
+  'gcloud --verbosity=error auth application-default print-access-token' \
+  'gcloud auth application-default print-access-token --quiet' \
+  'CLOUDSDK_AUTH_ACCESS_TOKEN_FILE=/other/token gcloud auth application-default print-access-token'; do
+  read -r -a words <<<"$case"
+  status=0; out="$(shim "${words[@]}")" || status=$?
+  [[ $status == 0 && "$out" == "ya29.colab" ]] && ok "ADC を移した後は colab-user の token を答える: $case" || ng "ADC の token: $case → status=$status $out"
+done
+[[ "$(connections)" == 0 ]] && ok '残りが十分なら作り直しを頼まない（ADC の token）' || ng "ADC の token の接続 $(connections)"
+for case in \
+  'gcloud auth application-default print-access-token --scopes=openid' \
+  'gcloud auth application-default login' \
+  'gcloud auth application-default revoke' \
+  'gcloud --account=x@y auth application-default print-access-token' \
+  'GOOGLE_APPLICATION_CREDENTIALS=/k.json gcloud auth application-default print-access-token'; do
+  read -r -a words <<<"$case"
+  out="$(shim "${words[@]}")"
+  [[ "$out" == "REAL token= project="* ]] && ok "答えずに本物に渡す: $case" || ng "本物に渡す: $case → $out"
+done
+out="$(shim gcloud storage ls)"
+[[ "$out" == "REAL token=$viewer project= args=storage ls" ]] && ok 'ほかの呼び出しには colab-user の token を渡さない' || ng "colab-user と storage: $out"
+# 期限が近い: 作り直しを頼んでから答える。作り直せず期限切れなら答えずに止まる
+make_token colab-user 100; printf 'ya29.colab' >"$tokens/colab-user/token"; start_server ok; rm -f "$log"
+status=0; out="$(shim gcloud auth application-default print-access-token)" || status=$?
+[[ $status == 0 && "$out" == "ya29.colab" && "$(connections)" == 1 ]] && ok 'ADC の token の残りが短ければ作り直しを頼む' || ng "ADC の作り直し: status=$status $out 接続 $(connections)"
+make_token colab-user -10; stop_server
+status=0; out="$(shim gcloud auth application-default print-access-token)" || status=$?
+[[ $status == 1 && "$out" == *"作り直せなかった"* && "$out" != *ya29* ]] && ok 'ADC の token が期限切れで作り直せなければ止まる' || ng "ADC の期限切れ: status=$status $out"
+rm -rf "$tokens/colab-user"
+out="$(shim gcloud auth application-default print-access-token)"
+[[ "$out" == "REAL token= project="* ]] && ok 'colab-user の token が無ければ本物に渡す（戻した後）' || ng "colab-user なし: $out"
+
 bash -n "$repository_root/.local/bin/gcloud" || ng '.local/bin/gcloud の構文'
 exit "$failures"

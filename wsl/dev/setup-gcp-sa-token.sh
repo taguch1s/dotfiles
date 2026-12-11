@@ -6,6 +6,8 @@
 # 鍵の作り直しで admin から新しい鍵を渡すとき（標準入力に鍵の JSON）:
 #   ... | wsl -d dev -u root -- bash /home/issei/dotfiles-main/wsl/dev/setup-gcp-sa-token.sh --install-key dev-deployer --apply
 # 戻すとき: --uninstall（dry-run）→ --uninstall --apply。
+# ユーザー本人の Google のログイン（Colab 用の ADC）も root の側へ移し、Colab の範囲だけの 1 時間の token で動かす
+# （Issue #110。token だけで Colab が動くことを確かめてから、作業ユーザーの側のログインを消す）。
 # 何度実行しても同じ状態になる。設計・手順・戻し方は docs/gcp-sa-token.md。
 set -euo pipefail
 
@@ -14,10 +16,12 @@ usage() {
 Usage: setup-gcp-sa-token.sh [--apply]
        setup-gcp-sa-token.sh --install-key NAME [--apply]   (標準入力に SA の鍵の JSON)
        setup-gcp-sa-token.sh --uninstall [--apply]
+       setup-gcp-sa-token.sh --uninstall-login [--apply]
 
---apply        変更する（付けなければ dry-run で、変更を表示するだけ）
---install-key  admin で作った NAME の SA の鍵を標準入力から root の置き場所に入れ、token を作り直す
---uninstall    入れたものを外し、鍵を作業ユーザーの元の場所に戻す（戻し方）
+--apply            変更する（付けなければ dry-run で、変更を表示するだけ）
+--install-key      admin で作った NAME の SA の鍵を標準入力から root の置き場所に入れ、token を作り直す
+--uninstall        入れたものを外し、鍵とログインを作業ユーザーの元の場所に戻す（戻し方）
+--uninstall-login  ユーザー本人のログイン（Colab 用）だけを元の場所に戻し、colab を uv tool のものに戻す（SA の token はそのまま）
 EOF
 }
 
@@ -33,6 +37,7 @@ while (($#)); do
     --apply) apply=1; shift ;;
     --install-key) (($# >= 2)) || die '--install-key に名前を指定してください'; mode=install-key; key_name="$2"; shift 2 ;;
     --uninstall) mode=uninstall; shift ;;
+    --uninstall-login) mode=uninstall-login; shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
   esac
@@ -70,6 +75,17 @@ accounts=(
   "hc-remote-runner|$home/.config/hc-remote/gcp-key.json|$home/.config/hc-remote/gcloud"
 )
 
+# ユーザー本人の Google のログイン（Colab 用の ADC。Issue #110）。root が refresh token から Colab の範囲だけの token を作る
+login_name="colab-user"
+login_file="$home/.config/gcloud/application_default_credentials.json"
+login_key="$keys_dir/$login_name.json"
+colab_link="$home/.local/bin/colab"
+colab_target="$repo/.local/bin/colab"
+colab_tool="$home/.local/share/uv/tools/google-colab-cli/bin/colab"  # uv tool install が置くもの（戻すときのリンク先）
+# 作業ユーザーが読める所で、ログインの refresh token が書かれていないかを探す場所
+login_leak_dirs=("$home/.config/gcloud" "$home/.config/colab-cli")
+check_colab="${GCP_SA_TOKEN_CHECK_COLAB:-bash $repo/wsl/dev/check-colab-token.sh}"
+
 run() {  # run <説明> <コマンド...>: dry-run では表示だけ
   local what="$1"; shift
   if ((apply)); then
@@ -94,6 +110,41 @@ except (OSError, ValueError):
     sys.exit(1)
 if isinstance(data, dict) and data.get("type") == "service_account" and isinstance(data.get("client_email"), str):
     print(data["client_email"])
+PY
+}
+
+is_login() {  # is_login <ファイル>: type が authorized_user で refresh token のあるログイン（ADC）
+  /usr/bin/python3 -I - "$1" <<'PY' 2>/dev/null
+import json, sys
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8-sig"))
+except (OSError, ValueError):
+    sys.exit(1)
+ok = isinstance(data, dict) and data.get("type") == "authorized_user" and all(
+    isinstance(data.get(k), str) and data[k] for k in ("client_id", "client_secret", "refresh_token"))
+sys.exit(0 if ok else 1)
+PY
+}
+
+login_leaks() {  # login_leaks <ログイン> <ディレクトリ...>: その refresh token が書かれたファイル（ログイン自身は除く）
+  /usr/bin/python3 -I - "$@" <<'PY' 2>/dev/null
+import json, os, sys
+import stat
+login, dirs = sys.argv[1], sys.argv[2:]
+secret = json.load(open(login, encoding="utf-8-sig"))["refresh_token"].encode()
+for top in dirs:
+    for root, _, files in os.walk(top):  # リンクのディレクトリはたどらない
+        for name in sorted(files):
+            path = os.path.join(root, name)
+            if os.path.realpath(path) == os.path.realpath(login):
+                continue
+            try:  # root で読むので、リンク・普通のファイル以外（FIFO など）は開かない
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except OSError:
+                continue
+            with os.fdopen(fd, "rb") as handle:
+                if stat.S_ISREG(os.fstat(fd).st_mode) and secret in handle.read():
+                    print(path)
 PY
 }
 
@@ -184,6 +235,111 @@ import_keys() {  # import_keys [check]: check は確かめるだけ（何かを�
   done
 }
 
+import_login() {  # import_login [check]: ユーザー本人のログイン（Colab 用の ADC）を root の側に写す（元は確かめの後で消す）
+  local check="${1:-}"
+  [[ -n "$check" ]] || step 'ユーザー本人の Google のログイン（Colab 用）を root だけが読める所へ写す'
+  if [[ ! -f "$login_file" ]]; then
+    [[ -n "$check" ]] && return 0
+    if [[ -f "$login_key" ]]; then same "$login_name: ログインは root の側だけにある"; else same "$login_name: ログイン（$login_file）がない（使っていない）"; fi
+    return 0
+  fi
+  is_login "$login_file" \
+    || die "$login_file が refresh token のあるログイン（type が authorized_user）ではない。移さない（docs/gcp-sa-token.md の「Colab のログイン」）"
+  if [[ -e "$colab_link" || -L "$colab_link" ]] && [[ "$(readlink "$colab_link" 2>/dev/null)" != "$colab_target" ]] \
+    && [[ "$(readlink -f "$colab_link")" != "$(readlink -f "$colab_tool")" ]]; then
+    die "$colab_link が uv tool の colab（$colab_tool）へのリンクではない。中身を確かめてから実行し直す"
+  fi
+  if [[ -f "$login_key" ]]; then
+    cmp -s "$login_file" "$login_key" \
+      || die "$login_name: $login_file と $login_key の中身が違う（ログインし直した？）。今のログインを使うなら root で rm $login_key してから実行し直す（docs/gcp-sa-token.md）"
+    [[ -n "$check" ]] || same "$login_name: $login_key（同じログイン）"
+  elif [[ -z "$check" ]]; then
+    run "install -m 0600 $login_file $login_key" install -m 0600 "$login_file" "$login_key"
+  fi
+}
+
+check_login_token() {  # --apply で、Colab の token ができたことを確かめる（できていなければ作業ユーザーの側の Colab は変えない）
+  ((apply)) || return 0
+  [[ -f "$login_key" ]] || return 0
+  (($(token_left "$login_name") > 0)) \
+    || die "$login_name の token が作れていない（journalctl -u gcp-sa-token-refresh.service）。作業ユーザーの側の Colab（ログイン・colab のリンク）は変えていない"
+}
+
+switch_colab() {
+  step "Colab を token で動かす（~/.local/bin/colab を $colab_target へのリンクにし、作業ユーザーの側のログインを消す）"
+  local login_src="$login_key"
+  [[ -f "$login_src" ]] || login_src="$login_file"  # dry-run では、まだ写していない
+  if [[ ! -f "$login_src" ]]; then
+    same "$login_name: ログインがない（Colab は変えない）"
+    return 0
+  fi
+  local linked=0 leaks=() leak
+  if [[ -L "$colab_link" && "$(readlink "$colab_link")" == "$colab_target" ]]; then
+    linked=1
+  elif [[ -e "$colab_link" || -L "$colab_link" ]] \
+    && ! [[ -L "$colab_link" && "$(readlink -f "$colab_link")" == "$(readlink -f "$colab_tool")" ]]; then
+    die "$colab_link が uv tool の colab（$colab_tool）へのリンクではない。中身を確かめてから実行し直す（作業ユーザーの側の Colab は変えていない）"
+  fi
+  local found
+  found="$(login_leaks "$login_src" "${login_leak_dirs[@]}")" \
+    || die "refresh token が書かれたファイルを探せなかった（$login_src を読めない？）。作業ユーザーの側の Colab は変えていない"
+  mapfile -t leaks < <(grep -vxF -e "$login_file" -e '' <<<"$found" || true)
+  if ((linked)) && [[ ! -f "$login_file" ]] && ((${#leaks[@]} == 0)); then
+    same "$colab_link -> $colab_target、ログインと refresh token の書かれたファイルは作業ユーザーの側にない"
+    return 0
+  fi
+  # 1. ログインを隠した使い捨ての HOME で、root の token だけで見張りの 1 周が通るかを確かめる（通らなければ何も変えない）
+  if ((apply)); then
+    printf '  + (%s) %s --token-dir %s（ログインを隠し、token だけで colab usage・sessions・合図の token を確かめる）\n' \
+      "$user" "$check_colab" "$run_dir/$login_name"
+    # shellcheck disable=SC2086  # check_colab はコマンドと引数（テストで差し替える）
+    as_user $check_colab --token-dir "$run_dir/$login_name" \
+      || die "token だけでは Colab の確かめが通らなかった（上の NG）。作業ユーザーの側の Colab（ログイン・colab のリンク）は変えていない"
+  else
+    printf '  (dry-run) (%s) %s --token-dir %s（ログインを隠し、token だけで colab usage・sessions・合図の token を確かめる。通らなければ以下を行わない）\n' \
+      "$user" "$check_colab" "$run_dir/$login_name"
+  fi
+  # 2. ~/.local/bin/colab を包む形にする（1 回の rename で置き換え、colab が無い瞬間を作らない）
+  if ((linked)); then
+    same "$colab_link -> $colab_target"
+  else
+    run "($user) ln -s $colab_target $colab_link（今のリンクは uv tool の colab）" \
+      as_user sh -c 'ln -sfn "$1" "$2.dotfiles-tmp" && mv -T "$2.dotfiles-tmp" "$2"' _ "$colab_target" "$colab_link"
+  fi
+  # 3. 作業ユーザーが読める所から、ログイン（refresh token）を消す
+  # 作業ユーザーの場所のファイルは作業ユーザーとして消す（root で消すと、途中でリンクに替えられたときに別の所を消す）
+  if [[ -f "$login_file" ]]; then
+    run "($user) rm $login_file（root の側に写した。Colab は token で動く）" as_user rm -f "$login_file"
+  else
+    same "$login_file はない"
+  fi
+  for leak in "${leaks[@]}"; do
+    run "($user) rm $leak（ログインの refresh token が書かれている）" as_user rm -f "$leak"
+  done
+  ((${#leaks[@]})) || same 'ほかに refresh token が書かれたファイルはない（~/.config/gcloud・~/.config/colab-cli）'
+}
+
+restore_login() {  # ログインを作業ユーザーの元の場所に戻し、colab を uv tool のものに戻す（戻し方）
+  step 'ユーザー本人のログイン（Colab 用）を元の場所に戻し、colab を uv tool のものに戻す'
+  if [[ ! -f "$login_key" ]]; then
+    same "$login_name: root の側にログインがない"
+  elif [[ -f "$login_file" ]] && cmp -s "$login_key" "$login_file"; then
+    same "$login_file"
+  elif [[ -f "$login_file" ]]; then
+    die "$login_file が root の側（$login_key）と違う（ログインし直した？）。どちらを残すかを確かめ、要らない方を消してから実行し直す"
+  else
+    run "($user) $login_file にログインを戻す（0600）" \
+      as_user sh -c 'umask 077; mkdir -p "$(dirname "$1")"; cat >"$1"' _ "$login_file" <"$login_key"
+  fi
+  # colab を先に戻す（token のディレクトリが残っている間は、包む形が token を使い続けるため）
+  if [[ -L "$colab_link" && "$(readlink "$colab_link")" == "$colab_target" ]]; then
+    run "($user) ln -s $colab_tool $colab_link（uv tool の colab に戻す）" \
+      as_user sh -c 'ln -sfn "$1" "$2.dotfiles-tmp" && mv -T "$2.dotfiles-tmp" "$2"' _ "$colab_tool" "$colab_link"
+  else
+    same "$colab_link は $colab_target へのリンクではない"
+  fi
+}
+
 unset_token_files() {  # unset_token_files <gcloud の設定ディレクトリ>: どの configuration にも auth/access_token_file を残さない
   local file cname
   for file in "$1"/configurations/config_*; do
@@ -248,7 +404,7 @@ link_shim() {
 show_status() {
   step 'token の状態'
   local entry name left
-  for entry in "${accounts[@]}"; do
+  for entry in "${accounts[@]}" "$login_name||"; do
     IFS='|' read -r name _ _ <<<"$entry"
     [[ -f "$keys_dir/$name.json" ]] || continue
     left="$(token_left "$name")"
@@ -259,13 +415,17 @@ show_status() {
 case "$mode" in
   install)
     import_keys check
+    import_login check
     install_root_files
     import_keys
+    import_login
     step 'token を作る'
     refresh_now
     check_tokens
     link_shim  # 鍵を消す前に、token を渡すリンクを置く（置けなければ鍵を消さずに止まる）
     switch_gcloud
+    check_login_token
+    switch_colab  # token だけで Colab が動くことを確かめてから、colab のリンクを替え、ログインを消す
     ;;
   install-key)
     [[ "$key_name" =~ ^(dev-infra-viewer|dev-deployer|hc-remote-runner)$ ]] \
@@ -310,6 +470,12 @@ case "$mode" in
       printf '  (dry-run) systemctl start gcp-sa-token-refresh.service（新しい鍵で token を作る。作れなければ古い鍵に戻す）\n'
     fi
     ;;
+  uninstall-login)
+    restore_login
+    step 'root の側のログインと Colab の token を消す（SA の鍵と token はそのまま）'
+    remove_path "$login_key"
+    remove_path "$run_dir/$login_name"
+    ;;
   uninstall)
     step '鍵を作業ユーザーの元の場所に戻し、gcloud の設定を鍵に戻す'
     for entry in "${accounts[@]}"; do
@@ -327,6 +493,7 @@ case "$mode" in
           as_user env CLOUDSDK_CONFIG="$gcloud_dir" "$gcloud_bin" auth activate-service-account --key-file "$user_key"
       fi
     done
+    restore_login
     step 'root の側を外す'
     for name in gcp-sa-token-refresh.timer gcp-sa-token-refresh.socket; do
       if systemctl is-enabled --quiet "$name" 2>/dev/null || systemctl is-active --quiet "$name" 2>/dev/null; then
@@ -351,7 +518,7 @@ case "$mode" in
     ;;
 esac
 
-[[ "$mode" == uninstall ]] || show_status
+[[ "$mode" == uninstall* ]] || show_status
 if ((apply)); then
   printf '\n完了。dev の作業ユーザーで次を実行して確かめる: bash %s/wsl/dev/verify-dev-boundary.sh\n' "$repo"
 else
