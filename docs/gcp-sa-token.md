@@ -38,7 +38,7 @@ root: /etc/gcp-sa-token/keys/<名前>.json（SA の鍵。root だけが読める
 | 1 つの gcloud のコマンド | 始めるときの token だけを使う（途中で読み直さない）。始めるときに残りが 30 分より短ければ、shim が作り直してから動かす。30 分を超えるコマンド（長い `gcloud builds submit` のログの表示など）は途中で token が切れることがある。ビルドそのものは GCP の側で続くので、`gcloud builds describe <ID>` で結果を見る |
 | dev の起動の直後 | `/run` は空。timer が起動の 15 秒後に作る。それより前の最初の gcloud は、shim が socket で作り直しを頼み、できるまで待つ（最大 30 秒） |
 | PC のスリープ明け | timer は時計の時刻（`OnCalendar`）で動くので、時計が進むと過ぎた分がすぐ動く。その前の gcloud は shim が待つ（最大 30 秒）。shim の判断は dev の時計に頼る（2026-12-12 の dev の時計は Google の `Date` と秒まで同じだった） |
-| 作り直せない（通信がない、鍵が無効） | 残りが 60 秒以上あれば警告して動かす。なければ理由と確かめ方を出して終了コード 1（本物の gcloud を動かさない） |
+| 作り直せない（通信がない、鍵が無効） | 残りが 60 秒以上あれば警告して動かす。なければ理由と確かめ方を出して終了コード 1（本物の gcloud を動かさない）。token を使わないコマンド（`gcloud config …`・`version`・`help`・`topic`・`info`・`components`）は確かめずに動かす。root の作り直しは鍵ごとに最大 10 秒待つ |
 | sandbox の中（下） | socket に繋げないので作り直しを頼めない。timer が作り直すので、期限の切れた token を見るのは、起動・スリープ明けの後、timer が動くまでの約 1 分（timer の 15 秒・ずれ 30 秒と、作るのにかかる時間）だけ |
 
 ## 鍵を使っている所（洗い出し、2026-12-12）
@@ -109,7 +109,7 @@ systemctl list-timers gcp-sa-token-refresh.timer
 
 ### 3. 古い鍵を admin で作り直す（admin と Windows の PowerShell）
 
-1 で root の側に写した鍵は、今まで作業ユーザーが読めていた鍵です。漏れていてもよいように、admin で新しい鍵を作って dev の root に直接渡し、古い鍵を消します（新しい鍵は作業ユーザーの場所を通らない）。SA・IAM は変えません。`dev-deployer` の例です。`dev-infra-viewer` は、path を `~/.config/dev-infra/gcp-viewer-key.json`、SA を `dev-infra-viewer@…`、`--install-key` の名前を `dev-infra-viewer` に読み替えて、同じことを行います。
+1 で root の側に写した鍵は、今まで作業ユーザーが読めていた鍵です。漏れていてもよいように、admin で新しい鍵を作って dev の root に直接渡し、古い鍵を消します（新しい鍵は作業ユーザーの場所を通らない）。1 の `auth revoke` は gcloud の中の写しを消しますが、gcloud のデータベースのファイルには消した行の残りが読める形で残ることがあるので、古い鍵を使えなくするのはこの手順です。SA・IAM は変えません。`dev-deployer` の例です。`dev-infra-viewer` は、path を `~/.config/dev-infra/gcp-viewer-key.json`、SA を `dev-infra-viewer@…`、`--install-key` の名前を `dev-infra-viewer` に読み替えて、同じことを行います。
 
 admin（`Ubuntu-24.04`）の端末:
 
@@ -133,7 +133,7 @@ rm ~/.config/dev-deployer/gcp-deployer-key.old.json
 gcloud iam service-accounts keys list --iam-account=dev-deployer@first-impression-490413.iam.gserviceaccount.com --managed-by=user
 ```
 
-最後の行で、ユーザーが作った鍵が 1 つだけになっていることを確かめ、Windows の PowerShell で `wsl --terminate Ubuntu-24.04` を実行します。`--install-key` は、標準入力が `type` が `service_account` で `client_email` がその名前の SA の鍵でなければ、何も変えずに止まります。
+最後の行で、ユーザーが作った鍵が 1 つだけになっていることを確かめ、Windows の PowerShell で `wsl --terminate Ubuntu-24.04` を実行します。`--install-key` は、標準入力が `type` が `service_account` で `client_email` がその名前の SA の鍵でなければ、何も変えずに止まります（PowerShell が付ける先頭の BOM は読み飛ばす）。新しい鍵で token を作れなければ（GCP で無効、作ってすぐでまだ効かない、など）、古い鍵と token に戻して止まるので、数分待ってから PowerShell の 1 行目をやり直します。
 
 ### 4. sandbox の手動セッションから gcloud の読み取りを通す（dev の端末、任意）
 

@@ -39,15 +39,21 @@ ini_value() {  # ini_value <file> <section> <key>
 # このコマンドが使う access token のファイル（なければ空）。優先順は gcloud と同じ: フラグ > 環境変数 > 設定。
 token_file=""
 configuration=""
+command_group=""  # 最初のコマンドの語（config・version など）
 args=("$@")
 for ((i = 0; i < ${#args[@]}; i++)); do
   case "${args[i]}" in
     --access-token-file=*) token_file="${args[i]#*=}" ;;
-    --access-token-file) token_file="${args[i + 1]:-}" ;;
+    --access-token-file) token_file="${args[i + 1]:-}"; i=$((i + 1)) ;;
     --configuration=*) configuration="${args[i]#*=}" ;;
-    --configuration) configuration="${args[i + 1]:-}" ;;
+    --configuration) configuration="${args[i + 1]:-}"; i=$((i + 1)) ;;
+    --project|--account|--verbosity|--format|--impersonate-service-account|--billing-project|--flags-file|--trace-token)
+      i=$((i + 1)) ;;
+    -*) ;;
+    *) [[ -n "$command_group" ]] || command_group="${args[i]}" ;;
   esac
 done
+explicit_configuration="${configuration:-${CLOUDSDK_ACTIVE_CONFIG_NAME:-}}"
 config_dir="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}"
 if [[ -z "$token_file" ]]; then
   token_file="${CLOUDSDK_AUTH_ACCESS_TOKEN_FILE:-}"
@@ -61,9 +67,11 @@ if [[ -z "$token_file" ]]; then
   config_file="$config_dir/configurations/config_$configuration"
   if [[ -r "$config_file" ]]; then
     token_file="$(ini_value "$config_file" auth access_token_file)"
-  elif [[ -z "${CLOUDSDK_CONFIG:-}" && -r "$token_root/$sandbox_token/token" ]]; then
+  elif [[ -z "${CLOUDSDK_CONFIG:-}" && -z "$explicit_configuration" && ! -r "$config_dir/configurations" \
+    && -r "$token_root/$sandbox_token/token" ]]; then
     # Claude Code の sandbox は ~/.config/gcloud を隠す。読み取り専用の token と project を環境変数で渡す
     # （gcloud は設定のディレクトリに書けなくても動く。ログのファイルは作らない）。
+    # 設定のディレクトリが読めるのに設定がない（--configuration の打ち間違いなど）ときは、ここに来ない。
     token_file="$token_root/$sandbox_token/token"
     export CLOUDSDK_AUTH_ACCESS_TOKEN_FILE="$token_file"
     export CLOUDSDK_CORE_PROJECT="${CLOUDSDK_CORE_PROJECT:-$sandbox_project}"
@@ -100,6 +108,9 @@ print(lines[-1] if lines else "返事がなかった")
 sys.exit(0 if lines and lines[-1].startswith("ok") else 1)
 PY
 }
+
+# token を使わないコマンド（設定の読み書き・版・説明）は確かめずに動かす
+case "$command_group" in config|version|help|topic|info|components) token_file="" ;; esac
 
 if [[ "$token_file" == "$token_root"/*/token ]]; then
   token_dir="${token_file%/token}"

@@ -138,6 +138,19 @@ make_token dev-deployer 600; make_token dev-infra-viewer 3000; rm -f "$log"
 shim gcloud --configuration other run jobs list >/dev/null
 [[ "$(connections)" == 1 ]] && ok '--configuration の設定の token を確かめる' || ng "--configuration: 接続 $(connections)"
 
+# 10b. token を使わないコマンド（config・version）は、期限が切れていても確かめずに動かす
+make_token dev-infra-viewer -10; stop_server; rm -f "$log"
+status=0; out="$(shim gcloud --project p config get account)" || status=$?
+[[ $status == 0 && "$out" == "REAL token= project= args=--project p config get account" ]] \
+  && ok 'token を使わないコマンドは確かめない' || ng "token を使わないコマンド: status=$status $out"
+start_server ok
+
+# 10c. 設定のディレクトリが読めるのに --configuration の設定がない（打ち間違い）: viewer の token に切り替えない
+make_token dev-infra-viewer 3000
+out="$(shim gcloud --configuration typo run jobs list)"
+[[ "$out" == "REAL token= project= args=--configuration typo run jobs list" ]] \
+  && ok '--configuration の打ち間違いで viewer に切り替えない' || ng "打ち間違い: $out"
+
 # 11. sandbox（~/.config/gcloud が読めない）: 読み取り専用の token と project を環境変数で渡す
 rm -rf "$home/.config/gcloud"; make_token dev-infra-viewer 3000
 out="$(shim gcloud run jobs list)"

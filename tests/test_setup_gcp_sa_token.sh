@@ -201,6 +201,29 @@ status=0
 out="$(PATH="$fakes:$PATH" FAKE_LOG="$fixture/case$case_no/log" GCP_SA_TOKEN_TEST_ROOT="$case_root" GCP_SA_TOKEN_TEST_HOME="$case_home" \
   GCP_SA_TOKEN_GCLOUD="$fakes/gcloud" bash "$setup" --install-key dev-infra-viewer --apply <"$fixture/new-key.json" 2>&1)" || status=$?
 check '--install-key は名前の違う鍵を断る' bash -c '[[ "$1" == 1 && "$2" == *"dev-infra-viewer の SA の鍵ではない"* ]]' _ "$status" "$out"
+# 新しい鍵で token を作れない: 古い鍵と token に戻して止まる
+cp "$case_root/etc/gcp-sa-token/keys/dev-deployer.json" "$fixture/current-key.json"
+cp "$case_root/run/gcp-sa-token/dev-deployer/token" "$fixture/current-token"
+user_key dev-deployer "$fixture/bad-key.json"
+printf '  ' >>"$fixture/bad-key.json"
+status=0
+out="$(FAKE_NO_TOKEN=1 PATH="$fakes:$PATH" FAKE_LOG="$fixture/case$case_no/log" GCP_SA_TOKEN_TEST_ROOT="$case_root" GCP_SA_TOKEN_TEST_HOME="$case_home" \
+  GCP_SA_TOKEN_GCLOUD="$fakes/gcloud" bash "$setup" --install-key dev-deployer --apply <"$fixture/bad-key.json" 2>&1)" || status=$?
+check '新しい鍵で token を作れなければ止まる' bash -c '[[ "$1" == 1 && "$2" == *"古い鍵と token に戻した"* ]]' _ "$status" "$out"
+check '新しい鍵で token を作れなければ古い鍵に戻す' cmp -s "$fixture/current-key.json" "$case_root/etc/gcp-sa-token/keys/dev-deployer.json"
+check '新しい鍵で token を作れなければ古い token を残す' cmp -s "$fixture/current-token" "$case_root/run/gcp-sa-token/dev-deployer/token"
+check '脇に置いたものを残さない' test -z "$(find "$case_root" -name '*.prev')"
+# Windows の PowerShell を通して BOM が付いた鍵も入れられる
+{ printf '\xef\xbb\xbf'; cat "$fixture/new-key.json"; printf ' '; } >"$fixture/bom-key.json"
+status=0
+out="$(PATH="$fakes:$PATH" FAKE_LOG="$fixture/case$case_no/log" GCP_SA_TOKEN_TEST_ROOT="$case_root" GCP_SA_TOKEN_TEST_HOME="$case_home" \
+  GCP_SA_TOKEN_GCLOUD="$fakes/gcloud" bash "$setup" --install-key dev-deployer --apply <"$fixture/bom-key.json" 2>&1)" || status=$?
+check 'BOM の付いた鍵も入れられる' bash -c '[[ "$1" == 0 ]] && cmp -s "$2" "$3"' _ "$status" "$fixture/bom-key.json" "$case_root/etc/gcp-sa-token/keys/dev-deployer.json"
+cp "$fixture/new-key.json" "$case_root/etc/gcp-sa-token/keys/dev-deployer.json"
+# unit が変わっていれば、動いている socket と timer を読み直す
+printf '# changed\n' >>"$case_root/etc/systemd/system/gcp-sa-token-refresh.timer"
+run_setup --apply
+check 'unit が変われば socket と timer を restart する' bash -c '[[ "$1" == 0 ]] && grep -q "systemctl restart gcp-sa-token-refresh.timer" "$2"' _ "$status" "$fixture/case$case_no/log"
 
 # 8. --uninstall: dry-run は何も変えず、--apply で元の形（作業ユーザーの鍵と gcloud の鍵）に戻す
 before="$(snapshot)"

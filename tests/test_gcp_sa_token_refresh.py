@@ -159,6 +159,14 @@ class RefreshTest(unittest.TestCase):
             self.assertNotIn("eyJ", text)  # JWT（assertion）を出さない
         self.assertFalse((self.out / "dev-deployer/token").exists())
 
+    def test_reads_a_key_with_a_bom(self):
+        self.add_key("dev-deployer")  # Windows の PowerShell を通した鍵は先頭に BOM が付くことがある
+        path = self.keys / "dev-deployer.json"
+        path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
+        done = self.refresh()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(TokenEndpoint.calls[0]["verified"])
+
     def test_rejects_a_key_that_is_not_a_service_account(self):
         self.add_key("dev-deployer", type="authorized_user")
         done = self.refresh()

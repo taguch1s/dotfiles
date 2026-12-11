@@ -88,7 +88,8 @@ key_email() {  # key_email <鍵の JSON>: type が service_account の鍵の cli
   /usr/bin/python3 -I - "$1" <<'PY' 2>/dev/null
 import json, sys
 try:
-    data = json.load(open(sys.argv[1]))
+    # Windows の PowerShell を通した鍵は先頭に BOM が付くことがある
+    data = json.load(open(sys.argv[1], encoding="utf-8-sig"))
 except (OSError, ValueError):
     sys.exit(1)
 if isinstance(data, dict) and data.get("type") == "service_account" and isinstance(data.get("client_email"), str):
@@ -146,7 +147,11 @@ install_root_files() {
   local name
   for name in gcp-sa-token-refresh.socket gcp-sa-token-refresh.timer; do
     if systemctl is-enabled --quiet "$name" 2>/dev/null && systemctl is-active --quiet "$name" 2>/dev/null; then
-      same "$name（有効・動作中）"
+      if ((changed)); then
+        run "systemctl restart $name（unit が変わったので読み直す）" systemctl restart "$name"
+      else
+        same "$name（有効・動作中）"
+      fi
     else
       run "systemctl enable --now $name" systemctl enable --now "$name"
     fi
@@ -192,12 +197,12 @@ switch_gcloud() {
       ((left > 0)) || die "$name の token が作れていない（journalctl -u gcp-sa-token-refresh.service を確かめる）。gcloud の設定と鍵は変えていない"
     fi
     if [[ -d "$gcloud_dir" ]]; then
-      current="$(as_user env CLOUDSDK_CONFIG="$gcloud_dir" CLOUDSDK_ACTIVE_CONFIG_NAME=default "$gcloud_bin" config get auth/access_token_file 2>/dev/null || true)"
+      current="$(as_user env CLOUDSDK_CONFIG="$gcloud_dir" "$gcloud_bin" config get auth/access_token_file 2>/dev/null || true)"
       if [[ "$current" == "$token" ]]; then
         same "$gcloud_dir: auth/access_token_file = $token"
       else
         run "($user) CLOUDSDK_CONFIG=$gcloud_dir gcloud config set auth/access_token_file $token" \
-          as_user env CLOUDSDK_CONFIG="$gcloud_dir" CLOUDSDK_ACTIVE_CONFIG_NAME=default "$gcloud_bin" config set auth/access_token_file "$token"
+          as_user env CLOUDSDK_CONFIG="$gcloud_dir" "$gcloud_bin" config set auth/access_token_file "$token"
       fi
       if gcloud_has_account "$gcloud_dir" "$sa"; then
         run "($user) CLOUDSDK_CONFIG=$gcloud_dir gcloud auth revoke $sa（手元の資格情報を消すだけ。GCP の鍵は消えない）" \
@@ -260,13 +265,33 @@ case "$mode" in
     email="$(key_email "$incoming")"
     [[ "$email" == "$key_name@$project.iam.gserviceaccount.com" ]] \
       || die "標準入力が $key_name の SA の鍵ではない（type が service_account で client_email が $key_name@$project… の鍵だけを入れる）"
-    if [[ -f "$keys_dir/$key_name.json" ]] && cmp -s "$incoming" "$keys_dir/$key_name.json"; then
-      same "$keys_dir/$key_name.json（同じ鍵）"
+    key="$keys_dir/$key_name.json"
+    if [[ -f "$key" ]] && cmp -s "$incoming" "$key"; then
+      same "$key（同じ鍵）"
+      refresh_now
+    elif ((apply)); then
+      # 古い鍵と token を脇に置き、新しい鍵で token を作れたら消す。作れなければ古い鍵と token に戻す。
+      # 古い token の残りが長くても新しい鍵で作り直すよう、token は脇に置く（作り直しは残りの短いものだけを作る）。
+      [[ ! -f "$key" ]] || cp -p "$key" "$key.prev"
+      [[ ! -d "$run_dir/$key_name" ]] || { rm -rf "${run_dir:?}/.$key_name.prev"; mv "$run_dir/$key_name" "$run_dir/.$key_name.prev"; }
+      printf '  + install -m 0600 <標準入力> %s（古い鍵は %s.prev に置き、新しい鍵で token を作れたら消す）\n' "$key" "$key"
+      install -m 0600 "$incoming" "$key"
+      printf '  + systemctl start gcp-sa-token-refresh.service（新しい鍵で token を作る）\n'
+      # ほかの鍵の失敗で start が失敗しても、この名前の token ができていれば新しい鍵は使える（古い token は脇に置いてある）
+      systemctl start gcp-sa-token-refresh.service || true
+      if [[ -s "$run_dir/$key_name/token" ]]; then
+        rm -f "$key.prev"
+        rm -rf "${run_dir:?}/.$key_name.prev"
+      else
+        if [[ -f "$key.prev" ]]; then mv "$key.prev" "$key"; else rm -f "$key"; fi
+        rm -rf "${run_dir:?}/$key_name"
+        [[ ! -d "$run_dir/.$key_name.prev" ]] || mv "$run_dir/.$key_name.prev" "$run_dir/$key_name"
+        die "新しい鍵で token を作れなかった（journalctl -u gcp-sa-token-refresh.service）。古い鍵と token に戻した。GCP で鍵が有効か、作ってすぐなら数分待ってからやり直す"
+      fi
     else
-      run "install -m 0600 <標準入力> $keys_dir/$key_name.json" install -m 0600 "$incoming" "$keys_dir/$key_name.json"
-      run 'systemctl start gcp-sa-token-refresh.service の前に古い token を消す' rm -rf "${run_dir:?}/$key_name"
+      printf '  (dry-run) install -m 0600 <標準入力> %s（古い鍵は token を作れるまで残す）\n' "$key"
+      printf '  (dry-run) systemctl start gcp-sa-token-refresh.service（新しい鍵で token を作る。作れなければ古い鍵に戻す）\n'
     fi
-    refresh_now
     ;;
   uninstall)
     step '鍵を作業ユーザーの元の場所に戻し、gcloud の設定を鍵に戻す'
@@ -281,9 +306,9 @@ case "$mode" in
       fi
       if [[ -d "$gcloud_dir" ]]; then
         run "($user) CLOUDSDK_CONFIG=$gcloud_dir gcloud config unset auth/access_token_file" \
-          as_user env CLOUDSDK_CONFIG="$gcloud_dir" CLOUDSDK_ACTIVE_CONFIG_NAME=default "$gcloud_bin" config unset auth/access_token_file
+          as_user env CLOUDSDK_CONFIG="$gcloud_dir" "$gcloud_bin" config unset auth/access_token_file
         run "($user) CLOUDSDK_CONFIG=$gcloud_dir gcloud auth activate-service-account --key-file $user_key" \
-          as_user env CLOUDSDK_CONFIG="$gcloud_dir" CLOUDSDK_ACTIVE_CONFIG_NAME=default "$gcloud_bin" auth activate-service-account --key-file "$user_key"
+          as_user env CLOUDSDK_CONFIG="$gcloud_dir" "$gcloud_bin" auth activate-service-account --key-file "$user_key"
       fi
     done
     step 'root の側を外す'
