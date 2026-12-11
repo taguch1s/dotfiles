@@ -184,22 +184,28 @@ import_keys() {  # import_keys [check]: check は確かめるだけ（何かを�
   done
 }
 
+unset_token_files() {  # unset_token_files <gcloud の設定ディレクトリ>: どの configuration にも auth/access_token_file を残さない
+  local file cname
+  for file in "$1"/configurations/config_*; do
+    [[ -f "$file" ]] && grep -qE '^[[:space:]]*access_token_file[[:space:]]*=' "$file" || continue
+    cname="${file##*/config_}"
+    run "($user) CLOUDSDK_CONFIG=$1 gcloud --configuration $cname config unset auth/access_token_file（鍵を渡す呼び出しより優先されるので消す）" \
+      as_user env CLOUDSDK_CONFIG="$1" "$gcloud_bin" --configuration "$cname" config unset auth/access_token_file
+  done
+}
+
 switch_gcloud() {
   # token は gcloud の設定に書かない。設定の auth/access_token_file は、呼び出し元が渡す鍵
   # （CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE。mlbot-dev の Colab など）より優先され、その呼び出しまで別の SA で動かすため。
   # token は ~/.local/bin/gcloud が、呼び出し元が自分の資格情報を渡さないときだけ環境変数で渡す。
   step 'gcloud の中の鍵を消し、作業ユーザーの側の鍵を消す（token は ~/.local/bin/gcloud が渡す）'
-  local entry name user_key gcloud_dir sa current
+  local entry name user_key gcloud_dir sa
   for entry in "${accounts[@]}"; do
     IFS='|' read -r name user_key gcloud_dir <<<"$entry"
     [[ -f "$keys_dir/$name.json" || -f "$user_key" ]] || continue
     sa="$name@$project.iam.gserviceaccount.com"
     if [[ -d "$gcloud_dir" ]]; then
-      current="$(as_user env CLOUDSDK_CONFIG="$gcloud_dir" "$gcloud_bin" config get auth/access_token_file 2>/dev/null || true)"
-      if [[ -n "$current" ]]; then
-        run "($user) CLOUDSDK_CONFIG=$gcloud_dir gcloud config unset auth/access_token_file（鍵を渡す呼び出しより優先されるので消す）" \
-          as_user env CLOUDSDK_CONFIG="$gcloud_dir" "$gcloud_bin" config unset auth/access_token_file
-      fi
+      unset_token_files "$gcloud_dir"
       if gcloud_has_account "$gcloud_dir" "$sa"; then
         run "($user) CLOUDSDK_CONFIG=$gcloud_dir gcloud auth revoke $sa（手元の資格情報を消すだけ。GCP の鍵は消えない）" \
           as_user env CLOUDSDK_CONFIG="$gcloud_dir" "$gcloud_bin" auth revoke "$sa" --quiet
@@ -316,8 +322,7 @@ case "$mode" in
           as_user sh -c 'umask 077; mkdir -p "$(dirname "$1")"; cat >"$1"' _ "$user_key" <"$keys_dir/$name.json"
       fi
       if [[ -d "$gcloud_dir" ]]; then
-        run "($user) CLOUDSDK_CONFIG=$gcloud_dir gcloud config unset auth/access_token_file" \
-          as_user env CLOUDSDK_CONFIG="$gcloud_dir" "$gcloud_bin" config unset auth/access_token_file
+        unset_token_files "$gcloud_dir"
         run "($user) CLOUDSDK_CONFIG=$gcloud_dir gcloud auth activate-service-account --key-file $user_key" \
           as_user env CLOUDSDK_CONFIG="$gcloud_dir" "$gcloud_bin" auth activate-service-account --key-file "$user_key"
       fi

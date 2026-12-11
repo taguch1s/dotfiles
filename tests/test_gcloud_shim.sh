@@ -158,6 +158,11 @@ own_cases=(
   'CLOUDSDK_ACTIVE_CONFIG_NAME=other gcloud storage ls'
   "CLOUDSDK_CONFIG=$home/.config/mlbot/gcloud gcloud logging write l m"
   'gcloud auth application-default print-access-token'
+  'gcloud --user-output-enabled false auth application-default print-access-token'
+  'gcloud --flags-file=/f.yaml storage ls'
+  'gcloud --flags-file /f.yaml storage ls'
+  'gcloud storage ls --account=x@y'
+  'gcloud storage ls --access-token-file=/other/token'
 )
 for case in "${own_cases[@]}"; do
   read -r -a words <<<"$case"
@@ -172,7 +177,20 @@ out="$(shim gcloud storage ls)"
 make_config "$home/.config/gcloud" mlbot-colab@first-impression-490413.iam.gserviceaccount.com
 out="$(shim gcloud storage ls)"
 [[ "$out" == "REAL token= project= args=storage ls" ]] && ok '設定の account が別の主体なら渡さない' || ng "設定の account: $out"
+# 既定の設定に鍵・なりすまし・token がある
+for key in credential_file_override impersonate_service_account access_token_file; do
+  make_config "$home/.config/gcloud"
+  printf '[auth]\n%s = /x\n' "$key" >>"$home/.config/gcloud/configurations/config_default"
+  out="$(shim gcloud storage ls)"
+  [[ "$out" == "REAL token= project= args=storage ls" ]] && ok "設定に $key があれば渡さない" || ng "設定の $key: $out"
+done
 make_config "$home/.config/gcloud"
+
+# 10a. -- より後（ssh などに渡す引数）は見ない: 呼び出し元の資格情報と数えず、token を渡す
+make_token dev-infra-viewer 3000
+out="$(shim gcloud compute ssh vm -- --account=x)"
+[[ "$out" == "REAL token=$viewer project= args=compute ssh vm -- --account=x" ]] && ok '-- より後の引数は見ない' || ng "-- の後: $out"
+make_token dev-infra-viewer -10
 
 # 10b. token を使わないコマンド（config・version）は、期限が切れていても確かめずに動かす
 status=0; out="$(shim gcloud --project p config get account)" || status=$?

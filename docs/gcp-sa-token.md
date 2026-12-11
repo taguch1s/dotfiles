@@ -23,7 +23,9 @@ root: /etc/gcp-sa-token/keys/<名前>.json（SA の鍵。root だけが読める
 
 token は gcloud の設定（`auth/access_token_file`）には書きません。gcloud はこの設定を、呼び出し元が渡す鍵（`CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`・`--credential-file-override`）より優先するので、設定に書くと、Colab の鍵で動く mlbot-dev の呼び出しまで `dev-infra-viewer`（読み取りだけ）で動いて書き込めなくなります。環境変数 `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` も同じく鍵より優先されるので、shim は次のどれかがあれば token を渡しません（呼び出し元の主体のまま動く）:
 
-- フラグ `--credential-file-override`・`--account`・`--impersonate-service-account`・`--access-token-file`
+- フラグ `--credential-file-override`・`--account`・`--impersonate-service-account`・`--access-token-file`・`--flags-file`（中身は読まないので、あれば渡さない）。`--` より後（`compute ssh` が ssh に渡す引数）は見ない
+- 既定の設定の `auth/credential_file_override`・`auth/impersonate_service_account`・`auth/access_token_file`
+- `auth application-default …`（ユーザー本人の ADC を使う。Colab の runtime を生かす合図）
 - 環境変数 `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`・`CLOUDSDK_CORE_ACCOUNT`・`CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT`・`CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`（空は無いのと同じ）
 - `default` 以外の configuration（`--configuration`・`CLOUDSDK_ACTIVE_CONFIG_NAME`・`gcloud config configurations activate`）
 - 設定の `account` が、その設定の token の SA 以外（ユーザーが別の主体を選んでいる）
@@ -103,16 +105,16 @@ Claude Code 2.1.341 から、sandbox の中のコマンドは `~/.config/gcloud`
 wsl -d dev -- git -C /home/issei/dotfiles-main pull --ff-only
 wsl -d dev -u root -- bash /home/issei/dotfiles-main/wsl/dev/setup-gcp-sa-token.sh
 wsl -d dev -u root -- bash /home/issei/dotfiles-main/wsl/dev/setup-gcp-sa-token.sh --apply
-wsl -d dev -- bash /home/issei/dotfiles-main/wsl/dev/verify-dev-boundary.sh
+wsl -d dev -- bash -lc 'bash /home/issei/dotfiles-main/wsl/dev/verify-dev-boundary.sh'
 ```
 
-- 2 行目は dry-run です（何も変えない。作業ユーザーとして gcloud の読み取りを 2 つ呼ぶので、gcloud のログのファイルだけが増える）。表示の `(dry-run) …` の行が、上から順に次のものだけであることを確かめます。root で動かすスクリプトは作業ユーザーが書き換えられる checkout にあるので、dry-run の表示がこれと違えば `--apply` しないでください。
+- 2 行目は dry-run です（何も変えない。作業ユーザーとして gcloud の読み取り `auth list` を呼ぶことがあり、そのときは gcloud のログのファイルだけが増える）。表示の `(dry-run) …` の行が、上から順に次のものだけであることを確かめます。root で動かすスクリプトは作業ユーザーが書き換えられる checkout にあるので、dry-run の表示がこれと違えば `--apply` しないでください。
   1. root の側のファイル 6 つの `install`（`/usr/local/sbin/gcp-sa-token-refresh`、`/etc/systemd/system/gcp-sa-token-refresh.service`・`gcp-sa-token-refresh@.service`・`.socket`・`.timer`、`/etc/tmpfiles.d/gcp-sa-token.conf`）
   2. `install -d -m 0700 /etc/gcp-sa-token/keys`、`systemctl daemon-reload`、`systemd-tmpfiles --create …`、`systemctl enable --now` の socket と timer
   3. 鍵 2 つの写し（`install -m 0600 ~/.config/dev-infra/gcp-viewer-key.json …`・`~/.config/dev-deployer/gcp-deployer-key.json …`）。`hc-remote-runner` は「変更なし: 鍵がない」
   4. `systemctl start gcp-sa-token-refresh.service`（token を今すぐ作る）
   5. `(issei) ln -s /home/issei/dotfiles-main/.local/bin/gcloud /home/issei/.local/bin/gcloud`
-  6. 既定の gcloud と deploy の gcloud の `auth revoke dev-infra-viewer@…`・`auth revoke dev-deployer@…` と、鍵 2 つの `rm`
+  6. 鍵ごとに 2 行ずつ: 既定の gcloud の `auth revoke dev-infra-viewer@…` と `rm ~/.config/dev-infra/gcp-viewer-key.json`、deploy の gcloud の `auth revoke dev-deployer@…` と `rm ~/.config/dev-deployer/gcp-deployer-key.json`。設定に `auth/access_token_file` が残っていれば、その前に `gcloud --configuration <名前> config unset auth/access_token_file` も出る（今の dev には無い）
 
   gcloud の設定の `config set` は出ません（token は設定に書かない。上の「仕組み」）。
 - 3 行目は、鍵を root の側に写し、すべての token を作れたことを確かめてから、`~/.local/bin/gcloud` のリンクを置き、作業ユーザーの側の鍵（鍵のファイルと gcloud の中の写し）を消します。token が作れない、またはリンクを置けない（別のものがある）ときは、作業ユーザーの側（gcloud・鍵・リンク）を変えずに止まります。何度実行しても同じ状態になります。
@@ -181,7 +183,7 @@ python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); l=d["sandbox"]
 ```powershell
 wsl -d dev -u root -- bash /home/issei/dotfiles-main/wsl/dev/setup-gcp-sa-token.sh --uninstall
 wsl -d dev -u root -- bash /home/issei/dotfiles-main/wsl/dev/setup-gcp-sa-token.sh --uninstall --apply
-wsl -d dev -- bash /home/issei/dotfiles-main/wsl/dev/verify-dev-boundary.sh
+wsl -d dev -- bash -lc 'bash /home/issei/dotfiles-main/wsl/dev/verify-dev-boundary.sh'
 ```
 
 root の側の鍵（3 で作り直していれば新しい鍵）を作業ユーザーの元の場所（0600）に戻し、gcloud に鍵を入れ直し（`activate-service-account`。設定に `auth/access_token_file` が残っていれば `config unset` も表示する）、root の側のファイル・systemd・`~/.local/bin/gcloud` のリンクを外します。Colab の鍵と設定は、入れるときにも戻すときにも変えません。1 行目の dry-run で、戻すものを確かめてから 2 行目を実行します。戻した後の `verify-dev-boundary.sh` は、作業ユーザーが読める鍵を NG にします（戻した状態は Issue #107 の前の状態）。

@@ -54,16 +54,20 @@ configuration=""
 own_credential=""      # 呼び出し元が渡した自分の資格情報（あれば token を渡さない）
 command_group=""       # 最初のコマンドの語（config・version など）
 command_sub=""         # 2 つ目のコマンドの語
+uses_adc=""            # 引数に auth application-default が続いて並ぶ
 args=("$@")
 for ((i = 0; i < ${#args[@]}; i++)); do
+  [[ "${args[i]}" != auth || "${args[i + 1]:-}" != application-default ]] || uses_adc=1
   case "${args[i]}" in
+    --) break ;;  # これより後は gcloud ではなく、ssh などに渡す引数
+    --flags-file|--flags-file=*) own_credential="${args[i]%%=*}（中の資格情報は読まない）"; [[ "${args[i]}" == *=* ]] || i=$((i + 1)) ;;
     --access-token-file=*) token_file="${args[i]#*=}" ;;
     --access-token-file) token_file="${args[i + 1]:-}"; i=$((i + 1)) ;;
     --configuration=*) configuration="${args[i]#*=}" ;;
     --configuration) configuration="${args[i + 1]:-}"; i=$((i + 1)) ;;
     --credential-file-override=*|--account=*|--impersonate-service-account=*) own_credential="${args[i]%%=*}" ;;
     --credential-file-override|--account|--impersonate-service-account) own_credential="${args[i]}"; i=$((i + 1)) ;;
-    --project|--verbosity|--format|--billing-project|--flags-file|--trace-token|--region|--zone|--location)
+    --project|--verbosity|--format|--billing-project|--trace-token|--region|--zone|--location)
       i=$((i + 1)) ;;
     -*) ;;
     *) if [[ -z "$command_group" ]]; then command_group="${args[i]}"; elif [[ -z "$command_sub" ]]; then command_sub="${args[i]}"; fi ;;
@@ -83,15 +87,20 @@ fi
 # token を使わないコマンド（設定の読み書き・版・説明）と、ユーザー本人の ADC を使う auth application-default
 # （mlbot-dev の Colab の runtime を生かす合図）には渡さない
 case "$command_group" in config|version|help|topic|info|components) own_credential="${own_credential:-なし（token を使わないコマンド）}" ;; esac
-[[ "$command_group $command_sub" != "auth application-default" ]] || own_credential="${own_credential:-ADC}"
+[[ -z "$uses_adc" ]] || own_credential="${own_credential:-ADC}"
 
 if [[ -z "$token_file" && -z "$own_credential" && "$configuration" == default ]] \
   && name="$(token_for_dir "$config_dir")" && [[ -d "$token_root/$name" ]]; then
   config_file="$config_dir/configurations/config_default"
   if [[ -r "$config_file" ]]; then
     account="$(ini_value "$config_file" core account)"
-    # 設定の account が別の主体（ユーザーが選んだもの）なら、その主体のまま動かす
-    if [[ -z "$account" || "$account" == "$name@"* ]]; then token_file="$token_root/$name/token"; fi
+    # 設定の account が別の主体（ユーザーが選んだもの）か、設定に鍵・なりすまし・token があれば、その主体のまま動かす
+    if [[ (-z "$account" || "$account" == "$name@"*) \
+      && -z "$(ini_value "$config_file" auth credential_file_override)" \
+      && -z "$(ini_value "$config_file" auth impersonate_service_account)" \
+      && -z "$(ini_value "$config_file" auth access_token_file)" ]]; then
+      token_file="$token_root/$name/token"
+    fi
   elif [[ -z "${CLOUDSDK_CONFIG:-}" && ! -r "$config_dir/configurations" && "$name" == "$sandbox_token" ]]; then
     # Claude Code の sandbox は ~/.config/gcloud を隠す。読み取り専用の token と project を環境変数で渡す
     # （gcloud は設定のディレクトリに書けなくても動く。ログのファイルは作らない）。

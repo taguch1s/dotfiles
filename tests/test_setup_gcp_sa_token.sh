@@ -55,15 +55,17 @@ cat >"$fakes/systemd-tmpfiles" <<'EOF'
 printf 'systemd-tmpfiles %s\n' "$*" >>"$FAKE_LOG"
 mkdir -p "$GCP_SA_TOKEN_TEST_ROOT/run/gcp-sa-token"
 EOF
-# gcloud の作り物: 設定ディレクトリの fake_token_file・fake_accounts で状態を持つ
+# gcloud の作り物: 設定ディレクトリの configurations/config_*・fake_accounts で状態を持つ
 cat >"$fakes/gcloud" <<'EOF'
 #!/usr/bin/env bash
 printf 'gcloud CLOUDSDK_CONFIG=%s %s\n' "$CLOUDSDK_CONFIG" "$*" >>"$FAKE_LOG"
 dir="$CLOUDSDK_CONFIG"
+cfg=default
+if [[ "$1" == --configuration ]]; then cfg="$2"; shift 2; fi
 case "$1 $2" in
-  "config get") cat "$dir/fake_token_file" 2>/dev/null ;;
-  "config set") printf '%s' "$4" >"$dir/fake_token_file" ;;
-  "config unset") rm -f "$dir/fake_token_file" ;;
+  "config unset")
+    f="$dir/configurations/config_$cfg"
+    if [[ -f "$f" ]]; then grep -v access_token_file "$f" >"$f.new" || true; mv "$f.new" "$f"; fi ;;
   "auth list") account="${3#--filter=account:}"; grep -xF "$account" "$dir/fake_accounts" 2>/dev/null || true ;;
   "auth revoke") grep -vxF "$3" "$dir/fake_accounts" >"$dir/fake_accounts.new" || true; mv "$dir/fake_accounts.new" "$dir/fake_accounts" ;;
   "auth activate-service-account") python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["client_email"])' "$4" >>"$dir/fake_accounts" ;;
@@ -142,7 +144,7 @@ check 'systemd の unit を 4 つ置く' test "$(find "$case_root/etc/systemd/sy
 check '鍵の置き場所は 0700' test "$(stat -c %a "$case_root/etc/gcp-sa-token/keys")" = 700
 check '鍵は 0600 で、中身は元の鍵' bash -c '[[ "$(stat -c %a "$1")" == 600 && "$(cat "$1")" == "$2" ]]' _ "$case_root/etc/gcp-sa-token/keys/dev-infra-viewer.json" "$original_viewer"
 check '作業ユーザーの鍵を消す' bash -c '[[ ! -e "$1" && ! -e "$2" ]]' _ "$case_home/.config/dev-infra/gcp-viewer-key.json" "$case_home/.config/dev-deployer/gcp-deployer-key.json"
-check 'gcloud の設定に access_token_file を書かない' bash -c '[[ ! -e "$1" && ! -e "$2" ]]' _ "$case_home/.config/gcloud/fake_token_file" "$case_home/.config/dev-deployer/gcloud/fake_token_file"
+check 'gcloud の設定に access_token_file を書かない' bash -c '! grep -rq access_token_file "$1" "$2"' _ "$case_home/.config/gcloud" "$case_home/.config/dev-deployer/gcloud"
 check 'gcloud の中の SA の鍵を消す（mlbot-colab は残す）' test "$(cat "$case_home/.config/gcloud/fake_accounts")" = "mlbot-colab@$project.iam.gserviceaccount.com"
 check 'legacy_credentials の残りも消す' test ! -e "$case_home/.config/gcloud/legacy_credentials/dev-infra-viewer@$project.iam.gserviceaccount.com"
 check 'shim をリンクする' test "$(readlink "$case_home/.local/bin/gcloud")" = "$repository_root/.local/bin/gcloud"
@@ -159,9 +161,13 @@ check '2 回目の --apply は変更を表示しない（token の作り直し�
 check '2 回目の --apply はファイルを変えない（token の置き場所を除く）' test "$before" = "$(snapshot | grep -v '/run/gcp-sa-token/')"
 check '2 回目の --apply は gcloud の設定を変えない' bash -c '! grep -qE "config (set|unset)|auth revoke" "$1"' _ "$fixture/case$case_no/log"
 # 設定に auth/access_token_file が残っていれば（鍵を渡す呼び出しより優先される）、消す
-printf '/run/gcp-sa-token/dev-infra-viewer/token' >"$case_home/.config/gcloud/fake_token_file"
+mkdir -p "$case_home/.config/gcloud/configurations"
+printf '[core]\nproject = p\n[auth]\naccess_token_file = /run/gcp-sa-token/dev-infra-viewer/token\n' >"$case_home/.config/gcloud/configurations/config_default"
+printf '[auth]\naccess_token_file = /run/gcp-sa-token/dev-infra-viewer/token\n' >"$case_home/.config/gcloud/configurations/config_other"
+printf '[core]\naccount = mlbot-colab@x\n' >"$case_home/.config/gcloud/configurations/config_mlbot-colab"
 run_setup --apply
-check '設定に残った access_token_file を消す' bash -c '[[ "$1" == 0 && ! -e "$2" ]] && grep -q "config unset auth/access_token_file" <<<"$3"' _ "$status" "$case_home/.config/gcloud/fake_token_file" "$out"
+check '設定に残った access_token_file を、どの configuration からも消す' bash -c '[[ "$1" == 0 ]] && ! grep -rq access_token_file "$2" && grep -q "configuration other config unset auth/access_token_file" <<<"$3" && grep -q "project = p" "$2/config_default"' _ "$status" "$case_home/.config/gcloud/configurations" "$out"
+check 'access_token_file の無い configuration には触れない' bash -c '! grep -q "configuration mlbot-colab" "$1"' _ "$fixture/case$case_no/log"
 
 # 4. root の側の鍵と作業ユーザーの鍵が違う: 何も変えずに止まる
 new_case
@@ -246,7 +252,7 @@ check '--uninstall の dry-run は変更系のコマンドを呼ばない' test 
 run_setup --uninstall --apply
 check '--uninstall --apply は終了コード 0' test "$status" = 0 || printf '%s\n' "$out" >&2
 check '鍵を作業ユーザーの元の場所に 0600 で戻す' bash -c '[[ "$(stat -c %a "$1")" == 600 ]] && cmp -s "$1" "$2"' _ "$case_home/.config/dev-deployer/gcp-deployer-key.json" "$fixture/new-key.json"
-check 'gcloud の設定を鍵に戻す' bash -c '[[ ! -e "$1" ]] && grep -qx "dev-deployer@$2.iam.gserviceaccount.com" "$3"' _ "$case_home/.config/dev-deployer/gcloud/fake_token_file" "$project" "$case_home/.config/dev-deployer/gcloud/fake_accounts"
+check 'gcloud の設定を鍵に戻す' grep -qx "dev-deployer@$project.iam.gserviceaccount.com" "$case_home/.config/dev-deployer/gcloud/fake_accounts"
 check 'root の側を消す' bash -c '[[ ! -e "$1/etc/gcp-sa-token" && ! -e "$1/usr/local/sbin/gcp-sa-token-refresh" && -z "$(find "$1/etc/systemd/system" -name "gcp-sa-token*")" ]]' _ "$case_root"
 check 'shim のリンクを消す' test ! -e "$case_home/.local/bin/gcloud"
 
