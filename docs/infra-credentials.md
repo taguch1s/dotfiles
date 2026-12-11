@@ -203,19 +203,18 @@ Issue #107 から、鍵は作業ユーザーの場所ではなく dev の root �
 wsl -d Ubuntu-24.04 -- sh -c 'cat ~/.config/dev-infra/gcp-viewer-key.json' | wsl -d dev -u root -- bash /home/issei/dotfiles-main/wsl/dev/setup-gcp-sa-token.sh --install-key dev-infra-viewer --apply; wsl --terminate Ubuntu-24.04
 ```
 
-### 4. dev の既定の gcloud を token に向ける（dev）
+### 4. dev の既定の gcloud を設定する（dev）
 
 dev の `~/.config/gcloud` にユーザー本人の資格情報が残っていないことを先に確かめます（`verify-dev-boundary.sh` の gcloud の行が OK であること。残っていれば [hc-remote-gcp.md](hc-remote-gcp.md) の「dev の `~/.config/gcloud` からユーザー本人の資格情報を消す」）。
 
 ```bash
 bash /home/issei/dotfiles-main/wsl/dev/verify-dev-boundary.sh
-gcloud config set auth/access_token_file /run/gcp-sa-token/dev-infra-viewer/token
 gcloud config set project first-impression-490413
 gcloud config set core/disable_usage_reporting true
 bash /home/issei/dotfiles-main/wsl/dev/verify-dev-boundary.sh
 ```
 
-環境変数を付けない `gcloud …` が読み取り専用 SA で動きます。hc-remote は自分の `CLOUDSDK_CONFIG=~/.config/hc-remote/gcloud` を指定して gcloud を呼ぶので、影響を受けません。
+環境変数を付けない `gcloud …` が読み取り専用 SA で動きます（token は設定に書かず、`~/.local/bin/gcloud` が渡す。鍵を渡す呼び出しには渡さない。[gcp-sa-token.md](gcp-sa-token.md)）。hc-remote は自分の `CLOUDSDK_CONFIG=~/.config/hc-remote/gcloud` を指定して gcloud を呼ぶので、影響を受けません。
 
 ### 5. dev で確かめる（dev）
 

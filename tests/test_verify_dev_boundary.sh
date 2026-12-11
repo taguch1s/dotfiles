@@ -90,7 +90,7 @@ expect_line() {
   mkdir -p "$home/.config" "$etc/keys" "$tokens"
   chmod 700 "$etc/keys"
   "$@"
-  out="$(HOME="$home" GCP_SA_TOKEN_DIR="$tokens" GCP_SA_TOKEN_KEYS_DIR="$etc/keys" bash "$verify" 2>&1 || true)"
+  out="$(PATH="${verify_path:-$PATH}" HOME="$home" GCP_SA_TOKEN_DIR="$tokens" GCP_SA_TOKEN_KEYS_DIR="$etc/keys" bash "$verify" 2>&1 || true)"
   chmod -R u+rwx "$home/etc" 2>/dev/null || true
   if grep -E "^$want +" <<<"$out" | grep -qF -- "$text"; then
     ok "$description"
@@ -133,9 +133,18 @@ db.execute(\"INSERT INTO access_tokens (account_id) VALUES (?)\", (sys.argv[2],)
 db.commit()" "$1/.config/gcloud/access_tokens.db" "$2"' _ "$fixture/case$((case_no + 1))" "$viewer"
 expect_line NG 'ユーザー本人のもの' 'ユーザー本人の ADC は NG' \
   bash -c 'mkdir -p "$1/.config/gcloud"; printf "{\"type\": \"authorized_user\"}" >"$1/.config/gcloud/application_default_credentials.json"' _ "$fixture/case$((case_no + 1))"
-expect_line OK 'gcloud の設定は token を使う' '既定の gcloud が dev-infra-viewer の token を指せば OK' \
-  bash -c 'mkdir -p "$1/.config/gcloud/configurations"; printf "[auth]\naccess_token_file = %s\n" "$1/run/gcp-sa-token/dev-infra-viewer/token" >"$1/.config/gcloud/configurations/config_default"' _ "$fixture/case$((case_no + 1))"
-expect_line WARN 'gcloud の設定が token' 'deploy の gcloud が token を指さなければ WARN' token_config "$fixture/case$((case_no + 1))/.config/dev-deployer/gcloud" ""
+expect_line NG 'gcloud の設定に auth/access_token_file がある' '既定の gcloud の設定に token のファイルがあれば NG（鍵を渡す呼び出しより優先される）' \
+  token_config "$fixture/case$((case_no + 1))/.config/gcloud" /run/gcp-sa-token/dev-infra-viewer/token
+expect_line NG 'gcloud の設定に auth/access_token_file がある' 'deploy の gcloud の設定に token のファイルがあれば NG' \
+  token_config "$fixture/case$((case_no + 1))/.config/dev-deployer/gcloud" /run/gcp-sa-token/dev-deployer/token
+mkdir -p "$fixture/shim-bin" "$fixture/plain-bin"
+ln -s "$repository_root/.local/bin/gcloud" "$fixture/shim-bin/gcloud"
+printf '#!/bin/sh\n' >"$fixture/plain-bin/gcloud"; chmod +x "$fixture/plain-bin/gcloud"
+verify_path="$fixture/shim-bin:$fixture/plain-bin:/usr/bin:/bin"
+expect_line OK 'PATH で最初の gcloud は token を渡す shim' 'PATH で最初の gcloud が shim なら OK' make_token dev-deployer 3000 1 640
+verify_path="$fixture/plain-bin:$fixture/shim-bin:/usr/bin:/bin"
+expect_line WARN 'PATH で最初の gcloud が token を渡す shim ではない' 'PATH で最初の gcloud が shim でなければ WARN' make_token dev-deployer 3000 1 640
+unset verify_path
 expect_line OK 'token dev-deployer の残りは' '残りのある token は OK' make_token dev-deployer 3000 1 640
 expect_line WARN 'token dev-deployer の期限が切れている' '期限の切れた token は WARN' make_token dev-deployer -5 1 640
 expect_line NG 'token がほかのユーザーにも読める' 'ほかのユーザーに読める token は NG' make_token dev-deployer 3000 1 644

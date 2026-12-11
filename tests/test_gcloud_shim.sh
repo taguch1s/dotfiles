@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# .local/bin/gcloud（gcloud の前に token の残りを確かめ、短ければ root の作り直しを socket で頼む）を、
-# 作り物の本物の gcloud・token の置き場所・作り直しの socket で確かめる（Issue #107）。unix ソケットを使う。
+# .local/bin/gcloud（呼び出し元が自分の資格情報を渡さないときだけ、root が作る token を環境変数で渡す。
+# 残りが短ければ root の作り直しを socket で頼む）を、作り物の本物の gcloud・token の置き場所・socket で確かめる
+# （Issue #107）。unix ソケットを使う。
 set -euo pipefail
 
 repository_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -23,6 +24,8 @@ chmod +x "$fixture/real/gcloud"
 tokens="$fixture/tokens"
 socket="$fixture/refresh.sock"
 log="$fixture/socket.log"
+viewer="$tokens/dev-infra-viewer/token"
+deployer="$tokens/dev-deployer/token"
 
 # 作り直しの socket の作り物: 繋がれたら mode に従って token を作り直し、1 行を返す
 start_server() {  # start_server <ok|fail|silent>
@@ -61,10 +64,10 @@ make_token() {  # make_token <名前> <残り秒>
   printf 'ya29.fake' >"$tokens/$1/token"
   printf '%s\n' "$(($(date +%s) + $2))" >"$tokens/$1/expiry"
 }
-make_config() {  # make_config <設定ディレクトリ> <token のファイル|"">
+make_config() {  # make_config <設定ディレクトリ> [account]: 入れた後の形（auth/access_token_file は書かない）
   mkdir -p "$1/configurations"
   printf 'default' >"$1/active_config"
-  { printf '[core]\nproject = p\n'; [[ -z "$2" ]] || printf '[auth]\naccess_token_file = %s\n' "$2"; } >"$1/configurations/config_default"
+  { printf '[core]\nproject = p\n'; [[ -z "${2:-}" ]] || printf 'account = %s\n' "$2"; } >"$1/configurations/config_default"
 }
 
 home="$fixture/home"
@@ -74,23 +77,28 @@ shim() {  # 作り物の HOME・PATH で shim を動かす。標準出力と標�
 }
 connections() { [[ -f "$log" ]] && wc -l <"$log" || echo 0; }
 
-# 1. token を指さない設定はそのまま本物に渡し、socket に繋がない
-rm -rf "$home"; make_config "$home/.config/gcloud" ""; rm -f "$log"; start_server ok
+# 1. 仕組みを入れる前（token のディレクトリがない）: 何も渡さず、socket にも繋がない
+rm -rf "$home"; make_config "$home/.config/gcloud"; rm -f "$log"; start_server ok
 out="$(shim gcloud run jobs list)"
 [[ "$out" == "REAL token= project= args=run jobs list" && "$(connections)" == 0 ]] \
-  && ok 'token を指さない設定はそのまま渡す' || ng "token を指さない設定: $out / 接続 $(connections)"
+  && ok '入れる前はそのまま渡す' || ng "入れる前: $out / 接続 $(connections)"
 
-# 2. 残りが十分な token: 繋がずに本物を動かす
-make_config "$home/.config/gcloud" "$tokens/dev-infra-viewer/token"; make_token dev-infra-viewer 3000; rm -f "$log"
+# 2. 既定の設定・残りが十分: viewer の token を環境変数で渡し、socket に繋がない
+make_token dev-infra-viewer 3000; rm -f "$log"
 out="$(shim gcloud storage ls)"
-[[ "$out" == "REAL token= project= args=storage ls" && "$(connections)" == 0 ]] \
-  && ok '残りが十分なら作り直しを頼まない' || ng "残りが十分: $out / 接続 $(connections)"
+[[ "$out" == "REAL token=$viewer project= args=storage ls" && "$(connections)" == 0 ]] \
+  && ok '既定の設定には viewer の token を渡す' || ng "既定の設定: $out / 接続 $(connections)"
+
+# 2b. 設定の account が viewer の SA（入れた後に残っている形）でも渡す
+make_config "$home/.config/gcloud" dev-infra-viewer@first-impression-490413.iam.gserviceaccount.com
+out="$(shim gcloud storage ls)"
+[[ "$out" == "REAL token=$viewer project= args=storage ls" ]] && ok 'account が viewer の SA なら渡す' || ng "account が viewer: $out"
 
 # 3. 残りが短い token: 作り直しを頼み、作り直された後に本物を動かす（警告なし）
 make_token dev-infra-viewer 600; rm -f "$log"
 out="$(shim gcloud storage ls)"
 left=$(($(cat "$tokens/dev-infra-viewer/expiry") - $(date +%s)))
-[[ "$out" == "REAL token= project= args=storage ls" && "$(connections)" == 1 && $left -gt 3000 ]] \
+[[ "$out" == "REAL token=$viewer project= args=storage ls" && "$(connections)" == 1 && $left -gt 3000 ]] \
   && ok '残りが短ければ作り直してから動かす' || ng "残りが短い: $out / 接続 $(connections) / 残り $left"
 
 # 4. 期限切れで作り直しも失敗: 本物を動かさず、理由を出して終了コード 1
@@ -102,14 +110,14 @@ status=0; out="$(shim gcloud storage ls)" || status=$?
 # 5. 残りが短く作り直しが失敗: 残りがあるうちは警告して動かす
 make_token dev-infra-viewer 600
 out="$(shim gcloud storage ls)"
-[[ "$out" == *"残りが"*"のまま動かす"* && "$out" == *"REAL token="* ]] \
+[[ "$out" == *"残りが"*"のまま動かす"* && "$out" == *"REAL token=$viewer"* ]] \
   && ok '作り直せなくても残りがあれば警告して動かす' || ng "残りがあるときの失敗: $out"
 
-# 6. socket が無い（仕組みを入れていない）・token も無い: 止まって手順を出す
-stop_server; rm -rf "$tokens/dev-infra-viewer"
+# 6. 入れてあるのに token も socket も無い: 止まって手順を出す
+stop_server; rm -f "$viewer" "$tokens/dev-infra-viewer/expiry"
 status=0; out="$(shim gcloud storage ls)" || status=$?
 [[ $status == 1 && "$out" == *"setup-gcp-sa-token.sh"* ]] \
-  && ok 'token も socket も無ければ止まって手順を出す' || ng "仕組みが無い: status=$status $out"
+  && ok 'token も socket も無ければ止まって手順を出す' || ng "token が無い: status=$status $out"
 
 # 7. 返事のない socket: GCP_SA_TOKEN_WAIT（ここでは 3 秒）で諦める
 make_token dev-infra-viewer -10; start_server silent
@@ -117,45 +125,73 @@ start=$(date +%s); status=0; out="$(shim gcloud storage ls)" || status=$?; took=
 [[ $status == 1 && $took -le 6 ]] && ok "返事がなければ待ちの上限で止まる（${took} 秒）" || ng "返事がない: status=$status ${took} 秒 $out"
 start_server ok
 
-# 8. CLOUDSDK_CONFIG の設定（deploy）の token を見る。既定の token の残りには左右されない
-make_config "$home/.config/dev-deployer/gcloud" "$tokens/dev-deployer/token"; make_token dev-deployer 600; make_token dev-infra-viewer 3000; rm -f "$log"
+# 8. CLOUDSDK_CONFIG が dev-deployer の設定（deploy）: dev-deployer の token を渡す。既定の token には左右されない
+make_config "$home/.config/dev-deployer/gcloud"; make_token dev-deployer 600; make_token dev-infra-viewer 3000; rm -f "$log"
 out="$(shim CLOUDSDK_CONFIG="$home/.config/dev-deployer/gcloud" gcloud builds submit)"
 left=$(($(cat "$tokens/dev-deployer/expiry") - $(date +%s)))
-[[ "$out" == "REAL token= project= args=builds submit" && "$(connections)" == 1 && $left -gt 3000 ]] \
-  && ok 'CLOUDSDK_CONFIG の設定の token を確かめる' || ng "CLOUDSDK_CONFIG: $out / 接続 $(connections) / 残り $left"
+[[ "$out" == "REAL token=$deployer project= args=builds submit" && "$(connections)" == 1 && $left -gt 3000 ]] \
+  && ok 'dev-deployer の設定には dev-deployer の token を渡す' || ng "dev-deployer: $out / 接続 $(connections) / 残り $left"
 
-# 9. --access-token-file・CLOUDSDK_AUTH_ACCESS_TOKEN_FILE も見る
+# 9. 呼び出し元が渡した token（フラグ・環境変数）は替えずに、残りだけ確かめる
 make_token dev-deployer 600; rm -f "$log"
-shim gcloud run jobs list "--access-token-file=$tokens/dev-deployer/token" >/dev/null
+out1="$(shim gcloud run jobs list "--access-token-file=$deployer")"
 make_token dev-deployer 600
-shim CLOUDSDK_AUTH_ACCESS_TOKEN_FILE="$tokens/dev-deployer/token" gcloud run jobs list >/dev/null
-[[ "$(connections)" == 2 ]] && ok 'フラグと環境変数の token も確かめる' || ng "フラグ・環境変数: 接続 $(connections)"
+out2="$(shim CLOUDSDK_AUTH_ACCESS_TOKEN_FILE="$deployer" gcloud run jobs list)"
+[[ "$(connections)" == 2 && "$out1" == "REAL token= project= args=run jobs list --access-token-file=$deployer" \
+  && "$out2" == "REAL token=$deployer project= args=run jobs list" ]] \
+  && ok '呼び出し元の token は替えずに確かめる' || ng "呼び出し元の token: $out1 / $out2 / 接続 $(connections)"
 
-# 10. --configuration で別の設定を選んだら、その設定の token を見る
-mkdir -p "$home/.config/gcloud/configurations"
-printf '[auth]\naccess_token_file = %s\n' "$tokens/dev-deployer/token" >"$home/.config/gcloud/configurations/config_other"
-make_token dev-deployer 600; make_token dev-infra-viewer 3000; rm -f "$log"
-shim gcloud --configuration other run jobs list >/dev/null
-[[ "$(connections)" == 1 ]] && ok '--configuration の設定の token を確かめる' || ng "--configuration: 接続 $(connections)"
+# 10. 呼び出し元が自分の資格情報を渡すと、token を渡さず、確かめもしない（viewer の token が期限切れでも止まらない）
+make_config "$home/.config/gcloud"
+printf '[core]\naccount = x@first-impression-490413.iam.gserviceaccount.com\n' >"$home/.config/gcloud/configurations/config_other"
+make_token dev-infra-viewer -10; stop_server; rm -f "$log"
+own_cases=(
+  'CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=/k.json gcloud storage ls'
+  'gcloud --credential-file-override=/k.json storage ls'
+  'gcloud --credential-file-override /k.json storage ls'
+  'gcloud --account x@y storage ls'
+  'gcloud --impersonate-service-account=x@y storage ls'
+  'CLOUDSDK_CORE_ACCOUNT=x@y gcloud storage ls'
+  'CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT=x@y gcloud storage ls'
+  'gcloud --configuration other storage ls'
+  'gcloud --configuration=typo storage ls'
+  'CLOUDSDK_ACTIVE_CONFIG_NAME=other gcloud storage ls'
+  "CLOUDSDK_CONFIG=$home/.config/mlbot/gcloud gcloud logging write l m"
+  'gcloud auth application-default print-access-token'
+)
+for case in "${own_cases[@]}"; do
+  read -r -a words <<<"$case"
+  status=0; out="$(shim "${words[@]}")" || status=$?
+  [[ $status == 0 && "$out" == "REAL token= project="* ]] && ok "自分の資格情報なら渡さない: $case" || ng "自分の資格情報: $case → status=$status $out"
+done
+# active_config（gcloud config configurations activate）で別の設定を選んでいる
+printf 'other' >"$home/.config/gcloud/active_config"
+out="$(shim gcloud storage ls)"
+[[ "$out" == "REAL token= project= args=storage ls" ]] && ok 'active_config が別の設定なら渡さない' || ng "active_config: $out"
+# 既定の設定の account をユーザーが別の主体にしている
+make_config "$home/.config/gcloud" mlbot-colab@first-impression-490413.iam.gserviceaccount.com
+out="$(shim gcloud storage ls)"
+[[ "$out" == "REAL token= project= args=storage ls" ]] && ok '設定の account が別の主体なら渡さない' || ng "設定の account: $out"
+make_config "$home/.config/gcloud"
 
 # 10b. token を使わないコマンド（config・version）は、期限が切れていても確かめずに動かす
-make_token dev-infra-viewer -10; stop_server; rm -f "$log"
 status=0; out="$(shim gcloud --project p config get account)" || status=$?
 [[ $status == 0 && "$out" == "REAL token= project= args=--project p config get account" ]] \
   && ok 'token を使わないコマンドは確かめない' || ng "token を使わないコマンド: status=$status $out"
 start_server ok
 
-# 10c. 設定のディレクトリが読めるのに --configuration の設定がない（打ち間違い）: viewer の token に切り替えない
-make_token dev-infra-viewer 3000
-out="$(shim gcloud --configuration typo run jobs list)"
-[[ "$out" == "REAL token= project= args=--configuration typo run jobs list" ]] \
-  && ok '--configuration の打ち間違いで viewer に切り替えない' || ng "打ち間違い: $out"
-
 # 11. sandbox（~/.config/gcloud が読めない）: 読み取り専用の token と project を環境変数で渡す
 rm -rf "$home/.config/gcloud"; make_token dev-infra-viewer 3000
 out="$(shim gcloud run jobs list)"
-[[ "$out" == "REAL token=$tokens/dev-infra-viewer/token project=first-impression-490413 args=run jobs list" ]] \
+[[ "$out" == "REAL token=$viewer project=first-impression-490413 args=run jobs list" ]] \
   && ok 'sandbox では dev-infra-viewer の token を環境変数で渡す' || ng "sandbox: $out"
+# sandbox でも、鍵を渡す呼び出しには渡さない
+out="$(shim CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=/k.json gcloud storage ls)"
+[[ "$out" == "REAL token= project= args=storage ls" ]] && ok 'sandbox でも鍵を渡す呼び出しには渡さない' || ng "sandbox と鍵: $out"
+# sandbox で dev-deployer の設定が読めない: dev-deployer の token は渡さない（sandbox で渡すのは読み取り専用だけ）
+rm -rf "$home/.config/dev-deployer/gcloud"; make_token dev-deployer 3000
+out="$(shim CLOUDSDK_CONFIG="$home/.config/dev-deployer/gcloud" gcloud run jobs list)"
+[[ "$out" == "REAL token= project= args=run jobs list" ]] && ok 'sandbox では dev-deployer の token を渡さない' || ng "sandbox と dev-deployer: $out"
 
 # 12. 本物の gcloud を探すとき、自分自身（リンク）を飛ばす
 out="$(env -i PATH="$fixture/shim:$fixture/shim:$fixture/real:/usr/bin:/bin" HOME="$fixture/empty" GCP_SA_TOKEN_DIR="$fixture/none" gcloud version 2>&1)"

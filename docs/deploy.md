@@ -19,7 +19,7 @@ SA の作成・IAM の付与・API の有効化（mlbot-dev の `cloudrun.sh set
 
 ## dev から deploy する
 
-dev の既定の gcloud は読み取り専用の `dev-infra-viewer` のままです。deploy のときだけ、環境変数 `CLOUDSDK_CONFIG` で `dev-deployer` の専用の設定に切り替えます（hc-remote と同じ形。コマンドの前に付けた 1 回だけ効く）。この設定は dev の root が作る 1 時間の token（`/run/gcp-sa-token/dev-deployer/token`）を使います（Issue #107、[gcp-sa-token.md](gcp-sa-token.md)）。gcloud を動かす前に `~/.local/bin/gcloud` が残りを確かめ、30 分より短ければ作り直してから動かすので、1 つのコマンドは少なくとも 30 分使えます。30 分を超える `cloudrun.sh image`（`gcloud builds submit`）は、ログの表示が途中で切れることがあります。ビルドは GCP の側で続くので、`gcloud builds describe <ID>` で結果を確かめます。
+dev の既定の gcloud は読み取り専用の `dev-infra-viewer` のままです。deploy のときだけ、環境変数 `CLOUDSDK_CONFIG` で `dev-deployer` の専用の設定に切り替えます（hc-remote と同じ形。コマンドの前に付けた 1 回だけ効く）。この設定で呼ぶと、`~/.local/bin/gcloud` が dev の root が作る 1 時間の token（`/run/gcp-sa-token/dev-deployer/token`）を渡します（Issue #107、[gcp-sa-token.md](gcp-sa-token.md)。token は設定には書かない）。gcloud を動かす前に `~/.local/bin/gcloud` が残りを確かめ、30 分より短ければ作り直してから動かすので、1 つのコマンドは少なくとも 30 分使えます。30 分を超える `cloudrun.sh image`（`gcloud builds submit`）は、ログの表示が途中で切れることがあります。ビルドは GCP の側で続くので、`gcloud builds describe <ID>` で結果を確かめます。
 
 ```bash
 CLOUDSDK_CONFIG=$HOME/.config/dev-deployer/gcloud bash deploy/bot/cloudrun.sh image
@@ -104,17 +104,16 @@ bash ~/dotfiles/wsl/admin/setup-dev-deployer-gcp.sh --apply
 wsl -d Ubuntu-24.04 -- sh -c 'cat ~/.config/dev-deployer/gcp-deployer-key.json' | wsl -d dev -u root -- bash /home/issei/dotfiles-main/wsl/dev/setup-gcp-sa-token.sh --install-key dev-deployer --apply; wsl --terminate Ubuntu-24.04
 ```
 
-dev の専用の gcloud の設定を token に向けます（dev。既定の `~/.config/gcloud` は変えない）。
+dev の専用の gcloud の設定を作ります（dev。既定の `~/.config/gcloud` は変えない）。token は設定に書きません。`~/.local/bin/gcloud` が、この `CLOUDSDK_CONFIG` の呼び出しに `dev-deployer` の token を渡します（[gcp-sa-token.md](gcp-sa-token.md) の「仕組み」）。
 
 ```bash
-CLOUDSDK_CONFIG=$HOME/.config/dev-deployer/gcloud gcloud config set auth/access_token_file /run/gcp-sa-token/dev-deployer/token
 CLOUDSDK_CONFIG=$HOME/.config/dev-deployer/gcloud gcloud config set project first-impression-490413
 CLOUDSDK_CONFIG=$HOME/.config/dev-deployer/gcloud gcloud config set core/disable_usage_reporting true
 bash /home/issei/dotfiles-main/wsl/dev/verify-dev-boundary.sh
-gcloud config get auth/access_token_file
+CLOUDSDK_CONFIG=$HOME/.config/dev-deployer/gcloud gcloud run jobs list --region=asia-northeast1
 ```
 
-`verify-dev-boundary.sh` に `gcloud の設定は token を使う: …/dev-deployer/gcloud` の OK があり、最後の行（既定の gcloud）が `/run/gcp-sa-token/dev-infra-viewer/token` のままであれば終わりです。`mlbot-builder` がまだ無ければ、admin で mlbot-dev の `cloudrun.sh setup` を実行した後に、`setup-dev-deployer-gcp.sh --apply` をもう一度実行します（鍵は作り直さない）。
+`verify-dev-boundary.sh` に `gcloud の中に SA の鍵がある` と `gcloud の設定に auth/access_token_file がある` の NG が無く、最後の行が成功すれば終わりです。`mlbot-builder` がまだ無ければ、admin で mlbot-dev の `cloudrun.sh setup` を実行した後に、`setup-dev-deployer-gcp.sh --apply` をもう一度実行します（鍵は作り直さない）。
 
 ## 戻し方
 

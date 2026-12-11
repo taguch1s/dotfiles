@@ -206,13 +206,12 @@ Windows PowerShell 5.1 は途中で改行を CRLF に変えることがありま
 
 ```bash
 export CLOUDSDK_CONFIG=~/.config/hc-remote/gcloud
-gcloud config set auth/access_token_file /run/gcp-sa-token/hc-remote-runner/token
 gcloud config set project first-impression-490413
 gcloud config set compute/zone asia-northeast1-a
 gcloud config set core/disable_usage_reporting true
 ```
 
-hc-remote（#56）は、この `CLOUDSDK_CONFIG` を自分で指定して gcloud を呼びます。シェルの既定の `~/.config/gcloud` には `hc-remote-runner` を入れません。既定の設定は読み取り専用 SA `dev-infra-viewer` だけに使います（[infra-credentials.md](infra-credentials.md) の「dev の読み取り専用 SA を用意する」）。
+hc-remote（#56）は、この `CLOUDSDK_CONFIG` を自分で指定して gcloud を呼びます。token は設定に書かず、`~/.local/bin/gcloud` がこの `CLOUDSDK_CONFIG` の呼び出しに `hc-remote-runner` の token を渡します（[gcp-sa-token.md](gcp-sa-token.md)）。シェルの既定の `~/.config/gcloud` には `hc-remote-runner` を入れません。既定の設定は読み取り専用 SA `dev-infra-viewer` だけに使います（[infra-credentials.md](infra-credentials.md) の「dev の読み取り専用 SA を用意する」）。
 
 ### 3. dev の `~/.config/gcloud` からユーザー本人の資格情報を消す（dev）
 

@@ -120,8 +120,6 @@ for expected in \
   "(dry-run) install -m 0600 $case_home/.config/dev-infra/gcp-viewer-key.json $case_root/etc/gcp-sa-token/keys/dev-infra-viewer.json" \
   "(dry-run) install -m 0600 $case_home/.config/dev-deployer/gcp-deployer-key.json $case_root/etc/gcp-sa-token/keys/dev-deployer.json" \
   '(dry-run) systemctl start gcp-sa-token-refresh.service' \
-  "(dry-run) (issei) CLOUDSDK_CONFIG=$case_home/.config/gcloud gcloud config set auth/access_token_file /run/gcp-sa-token/dev-infra-viewer/token" \
-  "(dry-run) (issei) CLOUDSDK_CONFIG=$case_home/.config/dev-deployer/gcloud gcloud config set auth/access_token_file /run/gcp-sa-token/dev-deployer/token" \
   "(dry-run) (issei) CLOUDSDK_CONFIG=$case_home/.config/gcloud gcloud auth revoke dev-infra-viewer@$project.iam.gserviceaccount.com" \
   "(dry-run) (issei) CLOUDSDK_CONFIG=$case_home/.config/dev-deployer/gcloud gcloud auth revoke dev-deployer@$project.iam.gserviceaccount.com" \
   "(dry-run) rm $case_home/.config/dev-infra/gcp-viewer-key.json" \
@@ -131,7 +129,9 @@ for expected in \
 done
 check 'dry-run は何も変えない（ファイル）' test "$before" = "$(snapshot)"
 check 'dry-run は変更系のコマンドを呼ばない' test -z "$(mutating_calls)"
-check 'dry-run は hc-remote-runner（鍵がない）を飛ばす' bash -c '! grep -q "hc-remote/gcloud gcloud config set" <<<"$1"' _ "$out"
+check 'dry-run は hc-remote-runner（鍵がない）を飛ばす' bash -c '! grep -q "hc-remote/gcloud gcloud" <<<"$1"' _ "$out"
+check 'gcloud の設定に token を書かない（鍵を渡す呼び出しより優先されるため）' bash -c '! grep -q "access_token_file" <<<"$1"' _ "$out"
+check 'リンクを置いてから鍵を消す' bash -c '[[ "$(grep -n "ln -s" <<<"$1" | cut -d: -f1)" -lt "$(grep -n "auth revoke" <<<"$1" | head -1 | cut -d: -f1)" ]]' _ "$out"
 
 # 2. --apply: root の側に鍵を移し、gcloud を token に切り替え、作業ユーザーの鍵を消す
 original_viewer="$(cat "$case_home/.config/dev-infra/gcp-viewer-key.json")"
@@ -142,8 +142,7 @@ check 'systemd の unit を 4 つ置く' test "$(find "$case_root/etc/systemd/sy
 check '鍵の置き場所は 0700' test "$(stat -c %a "$case_root/etc/gcp-sa-token/keys")" = 700
 check '鍵は 0600 で、中身は元の鍵' bash -c '[[ "$(stat -c %a "$1")" == 600 && "$(cat "$1")" == "$2" ]]' _ "$case_root/etc/gcp-sa-token/keys/dev-infra-viewer.json" "$original_viewer"
 check '作業ユーザーの鍵を消す' bash -c '[[ ! -e "$1" && ! -e "$2" ]]' _ "$case_home/.config/dev-infra/gcp-viewer-key.json" "$case_home/.config/dev-deployer/gcp-deployer-key.json"
-check '既定の gcloud は dev-infra-viewer の token を指す' test "$(cat "$case_home/.config/gcloud/fake_token_file")" = /run/gcp-sa-token/dev-infra-viewer/token
-check 'deploy の gcloud は dev-deployer の token を指す' test "$(cat "$case_home/.config/dev-deployer/gcloud/fake_token_file")" = /run/gcp-sa-token/dev-deployer/token
+check 'gcloud の設定に access_token_file を書かない' bash -c '[[ ! -e "$1" && ! -e "$2" ]]' _ "$case_home/.config/gcloud/fake_token_file" "$case_home/.config/dev-deployer/gcloud/fake_token_file"
 check 'gcloud の中の SA の鍵を消す（mlbot-colab は残す）' test "$(cat "$case_home/.config/gcloud/fake_accounts")" = "mlbot-colab@$project.iam.gserviceaccount.com"
 check 'legacy_credentials の残りも消す' test ! -e "$case_home/.config/gcloud/legacy_credentials/dev-infra-viewer@$project.iam.gserviceaccount.com"
 check 'shim をリンクする' test "$(readlink "$case_home/.local/bin/gcloud")" = "$repository_root/.local/bin/gcloud"
@@ -158,7 +157,11 @@ check '2 回目の --apply は終了コード 0' test "$status" = 0
 check '2 回目の --apply は変更を表示しない（token の作り直しの依頼だけ）' \
   test -z "$(grep -E '^  \+ ' <<<"$out" | grep -v 'systemctl start gcp-sa-token-refresh.service' || true)"
 check '2 回目の --apply はファイルを変えない（token の置き場所を除く）' test "$before" = "$(snapshot | grep -v '/run/gcp-sa-token/')"
-check '2 回目の --apply は gcloud の設定を変えない' bash -c '! grep -qE "config set|auth revoke" "$1"' _ "$fixture/case$case_no/log"
+check '2 回目の --apply は gcloud の設定を変えない' bash -c '! grep -qE "config (set|unset)|auth revoke" "$1"' _ "$fixture/case$case_no/log"
+# 設定に auth/access_token_file が残っていれば（鍵を渡す呼び出しより優先される）、消す
+printf '/run/gcp-sa-token/dev-infra-viewer/token' >"$case_home/.config/gcloud/fake_token_file"
+run_setup --apply
+check '設定に残った access_token_file を消す' bash -c '[[ "$1" == 0 && ! -e "$2" ]] && grep -q "config unset auth/access_token_file" <<<"$3"' _ "$status" "$case_home/.config/gcloud/fake_token_file" "$out"
 
 # 4. root の側の鍵と作業ユーザーの鍵が違う: 何も変えずに止まる
 new_case
@@ -183,7 +186,8 @@ new_case
 FAKE_NO_TOKEN=1 run_setup --apply
 check 'token が作れなければ止まる' bash -c '[[ "$1" != 0 ]]' _ "$status"
 check 'token が作れなければ作業ユーザーの鍵を残す' test -f "$case_home/.config/dev-infra/gcp-viewer-key.json"
-check 'token が作れなければ gcloud の設定を変えない' test ! -e "$case_home/.config/gcloud/fake_token_file"
+check 'token が作れなければ gcloud の中の鍵を残す' grep -q "dev-infra-viewer@" "$case_home/.config/gcloud/fake_accounts"
+check 'token が作れなければリンクを置かない' test ! -e "$case_home/.local/bin/gcloud"
 
 # 7. --install-key: 標準入力の鍵を入れ、名前の違う鍵は断る
 new_case

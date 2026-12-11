@@ -98,13 +98,15 @@ fi
 # - 作業ユーザーが読める SA の鍵（~/.config の下の鍵のファイル、gcloud の credentials.db・legacy_credentials）があれば NG。
 #   例外は、token に換えられない理由を docs に書いた鍵（mlbot-colab・gsc-mcp）だけで、WARN にする。
 # - ユーザー本人の資格情報（service account 以外）があれば NG（docs/infra-credentials.md）。
-# - gcloud の設定ごとに使う token を決める: 既定の ~/.config/gcloud は dev-infra-viewer、deploy の専用の設定は dev-deployer、
-#   hc-remote の専用の設定は hc-remote-runner。token を指していなければ WARN。
+# - token は gcloud の設定に書かず、~/.local/bin/gcloud（shim）が、呼び出し元が自分の資格情報を渡さないときだけ渡す
+#   （既定の ~/.config/gcloud は dev-infra-viewer、deploy の専用の設定は dev-deployer、hc-remote の専用の設定は hc-remote-runner）。
+#   設定に auth/access_token_file があれば NG（呼び出し元が渡す鍵より優先され、Colab の鍵の呼び出しまで別の SA で動く）。
+#   仕組みが入っていて、PATH で最初の gcloud が shim でなければ WARN。
 # - token のファイルがほかのユーザーに読める、root の鍵の置き場所が作業ユーザーに読める、のどちらも NG。
 # 1 行ごとに「OK|NG|WARN 説明」を出す。
 gcp_lines="$(python3 - "$HOME" "${GCP_SA_TOKEN_DIR:-/run/gcp-sa-token}" "${GCP_SA_TOKEN_KEYS_DIR:-/etc/gcp-sa-token/keys}" \
   "${DEV_KEY_MAX_AGE_DAYS:-90}" <<'PY' 2>&1
-import configparser, json, os, sqlite3, stat, sys, time
+import configparser, json, os, shutil, sqlite3, stat, sys, time
 
 home, token_root, keys_dir, max_age = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 max_age = int(max_age) if max_age.isdigit() else 90
@@ -145,20 +147,21 @@ def accounts(path, table):
         db.close()
 
 
-def token_file_of(root):
-    """その設定ディレクトリの有効な configuration の auth/access_token_file（なければ空）。"""
-    name = "default"
-    try:
-        with open(os.path.join(root, "active_config")) as handle:
-            name = handle.read().strip() or "default"
-    except OSError:
-        pass
-    parser = configparser.ConfigParser(interpolation=None)
-    try:
-        parser.read(os.path.join(root, "configurations", f"config_{name}"))
-    except configparser.Error:
-        return ""
-    return parser.get("auth", "access_token_file", fallback="").strip()
+def token_files_in(root):
+    """その設定ディレクトリの configuration のうち、auth/access_token_file を持つものの名前。"""
+    found = []
+    directory = os.path.join(root, "configurations")
+    for entry in sorted(os.listdir(directory)) if os.path.isdir(directory) else []:
+        if not entry.startswith("config_"):
+            continue
+        parser = configparser.ConfigParser(interpolation=None)
+        try:
+            parser.read(os.path.join(directory, entry))
+        except configparser.Error:
+            continue
+        if parser.get("auth", "access_token_file", fallback="").strip():
+            found.append(entry[len("config_"):])
+    return found
 
 
 any_gcloud = False
@@ -206,12 +209,11 @@ for root, token_name in token_configs.items():
         out("WARN", f"gcloud の中に鍵のまま残している SA がある: {root}: {local(account)}（理由は {doc} の「鍵のまま残すもの」）")
     if not users and not keys:
         out("OK", f"gcloud の中に SA の鍵もユーザー本人の資格情報もない: {root}")
-    expected = os.path.join(token_root, token_name, "token")
-    actual = token_file_of(root)
-    if actual == expected:
-        out("OK", f"gcloud の設定は token を使う: {root} → {expected}")
-    else:
-        out("WARN", f"gcloud の設定が token（{expected}）を指していない: {root}（auth/access_token_file = {actual or '未設定'}）")
+    pinned = token_files_in(root)
+    if pinned:
+        out("NG", f"gcloud の設定に auth/access_token_file がある: {root}: {' '.join(pinned)}。呼び出し元が渡す鍵"
+            f"（CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE。mlbot-dev の Colab など）より優先され、その呼び出しが {token_name} で動く。"
+            f"gcloud config unset auth/access_token_file で消す（token は ~/.local/bin/gcloud が渡す。{doc}）")
 if not any_gcloud:
     out("OK", "gcloud の設定がない（~/.config/gcloud・~/.config/dev-deployer/gcloud・~/.config/hc-remote/gcloud）")
 
@@ -273,6 +275,17 @@ if os.path.isdir(token_root):
             out("WARN", f"SA の鍵 {name} が {age} 日前のもの（{max_age} 日より古い）。{doc} の「鍵の作り直し」で作り直す")
         else:
             out("OK", f"SA の鍵 {name} は {age} 日前のもの（{max_age} 日以内）")
+    # token は gcloud の設定ではなく ~/.local/bin/gcloud が渡すので、PATH で最初の gcloud がそれでなければ使えない
+    first = shutil.which("gcloud")
+    try:
+        is_shim = first is not None and "dotfiles の gcp-sa-token" in open(os.path.realpath(first), errors="replace").read(65536)
+    except OSError:
+        is_shim = False
+    if is_shim:
+        out("OK", f"PATH で最初の gcloud は token を渡す shim: {first}")
+    else:
+        out("WARN", f"PATH で最初の gcloud が token を渡す shim ではない: {first or 'なし'}"
+            f"（~/.local/bin/gcloud を dotfiles の .local/bin/gcloud へリンクし、PATH で /usr/bin より前に置く。{doc}）")
 PY
 )"
 while IFS=$'\t' read -r level text; do

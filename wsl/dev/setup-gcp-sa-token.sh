@@ -185,24 +185,20 @@ import_keys() {  # import_keys [check]: check は確かめるだけ（何かを�
 }
 
 switch_gcloud() {
-  step 'gcloud の設定を token に切り替え、作業ユーザーの側の鍵を消す'
-  local entry name user_key gcloud_dir sa token current left
+  # token は gcloud の設定に書かない。設定の auth/access_token_file は、呼び出し元が渡す鍵
+  # （CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE。mlbot-dev の Colab など）より優先され、その呼び出しまで別の SA で動かすため。
+  # token は ~/.local/bin/gcloud が、呼び出し元が自分の資格情報を渡さないときだけ環境変数で渡す。
+  step 'gcloud の中の鍵を消し、作業ユーザーの側の鍵を消す（token は ~/.local/bin/gcloud が渡す）'
+  local entry name user_key gcloud_dir sa current
   for entry in "${accounts[@]}"; do
     IFS='|' read -r name user_key gcloud_dir <<<"$entry"
     [[ -f "$keys_dir/$name.json" || -f "$user_key" ]] || continue
     sa="$name@$project.iam.gserviceaccount.com"
-    token="/run/gcp-sa-token/$name/token"
-    if ((apply)); then
-      left="$(token_left "$name")"
-      ((left > 0)) || die "$name の token が作れていない（journalctl -u gcp-sa-token-refresh.service を確かめる）。gcloud の設定と鍵は変えていない"
-    fi
     if [[ -d "$gcloud_dir" ]]; then
       current="$(as_user env CLOUDSDK_CONFIG="$gcloud_dir" "$gcloud_bin" config get auth/access_token_file 2>/dev/null || true)"
-      if [[ "$current" == "$token" ]]; then
-        same "$gcloud_dir: auth/access_token_file = $token"
-      else
-        run "($user) CLOUDSDK_CONFIG=$gcloud_dir gcloud config set auth/access_token_file $token" \
-          as_user env CLOUDSDK_CONFIG="$gcloud_dir" "$gcloud_bin" config set auth/access_token_file "$token"
+      if [[ -n "$current" ]]; then
+        run "($user) CLOUDSDK_CONFIG=$gcloud_dir gcloud config unset auth/access_token_file（鍵を渡す呼び出しより優先されるので消す）" \
+          as_user env CLOUDSDK_CONFIG="$gcloud_dir" "$gcloud_bin" config unset auth/access_token_file
       fi
       if gcloud_has_account "$gcloud_dir" "$sa"; then
         run "($user) CLOUDSDK_CONFIG=$gcloud_dir gcloud auth revoke $sa（手元の資格情報を消すだけ。GCP の鍵は消えない）" \
@@ -217,6 +213,17 @@ switch_gcloud() {
     if [[ -f "$user_key" ]]; then
       run "rm $user_key（root の側に写した。古い鍵は admin で無効にする）" rm -f "$user_key"
     fi
+  done
+}
+
+check_tokens() {  # --apply で、作業ユーザーの側を変える前に、移す鍵すべての token ができたことを確かめる
+  ((apply)) || return 0
+  local entry name user_key
+  for entry in "${accounts[@]}"; do
+    IFS='|' read -r name user_key _ <<<"$entry"
+    [[ -f "$keys_dir/$name.json" || -f "$user_key" ]] || continue
+    (($(token_left "$name") > 0)) \
+      || die "$name の token が作れていない（journalctl -u gcp-sa-token-refresh.service を確かめる）。作業ユーザーの側（gcloud・鍵・リンク）は変えていない"
   done
 }
 
@@ -250,8 +257,9 @@ case "$mode" in
     import_keys
     step 'token を作る'
     refresh_now
+    check_tokens
+    link_shim  # 鍵を消す前に、token を渡すリンクを置く（置けなければ鍵を消さずに止まる）
     switch_gcloud
-    link_shim
     ;;
   install-key)
     [[ "$key_name" =~ ^(dev-infra-viewer|dev-deployer|hc-remote-runner)$ ]] \
