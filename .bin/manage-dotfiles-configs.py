@@ -271,7 +271,13 @@ def backup(target: Path) -> None:
     if target.parent.name == "skills":
         backup_dir = Path.home() / ".local" / "state" / "dotfiles-backups" / "skills"
         backup_dir.mkdir(parents=True, exist_ok=True)
-        destination = backup_dir / f"{target.name}.dotfiles-backup-{stamp}"
+        scope = target.parent.parent.name.lstrip(".") or "root"
+        base = f"{scope}-{target.name}.dotfiles-backup-{stamp}"
+        destination = backup_dir / base
+        seq = 1
+        while destination.exists() or destination.is_symlink():
+            destination = backup_dir / f"{base}-{seq}"
+            seq += 1
     else:
         destination = target.with_name(f"{target.name}.dotfiles-backup-{stamp}")
     shutil.move(target, destination)

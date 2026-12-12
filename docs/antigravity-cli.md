@@ -34,13 +34,14 @@ API キーは使いません。`settings.json` に `modelProvider` が無けれ�
 | ファイル | 内容 | 置き方 |
 | --- | --- | --- |
 | `~/.gemini/GEMINI.md` | 全プロジェクト共通の指示 | dotfiles へのリンク |
+| `~/.gemini/config/hooks.json` | グローバル hook（`hc-permission`・`dotfiles-autosync`） | dotfiles へのリンク |
 | `~/.gemini/antigravity-cli/settings.json` | 既定のモデル | 無いときだけコピー。agy が `/model` の選択や許可を書き足すので、後から上書きしない |
 
 既定のモデルは `"model": "Gemini 4 Neon (Medium)"` です。`agy models` の右側の表示名でないと効きません。`gemini-4-neon`・`gemini-4-neon-medium`・`Gemini 4 Neon` と書くと、警告なしで別のモデル（API キーの経路では Gemini 3.1 Pro）で動きます。
 
 ### 許可の聞き方
 
-agy の既定のままにしています。個人のアカウントの既定は Auto で、作業フォルダの中の編集と、sandbox の中のコマンドは**聞かずに動きます**。sandbox の外のコマンドは agy が安全かを判定し、戻せないものや危ないものだけ聞きます（[公式の説明](https://antigravity.google/docs/cli/modes/)）。Claude Code の事故よけの hook は、agy には効きません。
+agy の既定のままにしています。個人のアカウントの既定は Auto で、作業フォルダの中の編集と、sandbox の中のコマンドは**聞かずに動きます**。sandbox の外のコマンドは agy が安全かを判定し、戻せないものや危ないものだけ聞きます（[公式の説明](https://antigravity.google/docs/cli/modes/)）。加えて `~/.gemini/config/hooks.json` で `hc-permission` が `run_command` に対する事故よけ hook として効きます。
 
 毎回聞かせたいときは、`/config` の `Agent Mode` を `Default` にします（`Shift+Tab` でも切り替わる）。
 
@@ -78,10 +79,10 @@ agy は自分で新しい版に更新します。止めるときは環境変数 
 ## 全部やめるとき
 
 1. `agy logout` の後、[Google アカウントの接続](https://myaccount.google.com/connections) で Antigravity を外す。
-2. `dotfiles.toml` の `Antigravity CLI` の 2 つの項目と、`.gemini/` を消す（先に消さないと、自動同期がリンクを置き直す）。
-3. `rm ~/.local/bin/agy` と `rm -r ~/.gemini` を実行する。`~/.gemini` は agy を入れる前には無かったので、丸ごと消せます（会話の記録も消えます）。
+2. `dotfiles.toml` の Antigravity 関連項目（`.gemini/`、`hc-agy`、`agy-worktree`、`agy-*.md`、`.config/herdr-core/agy/`）と対応ファイルを消し、`.config/herdr-app/programs.json` の `antigravity` 項目を外す（先に消さないと、自動同期がリンクを置き直す）。
+3. `rm -f ~/.local/bin/agy ~/.local/bin/hc-agy ~/.local/bin/agy-worktree ~/.config/herdr-core/templates/agy-*.md` と `rm -rf ~/.gemini ~/.config/herdr-core/agy` を実行する（会話の記録も消えます）。
 
-Claude Code と Herdr の設定は変えていないので、戻すものはありません。
+Claude Code の設定は変えていないので、戻すものはありません。
 
 ## ログインの後に確かめること
 

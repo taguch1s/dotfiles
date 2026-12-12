@@ -538,5 +538,34 @@ class ClaudeSettingsSyncTest(unittest.TestCase):
         MANAGER.managed_json_source(config, source)
 
 
+class SkillsBackupTest(unittest.TestCase):
+    def test_skills_backup_moves_out_of_skills_dir_without_collision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            agents_skill = fake_home / ".agents" / "skills" / "git-commit"
+            claude_skill = fake_home / ".claude" / "skills" / "git-commit"
+            agents_skill.mkdir(parents=True)
+            claude_skill.mkdir(parents=True)
+            (agents_skill / "a.txt").write_text("from agents\n")
+            (claude_skill / "c.txt").write_text("from claude\n")
+
+            original_home = Path.home
+            Path.home = classmethod(lambda cls: fake_home)
+            try:
+                with redirect_stdout(io.StringIO()):
+                    MANAGER.backup(agents_skill)
+                    MANAGER.backup(claude_skill)
+            finally:
+                Path.home = original_home
+
+            self.assertEqual(list((fake_home / ".agents" / "skills").iterdir()), [])
+            self.assertEqual(list((fake_home / ".claude" / "skills").iterdir()), [])
+            backup_dir = fake_home / ".local" / "state" / "dotfiles-backups" / "skills"
+            entries = sorted(p.name for p in backup_dir.iterdir())
+            self.assertEqual(len(entries), 2)
+            self.assertTrue(any(name.startswith("agents-git-commit.dotfiles-backup-") for name in entries))
+            self.assertTrue(any(name.startswith("claude-git-commit.dotfiles-backup-") for name in entries))
+
+
 if __name__ == "__main__":
     unittest.main()

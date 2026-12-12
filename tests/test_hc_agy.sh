@@ -33,20 +33,31 @@ if "$script" worker >/dev/null 2>&1; then
   exit 1
 fi
 
-# dev で監督役（既定モデル: Gemini 4 Neon (High)）
+# dev で引数なし起動（hc テンプレート経由: -i を付けない）
 printf 'dev\n' >"$role_file"
+"$script" worker
+grep -qx -- '--dangerously-skip-permissions' "$record"
+grep -qx -- 'Gemini 4 Neon (Medium)' "$record"
+if grep -qx -- '-i' "$record"; then
+  echo 'Expected no -i flag when invoked without initial prompt' >&2
+  exit 1
+fi
+
+# dev で監督役（既定モデル: Gemini 4 Neon (High)、初期依頼文あり）
 "$script" supervisor "作業を開始"
 grep -qx -- '--dangerously-skip-permissions' "$record"
 grep -qx -- 'Gemini 4 Neon (High)' "$record"
+grep -qx -- '-i' "$record"
 grep -q 'supervisor-prompt.md' "$record"
 grep -q '作業を開始' "$record"
 
-# dev でワーカー（短縮モデル名・effort 指定）
-"$script" worker --model neon-medium --effort high "Issue #1"
+# dev でワーカー（短縮モデル名・effort 指定・-- 経由で - 始まりの依頼文）
+"$script" worker --model neon-medium --effort high -- "- Issue #1 を修正"
 grep -qx -- 'Gemini 4 Neon (Medium)' "$record"
 grep -qx -- '--effort' "$record"
 grep -qx -- 'high' "$record"
+grep -qx -- '-i' "$record"
 grep -q 'worker-prompt.md' "$record"
-grep -q 'Issue #1' "$record"
+grep -q -- '- Issue #1 を修正' "$record"
 
 echo 'hc-agy tests passed'

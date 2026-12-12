@@ -13,7 +13,7 @@
 - **ユーザーが言ったことだけを条件にする。** エージェントが勝手な制限・前提を足さない。
 - 他のエージェントの報告や Issue を要約だけで信じず、実データ・テスト結果・ユーザーの元発言と照らす。
 - 既存の構成や規約が効果的でないと判断したら、理由を添えて改修を提案・実行してよい。
-- 判断と進捗は `~/.local/share/hc-supervisor/`（`decisions.md`・`board.md`）に簡潔に残す。
+- 進捗ボードは `board.md` を直接編集せず `hc-supervisor board` コマンドで更新する（`board.json` が正本）。判断記録は `~/.local/share/hc-supervisor/decisions.md` に簡潔に残す。
 
 ## ワーカーの運用
 

@@ -15,10 +15,12 @@ die() {
 
 usage() {
   cat <<'EOF'
-Usage: hc-agy supervisor [--model <モデル>] [--effort <effort>] [初期依頼文...]
-       hc-agy worker [--model <モデル>] [--effort <effort>] [初期依頼文...]
+Usage: hc-agy supervisor [--model <モデル>] [--effort <effort>] [--] [初期依頼文...]
+       hc-agy worker [--model <モデル>] [--effort <effort>] [--] [初期依頼文...]
 
 dev ディストリ（/etc/dotfiles-role が dev）でだけ動く。
+引数なしで起動したときは対話モードで立ち上げる（hc テンプレートからの起動向け）。
+初期依頼文を渡したときだけ -i で最初のターンを送る（- 始まりの文は -- の後に書く）。
 既定モデル:
   supervisor: Gemini 4 Neon (High)
   worker:     Gemini 4 Neon (Medium)
@@ -94,13 +96,11 @@ prompt_file="$config_dir/${role}-prompt.md"
 [[ -r "$prompt_file" ]] || die "プロンプトがありません: $prompt_file"
 
 export HC_AGY_ROLE="$role"
-initial_prompt="最初に ${prompt_file} を読み、その役割に従って動いてください。"
-if [[ $# -gt 0 ]]; then
-  initial_prompt="${initial_prompt}"$'\n\n'"$*"
-fi
-
 cmd=("${HC_AGY_BIN:-agy}" --dangerously-skip-permissions --model "$model")
 [[ -z "$effort" ]] || cmd+=(--effort "$effort")
-cmd+=(-i "$initial_prompt")
+if [[ $# -gt 0 ]]; then
+  initial_prompt="最初に ${prompt_file} を読み、その役割に従って動いてください。"$'\n\n'"$*"
+  cmd+=(-i "$initial_prompt")
+fi
 
 exec "${cmd[@]}"
