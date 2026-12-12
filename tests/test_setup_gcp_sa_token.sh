@@ -79,7 +79,18 @@ cat >"$fakes/check-colab" <<'EOF'
 printf 'check-colab %s\n' "$*" >>"$FAKE_LOG"
 exit "${FAKE_CHECK_FAIL:-0}"
 EOF
+# gcp-sa-token-refresh の作り物（--install-key が新しい鍵を試すとき。本物は Google に繋ぐ）
+cat >"$fakes/refresh" <<'EOF'
+#!/usr/bin/env bash
+[[ "$1" == --keys-dir && "$3" == --out-dir ]] || exit 9
+[[ "${FAKE_NO_TOKEN:-}" != 1 ]] || { echo 'token を作れなかった: HTTP 400 (invalid_grant)'; exit 1; }
+for key in "$2"/*.json; do
+  dir="$4/$(basename "$key" .json)"; mkdir -p "$dir"
+  printf 'ya29.new' >"$dir/token"; echo $(($(date +%s) + 3599)) >"$dir/expiry"; stat -c %Y "$key" >"$dir/key_mtime"
+done
+EOF
 chmod +x "$fakes"/*
+export GCP_SA_TOKEN_REFRESH="$fakes/refresh"
 export GCP_SA_TOKEN_CHECK_COLAB="$fakes/check-colab"
 
 project=first-impression-490413
@@ -228,10 +239,10 @@ printf '  ' >>"$fixture/bad-key.json"
 status=0
 out="$(FAKE_NO_TOKEN=1 PATH="$fakes:$PATH" FAKE_LOG="$fixture/case$case_no/log" GCP_SA_TOKEN_TEST_ROOT="$case_root" GCP_SA_TOKEN_TEST_HOME="$case_home" \
   GCP_SA_TOKEN_GCLOUD="$fakes/gcloud" bash "$setup" --install-key dev-deployer --apply <"$fixture/bad-key.json" 2>&1)" || status=$?
-check '新しい鍵で token を作れなければ止まる' bash -c '[[ "$1" == 1 && "$2" == *"古い鍵と token に戻した"* ]]' _ "$status" "$out"
+check '新しい鍵で token を作れなければ止まる' bash -c '[[ "$1" == 1 && "$2" == *"今の鍵と token は変えていない"* ]]' _ "$status" "$out"
 check '新しい鍵で token を作れなければ古い鍵に戻す' cmp -s "$fixture/current-key.json" "$case_root/etc/gcp-sa-token/keys/dev-deployer.json"
 check '新しい鍵で token を作れなければ古い token を残す' cmp -s "$fixture/current-token" "$case_root/run/gcp-sa-token/dev-deployer/token"
-check '脇に置いたものを残さない' test -z "$(find "$case_root" -name '*.prev')"
+check '試した鍵を残さない' test -z "$(find "$case_root" -name '.new')"
 # Windows の PowerShell を通して BOM が付いた鍵も入れられる
 { printf '\xef\xbb\xbf'; cat "$fixture/new-key.json"; printf ' '; } >"$fixture/bom-key.json"
 status=0
@@ -239,14 +250,18 @@ out="$(PATH="$fakes:$PATH" FAKE_LOG="$fixture/case$case_no/log" GCP_SA_TOKEN_TES
   GCP_SA_TOKEN_GCLOUD="$fakes/gcloud" bash "$setup" --install-key dev-deployer --apply <"$fixture/bom-key.json" 2>&1)" || status=$?
 check 'BOM の付いた鍵も入れられる' bash -c '[[ "$1" == 0 ]] && cmp -s "$2" "$3"' _ "$status" "$fixture/bom-key.json" "$case_root/etc/gcp-sa-token/keys/dev-deployer.json"
 cp "$fixture/new-key.json" "$case_root/etc/gcp-sa-token/keys/dev-deployer.json"
-# 前の --install-key の途中のもの（.prev）が残っていれば、何も変えずに止まる
-cp "$fixture/current-key.json" "$case_root/etc/gcp-sa-token/keys/dev-deployer.json.prev"
-status=0
-out="$(PATH="$fakes:$PATH" FAKE_LOG="$fixture/case$case_no/log" GCP_SA_TOKEN_TEST_ROOT="$case_root" GCP_SA_TOKEN_TEST_HOME="$case_home" \
-  GCP_SA_TOKEN_GCLOUD="$fakes/gcloud" bash "$setup" --install-key dev-deployer --apply <"$fixture/bom-key.json" 2>&1)" || status=$?
-check '途中のものが残っていれば止まる' bash -c '[[ "$1" == 1 && "$2" == *"途中のもの"* ]] && cmp -s "$3" "$4"' _ "$status" "$out" \
-  "$fixture/current-key.json" "$case_root/etc/gcp-sa-token/keys/dev-deployer.json.prev"
-rm "$case_root/etc/gcp-sa-token/keys/dev-deployer.json.prev"
+# 置き換えの間も token の無い瞬間を作らず（token のディレクトリは同じもの）、token・鍵の日付も新しい鍵のものになる
+inode="$(stat -c %i "$case_root/run/gcp-sa-token/dev-deployer")"
+echo old-token >"$case_root/run/gcp-sa-token/dev-deployer/token"
+run_setup --install-key dev-deployer --apply <"$fixture/bad-key.json"
+check '--install-key は token のディレクトリを残したまま中身を替える' test "$status:$(stat -c %i "$case_root/run/gcp-sa-token/dev-deployer"):$(cat "$case_root/run/gcp-sa-token/dev-deployer/token")" = "0:$inode:ya29.new"
+check '--install-key の後の token は今の鍵のもの' test "$(cat "$case_root/run/gcp-sa-token/dev-deployer/key_mtime")" = "$(stat -c %Y "$case_root/etc/gcp-sa-token/keys/dev-deployer.json")"
+check '試した所に何も残さない' test -z "$(find "$case_root" -name '.new')"
+# 途中で切れて、鍵だけが新しく token が前のもの: 同じ鍵を渡し直すと token も替わる
+echo 1 >"$case_root/run/gcp-sa-token/dev-deployer/key_mtime"; echo old-token >"$case_root/run/gcp-sa-token/dev-deployer/token"
+run_setup --install-key dev-deployer --apply <"$fixture/bad-key.json"
+check '同じ鍵でも、token が前の鍵のものなら替える' test "$status:$(cat "$case_root/run/gcp-sa-token/dev-deployer/token")" = "0:ya29.new"
+cp "$fixture/new-key.json" "$case_root/etc/gcp-sa-token/keys/dev-deployer.json"
 # unit が変わっていれば、動いている socket と timer を読み直す
 printf '# changed\n' >>"$case_root/etc/systemd/system/gcp-sa-token-refresh.timer"
 run_setup --apply
@@ -501,12 +516,12 @@ check '--key-status: 移す前は待つ理由を出す' bash -c '[[ "$1" == 0 &&
 run_setup --apply
 before="$(snapshot)"
 run_setup --key-status mlbot-colab
-check '--key-status: 移した後は鍵の ID だけ' test "$status:$out" = "0:key_id"$'\t'"kid-mlbot-colab"$'\n'"end"
+check '--key-status: 移した後は鍵の ID と、作業ユーザーの側から移した印だけ' test "$status:$out" = "0:key_id"$'\t'"kid-mlbot-colab"$'\n'"from_user"$'\t'"kid-mlbot-colab"$'\n'"end"
 export FAKE_SESSIONS='[mlbot-2026-a1] m-s-x | Hardware: CPU | Shape: Standard'
 run_setup --key-status mlbot-colab
 check '--key-status: 古い鍵を持つかもしれない runtime があれば待つ' grep -q '^wait.*mlbot-2026-a1' <<<"$out"
 run_setup --key-status dev-deployer
-check '--key-status: ほかの SA は runtime を見ない' test "$out" = "key_id"$'\t'"kid-dev-deployer"$'\n'"end"
+check '--key-status: ほかの SA は runtime を見ない' bash -c '! grep -q "^wait" <<<"$1"' _ "$out"
 unset FAKE_SESSIONS
 run_setup --verify-key mlbot-colab
 check '--verify-key: 今の鍵で作った token でなければ失敗する' bash -c '[[ "$1" == 1 && "$2" == *"今の鍵で作ったものではない"* ]]' _ "$status" "$out"
@@ -520,6 +535,10 @@ run_setup --verify-key dev-deployer
 check '--verify-key: dev-deployer は自分の設定で読む' bash -c '[[ "$1" == 0 ]] && grep -q "dev-deployer/gcloud .*run jobs list" "$2"' _ "$status" "$fixture/case$case_no/log"
 GCP_SA_TOKEN_SHIM=/bin/false run_setup --verify-key dev-infra-viewer
 check '--verify-key: 読めなければ失敗する' bash -c '[[ "$1" == 1 && "$2" == *"通らない"* ]]' _ "$status" "$out"
+printf '{"type": "service_account", "client_email": "dev-deployer@%s.iam.gserviceaccount.com", "private_key_id": "kid-rotated"}\n' "$project" >"$fixture/rotated.json"
+run_setup --install-key dev-deployer --apply <"$fixture/rotated.json"
+run_setup --key-status dev-deployer
+check '--key-status: admin から渡した鍵には、移した印が付かない' test "$out" = "key_id"$'\t'"kid-rotated"$'\n'"end"
 run_setup --key-status nobody
 check '--key-status: 知らない名前は断る' test "$status" = 1
 unset GCP_SA_TOKEN_SHIM

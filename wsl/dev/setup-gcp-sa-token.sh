@@ -22,7 +22,7 @@ Usage: setup-gcp-sa-token.sh [--apply]
        setup-gcp-sa-token.sh --uninstall-login [--apply]
 
 --apply            変更する（付けなければ dry-run で、変更を表示するだけ）
---install-key      admin で作った NAME の SA の鍵を標準入力から root の置き場所に入れ、token を作り直す
+--install-key      admin で作った NAME の SA の鍵を標準入力から受け取り、token を作れることを確かめてから鍵と token を置き換える
 --key-status       NAME の root の鍵の ID と、作り直しを待つ理由を 1 行ずつ表示する（鍵の中身は出さない）
 --verify-key       NAME の今の鍵で作った token で、作業ユーザーの gcloud の読み取りが通るかを確かめる
 --uninstall        入れたものを外し、鍵とログインを作業ユーザーの元の場所に戻す（戻し方）
@@ -60,6 +60,7 @@ etc_dir="$test_root/etc/gcp-sa-token"
 keys_dir="$etc_dir/keys"
 run_dir="$test_root/run/gcp-sa-token"
 sbin="$test_root/usr/local/sbin/gcp-sa-token-refresh"
+refresh_bin="${GCP_SA_TOKEN_REFRESH:-$sbin}"
 unit_dir="$test_root/etc/systemd/system"
 tmpfiles="$test_root/etc/tmpfiles.d/gcp-sa-token.conf"
 units=(gcp-sa-token-refresh.service gcp-sa-token-refresh@.service gcp-sa-token-refresh.socket gcp-sa-token-refresh.timer)
@@ -321,6 +322,10 @@ token_left() {  # token_left <名前>: token の残り秒（無ければ -1）
   echo $((expiry - $(date +%s)))
 }
 
+token_is_current() {  # token_is_current <名前>: 今の token が、今の鍵で作ったもので、まだ切れていない
+  [[ -f "$keys_dir/$1.json" && "$(cat "$run_dir/$1/key_mtime" 2>/dev/null)" == "$(stat -c %Y "$keys_dir/$1.json")" ]] && (($(token_left "$1") > 0))
+}
+
 refresh_now() {
   run 'systemctl start gcp-sa-token-refresh.service（token を今すぐ作る）' systemctl start gcp-sa-token-refresh.service
 }
@@ -378,6 +383,10 @@ import_keys() {  # import_keys [check]: check は確かめるだけ（何かを�
       :
     else
       run "install -m 0600 $user_key $dest" install -m 0600 "$user_key" "$dest"
+      if ((apply)); then  # 作業ユーザーが読めた鍵だと残す（rotate-dev-keys.sh が必ず作り直す）
+        install -d -m 0700 "$etc_dir/from-user"
+        key_id "$dest" >"$etc_dir/from-user/$name" || true
+      fi
     fi
   done
 }
@@ -593,15 +602,13 @@ if [[ "$mode" == key-status || "$mode" == verify-key ]]; then  # 読むだけ。
     fi
     [[ ! -f "$user_key" ]] || printf 'wait\t作業ユーザーの側に鍵がまだある: %s\n' "$user_key"
     if gcloud_has_account "$gcloud_dir" "$sa"; then printf 'wait\t作業ユーザーの gcloud の中に鍵がまだある: %s\n' "$gcloud_dir"; fi
-    for left in "$key.prev" "$run_dir/.$key_name.prev"; do
-      [[ ! -e "$left" ]] || printf 'wait\t前の --install-key の途中のものが残っている: %s\n' "$left"
-    done
+    [[ ! -f "$key" || "$(cat "$etc_dir/from-user/$key_name" 2>/dev/null)" != "$id" ]] || printf 'from_user\t%s\n' "$id"
     [[ "$key_name" != "$colab_sa" ]] || old_colab_runtimes | sed 's/^/wait\t/'
     printf 'end\n'  # 途中で切れた出力と見分ける
     exit 0
   fi
   [[ -f "$key" ]] || die "$key がない"
-  [[ "$(cat "$run_dir/$key_name/key_mtime" 2>/dev/null)" == "$(stat -c %Y "$key")" ]] && (($(token_left "$key_name") > 0)) \
+  token_is_current "$key_name" \
     || die "$key_name の token が、今の鍵で作ったものではない（journalctl -u gcp-sa-token-refresh.service）"
   if [[ "$key_name" == "$colab_sa" ]]; then
     reading=(storage ls "gs://mlbot-data-$project/remote/")
@@ -641,42 +648,39 @@ case "$mode" in
       || die "--install-key の名前は dev-infra-viewer・dev-deployer・hc-remote-runner・mlbot-colab のどれか: $key_name"
     [[ -d "$keys_dir" ]] || die "$keys_dir がない。先に引数なし（dry-run）→ --apply で入れる"
     step "$key_name の新しい鍵を標準入力から入れる"
-    incoming="$(mktemp)"
-    trap 'rm -f "$incoming"' EXIT
-    chmod 0600 "$incoming"
-    cat >"$incoming"
+    # 新しい鍵は、まず今の鍵・token に触れない所で token を作れるかを試し、作れたら鍵と token を 1 つずつ置き換える。
+    # 動いている job から見て token の無い瞬間を作らず、途中で切れても、残るのは使える鍵と token だけになる
+    staging="$etc_dir/.new" staging_out="$run_dir/.new"
+    trap 'rm -rf "$staging" "$staging_out"' EXIT
+    rm -rf "$staging" "$staging_out"
+    install -d -m 0700 "$staging"
+    incoming="$staging/$key_name.json"
+    (umask 077; cat >"$incoming")
     email="$(key_email "$incoming")"
     [[ "$email" == "$key_name@$project.iam.gserviceaccount.com" ]] \
       || die "標準入力が $key_name の SA の鍵ではない（type が service_account で client_email が $key_name@$project… の鍵だけを入れる）"
     key="$keys_dir/$key_name.json"
-    # 前の --install-key が途中で止まると脇に置いたものが残る。上書きすると本物の古い鍵を失うので、先に止める
-    [[ ! -e "$key.prev" && ! -e "$run_dir/.$key_name.prev" ]] \
-      || die "前の --install-key の途中のもの（$key.prev か $run_dir/.$key_name.prev）が残っている。どちらの鍵が今の鍵かを確かめ、要らない方を消してから実行し直す（docs/gcp-sa-token.md）"
-    if [[ -f "$key" ]] && cmp -s "$incoming" "$key"; then
+    if [[ -f "$key" ]] && cmp -s "$incoming" "$key" && token_is_current "$key_name"; then
       same "$key（同じ鍵）"
-      refresh_now
     elif ((apply)); then
-      # 古い鍵と token を脇に置き、新しい鍵で token を作れたら消す。作れなければ古い鍵と token に戻す。
-      # 古い token の残りが長くても新しい鍵で作り直すよう、token は脇に置く（作り直しは残りの短いものだけを作る）。
-      [[ ! -f "$key" ]] || cp -p "$key" "$key.prev"
-      [[ ! -d "$run_dir/$key_name" ]] || { rm -rf "${run_dir:?}/.$key_name.prev"; mv "$run_dir/$key_name" "$run_dir/.$key_name.prev"; }
-      printf '  + install -m 0600 <標準入力> %s（古い鍵は %s.prev に置き、新しい鍵で token を作れたら消す）\n' "$key" "$key"
-      install -m 0600 "$incoming" "$key"
-      printf '  + systemctl start gcp-sa-token-refresh.service（新しい鍵で token を作る）\n'
-      # ほかの鍵の失敗で start が失敗しても、この名前の token ができていれば新しい鍵は使える（古い token は脇に置いてある）
-      systemctl start gcp-sa-token-refresh.service || true
-      if [[ -s "$run_dir/$key_name/token" ]]; then
-        rm -f "$key.prev"
-        rm -rf "${run_dir:?}/.$key_name.prev"
-      else
-        if [[ -f "$key.prev" ]]; then mv "$key.prev" "$key"; else rm -f "$key"; fi
-        rm -rf "${run_dir:?}/$key_name"
-        [[ ! -d "$run_dir/.$key_name.prev" ]] || mv "$run_dir/.$key_name.prev" "$run_dir/$key_name"
-        die "新しい鍵で token を作れなかった（journalctl -u gcp-sa-token-refresh.service）。古い鍵と token に戻した。GCP で鍵が有効か、作ってすぐなら数分待ってからやり直す"
+      printf '  + 新しい鍵で token を作れるかを試す（今の鍵と token はそのまま）\n'
+      if ! result="$("$refresh_bin" --keys-dir "$staging" --out-dir "$staging_out" 2>&1)" || [[ ! -s "$staging_out/$key_name/token" ]]; then
+        tail -n 3 <<<"$result" | sed 's/^/  /'
+        die "新しい鍵で token を作れなかった。今の鍵と token は変えていない。GCP で鍵が有効か、作ってすぐなら数分待ってからやり直す"
       fi
+      printf '  + install -m 0600 <標準入力> %s と、その鍵の token（1 つずつ置き換える）\n' "$key"
+      chmod 0600 "$incoming"
+      exec 8>>"$run_dir/.lock"
+      flock 8  # timer の作り直しと同時に書かない（gcp-sa-token-refresh と同じ lock）
+      mv -f "$incoming" "$key"
+      if [[ -d "$run_dir/$key_name" ]]; then
+        for part in token expiry key_mtime; do mv -f "$staging_out/$key_name/$part" "$run_dir/$key_name/$part"; done
+      else
+        mv "$staging_out/$key_name" "$run_dir/$key_name"
+      fi
+      exec 8>&-
     else
-      printf '  (dry-run) install -m 0600 <標準入力> %s（古い鍵は token を作れるまで残す）\n' "$key"
-      printf '  (dry-run) systemctl start gcp-sa-token-refresh.service（新しい鍵で token を作る。作れなければ古い鍵に戻す）\n'
+      printf '  (dry-run) 新しい鍵で token を作れるかを試し、作れたら %s とその token を置き換える（作れなければ何も変えない）\n' "$key"
     fi
     ;;
   uninstall-login)

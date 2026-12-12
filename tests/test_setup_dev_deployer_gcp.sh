@@ -41,7 +41,7 @@ case "$1 $2" in
         has "missing-$id" && exit 1
         echo "$4"; exit 0 ;;
       keys)
-        if [[ "$4" == list ]]; then has active-key && printf 'abc\t\n'; has disabled-key && printf 'def\tTrue\n'; exit 0; fi
+        if [[ "$4" == list ]]; then has keys-unreadable && exit 1; has active-key && printf 'abc\t\n'; has disabled-key && printf 'def\tTrue\n'; exit 0; fi
         printf '{"type": "service_account"}\n' >"$5"; exit 0 ;;
     esac
     exit 0 ;;
@@ -246,6 +246,8 @@ done
 # 7b. 鍵のファイルが admin に無くても、有効な鍵が GCP にあれば作らない（dev の root が持っている。rotate-dev-keys.sh の後）
 run_setup sa active-key disabled-key -- --apply
 check '有効な鍵が GCP にあれば作らない' bash -c '[[ "$1" == 0 ]] && ! grep -q "keys create" "$2"' _ "$status" "$log"
+run_setup sa keys-unreadable -- --apply
+check '鍵の一覧を読めなければ作らずに止まる' bash -c '[[ "$1" != 0 ]] && ! grep -q "keys create" "$2"' _ "$status" "$log"
 run_setup sa disabled-key -- --apply
 check '無効な鍵だけなら作る' called '^iam service-accounts keys create'
 

@@ -180,7 +180,7 @@ wsl --terminate Ubuntu-24.04
 - 2 行目は dry-run です。何も変えず、作る鍵・無効にする鍵の ID・消すファイル・戻す 1 行を表示します。鍵の中身は表示しません。
 - 3 行目は、SA ごとに次の順で行います。途中の確かめが通らなければ、その SA の鍵は何も無効にせずに止まります（ほかの SA は進む）。
   1. 新しい鍵を admin の `~/.config/gcp-key-rotation/`（0700、ファイルは 0600）に作る。
-  2. dev の root に渡す（admin から Windows の `wsl.exe` で、`setup-gcp-sa-token.sh --install-key` を root として動かす。作業ユーザーの場所は通らない）。作ったばかりの鍵がまだ使えない間は、20 秒おきに 8 回まで渡し直す。
+  2. dev の root に渡す（admin から Windows の `wsl.exe` で、`setup-gcp-sa-token.sh --install-key` を root として動かす。作業ユーザーの場所は通らない）。dev の側は、新しい鍵で token を作れることを別の場所で確かめてから、鍵と token を置き換える（動いている job から見て token の無い瞬間はない。作れなければ今の鍵と token のまま）。作ったばかりの鍵がまだ使えない間は、20 秒おきに 8 回まで渡し直す。
   3. 新しい鍵で作った token で、dev の `gcloud` の読み取りが通るかを確かめる（`--verify-key`）。
   4. その SA の、ほかの有効な鍵を全部無効にする（`keys disable`。消さない）。
   5. admin に残る一時の鍵と古い鍵のファイルを消す。鍵を持つのは dev の root だけになる。
@@ -402,7 +402,7 @@ wsl -d dev -u root -- bash /home/issei/dotfiles-main/wsl/dev/setup-gcp-sa-token.
 
 ## 鍵の作り直し・無効化（これから）
 
-- 作り直す: 上の手順 3 の行をそのまま実行します。`rotate-dev-keys.sh` は、作り直してから 90 日より新しい鍵は変えず、それより古い鍵・無効にした鍵だけを作り直します。`verify-dev-boundary.sh` は、root の鍵の日付（`/run/gcp-sa-token/<名前>/key_mtime`）が 90 日より古いと `WARN` を出します（環境変数 `DEV_KEY_MAX_AGE_DAYS` で変えられる）。
+- 作り直す: 上の手順 3 の行をそのまま実行します。`rotate-dev-keys.sh` は、作り直してから 90 日より新しい鍵は変えず、それより古い鍵・無効にした鍵・作業ユーザーの側から root に移した鍵だけを作り直します。`verify-dev-boundary.sh` は、root の鍵の日付（`/run/gcp-sa-token/<名前>/key_mtime`）が 90 日より古いと `WARN` を出します（環境変数 `DEV_KEY_MAX_AGE_DAYS` で変えられる）。
 - すぐ止める（漏れたと思われるとき、admin）: 鍵を無効にする（`gcloud iam service-accounts keys list --iam-account=<SA> --managed-by=user` で ID を見て、`gcloud iam service-accounts keys disable <鍵の ID> --iam-account=<SA>`。そのあと `rotate-dev-keys.sh --apply` が新しい鍵を作る）か、SA を無効にする（[deploy.md](deploy.md) の「止め方・鍵」）。どちらも新しい token は作れなくなります。作り済みの token は Google の文書に取り消す方法が書かれておらず、最大 1 時間使える場合があるものとして扱います。
 - `hc-remote-runner` の鍵を dev に置き直すとき: 鍵は作業ユーザーの場所ではなく root に渡します（`wsl -d Ubuntu-24.04 -- sh -c 'cat ~/.config/hc-remote/gcp-key.json' | wsl -d dev -u root -- bash /home/issei/dotfiles-main/wsl/dev/setup-gcp-sa-token.sh --install-key hc-remote-runner --apply`）。そのあと dev で [hc-remote-gcp.md](hc-remote-gcp.md) の「専用の gcloud 設定を作る」の `config set` を行います（`activate-service-account` も `auth/access_token_file` もしない。token は shim が `CLOUDSDK_CONFIG=~/.config/hc-remote/gcloud` の呼び出しに渡す）。
 

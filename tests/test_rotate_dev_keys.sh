@@ -57,12 +57,13 @@ case "$1" in
   --key-status)
     [[ ! -e "$FAKE/old-script" ]] || { echo 'Usage: setup-gcp-sa-token.sh'; exit 2; }
     printf 'key_id\t%s\r\n' "$([[ ! -f "$key" ]] || id "$key")"
+    [[ ! -e "$FAKE/from-user-$name" ]] || printf 'from_user\t%s\r\n' "$(id "$key")"
     [[ ! -e "$FAKE/wait-$name" ]] || printf 'wait\t古い鍵を持っているかもしれない\033[31m runtime\r\n'
     [[ -e "$FAKE/cut" ]] || printf 'end\r\n' ;;
   --install-key)
     [[ "$3" == --apply ]] || exit 9
     cat >"$FAKE/incoming"
-    if [[ -e "$FAKE/install-broken" ]]; then echo 'setup-gcp-sa-token: 前の --install-key の途中のもの'; exit 1; fi
+    if [[ -e "$FAKE/install-broken" ]]; then echo 'setup-gcp-sa-token: 標準入力が SA の鍵ではない'; exit 1; fi
     left="$(cat "$FAKE/not-ready" 2>/dev/null || echo 0)"
     if ((left > 0)); then echo $((left - 1)) >"$FAKE/not-ready"; echo 'setup-gcp-sa-token: 新しい鍵で token を作れなかった'; exit 1; fi
     mv "$FAKE/incoming" "$key" ;;
@@ -190,6 +191,16 @@ check '無効にし直すだけで終わる（鍵は作らない）' test "$stat
 sed -i 's/^\(dev-deployer.* new[0-9]* [^ ]*\) on$/\1 off/; s/^\(dev-infra-viewer.* new[0-9]*\) [^ ]* on$/\1 2026-01-01T00:00:00Z on/' "$FAKE/keys"
 run --apply
 check '無効・古い鍵は作り直す' test "$status:$(cat "$FAKE/count")" = "0:$((created + 2))"
+
+# 作り直した後でも、--uninstall で作業ユーザーの側に戻してから移し直した鍵は、作り直す
+created="$(cat "$FAKE/count")"; touch "$FAKE/from-user-mlbot-colab"
+run
+check 'dry-run: 作業ユーザーの側から移した鍵は、新しくても作り直す' has "(dry-run) gcloud iam service-accounts keys create $home/.config/gcp-key-rotation/mlbot-colab.json"
+rm "$FAKE/from-user-mlbot-colab"
+# 使えなくなった作りかけの鍵・途中のファイルは残さない
+key_json mlbot-colab dead "$home/.config/gcp-key-rotation/mlbot-colab.json"; touch "$home/.config/gcp-key-rotation/x.partial"
+run --apply
+check '使えない作りかけの鍵と .partial を消し、鍵は作らない' test "$status:$(cat "$FAKE/count"):$(find "$home/.config/gcp-key-rotation" -type f ! -name .lock)" = "0:$created:"
 
 # 8. 何も変えずに止まる場合
 new_case; touch "$FAKE/list-fails"; run --apply

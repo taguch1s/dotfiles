@@ -23,7 +23,8 @@ EOF
 }
 
 project="first-impression-490413"
-# これより前に作られた鍵は、作業ユーザーが読めたもの（dev の鍵を root に移し終えたのがこの後）
+# これより前に作られた鍵は、作業ユーザーが読めたもの。後で作られた鍵でも、作業ユーザーの側から root に移したものは、
+# dev の側が記録していて（--key-status の from_user）、作り直す
 exposed_before="2026-12-12T08:00:00Z"
 max_age_days=90
 # 名前 | admin に残る鍵のファイル（setup-dev-*-gcp.sh・mlbot-dev の deploy/colab/setup.sh が作る所と、脇に置いた古い鍵）
@@ -108,11 +109,11 @@ disable_key() {  # disable_key <SA> <鍵の ID>
 }
 
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+trap 'rm -rf "$work"; ((!apply)) || rm -f "$pending_dir"/*.partial' EXIT
 
 rotate() {  # rotate <名前> <admin の鍵のファイル...>: 終わったら 0。待つ・失敗は 1（理由を表示する）
   local name="$1" sa="$1@$project.iam.gserviceaccount.com" pending="$pending_dir/$1.json"; shift
-  local status line current="" waits=() ended=0
+  local status line current="" from_user="" waits=() ended=0
   if ! status="$(dev_root --key-status "$name" </dev/null)"; then
     sed 's/^/  /' <<<"$status"
     say "dev の root で鍵の状態を読めない。何も変えていない（dev の /home/issei/dotfiles-main が古ければ、wsl -d dev -- git -C /home/issei/dotfiles-main pull --ff-only）"
@@ -121,6 +122,7 @@ rotate() {  # rotate <名前> <admin の鍵のファイル...>: 終わったら 
   while IFS= read -r line; do
     case "$line" in
       key_id$'\t'*) current="${line#*$'\t'}" ;;
+      from_user$'\t'*) from_user=1 ;;
       wait$'\t'*) waits+=("${line#*$'\t'}") ;;
       end) ended=1 ;;
     esac
@@ -146,10 +148,14 @@ rotate() {  # rotate <名前> <admin の鍵のファイル...>: 終わったら 
   # どの鍵を使うか: 前の実行で作りかけの鍵 → 今の鍵（作業ユーザーが読めたことがなく、90 日より新しい）→ 新しく作る
   local oldest target="" install=0
   oldest="$(date -u -d "$max_age_days days ago" +%Y-%m-%dT%H:%M:%SZ)"
+  if ((apply)) && [[ -f "$pending" ]] && ! { id="$(key_field "$pending" private_key_id)" && [[ "${state_of[$id]:-}" == on ]]; }; then
+    say "前の実行の鍵は使えないので消す: $pending"
+    rm -f "$pending"
+  fi
   if [[ -f "$pending" ]] && id="$(key_field "$pending" private_key_id)" && [[ "${state_of[$id]:-}" == on ]]; then
     target="$id"; install=1
     say "前の実行で作った鍵を使う: $target（$pending）"
-  elif [[ "${state_of[$current]:-}" == on && ! "${created_of[$current]}" < "$exposed_before" && ! "${created_of[$current]}" < "$oldest" ]]; then
+  elif [[ "${state_of[$current]:-}" == on && -z "$from_user" && ! "${created_of[$current]}" < "$exposed_before" && ! "${created_of[$current]}" < "$oldest" ]]; then
     target="$current"
     say '今の鍵は作り直した後のもの（作らない）'
   else
