@@ -78,8 +78,8 @@ expect NG 'credentials.db に infra-planner があれば NG' credentials_db gclo
 expect NG 'legacy_credentials に infra-planner があれば NG' legacy "$planner_sa"
 expect OK '名前の一部が似ているだけ（my-prod-infra）なら OK' gcloud_config my-prod-infra@p.iam.gserviceaccount.com
 
-# Issue #107: 作業ユーザーが読める SA の鍵は NG（鍵のまま残す 2 つは WARN）、token の設定・置き場所の確認。
-# expect_line <OK|NG|WARN> <行に含まれる文字列> <説明> <準備のコマンド...>: 新しい HOME・token の置き場所で verify を実行する
+# Issue #107: 作業ユーザーが読める期限の長い資格情報はどれも NG（例外なし）、token の設定・置き場所の確認。
+# expect_line <OK|NG|WARN|last>（last は最後の行） <行に含まれる文字列> <説明> <準備のコマンド...>: 新しい HOME・token の置き場所で verify を実行する
 expect_line() {
   local want="$1" text="$2" description="$3" out
   shift 3
@@ -92,16 +92,28 @@ expect_line() {
   "$@"
   out="$(PATH="${verify_path:-$PATH}" HOME="$home" GCP_SA_TOKEN_DIR="$tokens" GCP_SA_TOKEN_KEYS_DIR="$etc/keys" bash "$verify" 2>&1 || true)"
   chmod -R u+rwx "$home/etc" 2>/dev/null || true
-  if grep -E "^$want +" <<<"$out" | grep -qF -- "$text"; then
+  if [[ "$want" == last ]]; then
+    if [[ "$(tail -n 1 <<<"$out")" == *"$text"* ]]; then ok "$description"; else ng "$description: $(tail -n 1 <<<"$out")"; fi
+  elif grep -E "^$want +" <<<"$out" | grep -qF -- "$text"; then
     ok "$description"
   else
     ng "$description: $(grep -F -- "$text" <<<"$out" || echo "「$text」の行がない")"
   fi
 }
 viewer=dev-infra-viewer@first-impression-490413.iam.gserviceaccount.com
-sa_key() {  # sa_key <path> <SA>: 秘密の鍵の欄を持つ SA の鍵の形（中身は作り物）
-  mkdir -p "$(dirname "$1")"
-  printf '{"type": "service_account", "client_email": "%s", "private_key": "x"}\n' "$2" >"$1"
+filler() { printf "%${1}s" '' | tr ' ' "${2:-A}"; }  # filler <字数> [字]: このファイル自身が鍵・token の形に見えないよう、その場で作る
+sa_key() {  # sa_key <ホームの中の path> <SA>: SA の鍵の形（中身は作り物）
+  mkdir -p "$(dirname "$home/$1")"
+  printf '{"type": "service_account", "client_email": "%s", "private_key": "-----BEGIN %s KEY-----\\n%s\\n-----END %s KEY-----\\n"}\n' \
+    "$2" PRIVATE "$(filler 64)" PRIVATE >"$home/$1"
+}
+refresh_file() {  # refresh_file <ホームの中の path> <前の文字列> <区切り（// か %2F%2F）>: refresh token の形が書かれたファイル
+  mkdir -p "$(dirname "$home/$1")"
+  printf '%s1%s0e%s\n' "$2" "$3" "$(filler 90 x)" >"$home/$1"
+}
+aws_cache() {  # aws_cache <login|sso> <JSON>
+  mkdir -p "$home/.aws/$1/cache"
+  printf '%s\n' "$2" >"$home/.aws/$1/cache/0fb6.json"
 }
 token_config() {  # token_config <設定ディレクトリ> <token のファイル>
   mkdir -p "$1/configurations"
@@ -114,15 +126,39 @@ make_token() {  # make_token <名前> <残り秒> <鍵の日数> <mode>
   echo $(($(date +%s) + $2)) >"$tokens/$1/expiry"
   echo $(($(date +%s) - $3 * 86400)) >"$tokens/$1/key_mtime"
 }
-expect_line NG '作業ユーザーが読める SA の鍵のファイルがある' '作業ユーザーが読める SA の鍵のファイルは NG' \
-  bash -c 'mkdir -p "$1/.config/dev-infra"; printf "{\"type\": \"service_account\", \"private_key\": \"x\"}" >"$1/.config/dev-infra/gcp-viewer-key.json"' _ "$fixture/case$((case_no + 1))"
-expect_line WARN 'colab-sa.json: mlbot-colab' '鍵のまま残す mlbot-colab の鍵は WARN' \
-  bash -c 'mkdir -p "$1/.config/mlbot"; printf "{\"type\": \"service_account\", \"private_key\": \"x\"}" >"$1/.config/mlbot/colab-sa.json"' _ "$fixture/case$((case_no + 1))"
-expect_line WARN 'search-console-sa.json: gsc-mcp' '鍵のまま残す gsc-mcp の鍵は WARN' \
-  bash -c 'mkdir -p "$1/.config/gsc-mcp"; printf "{\"type\": \"service_account\", \"private_key\": \"x\"}" >"$1/.config/gsc-mcp/search-console-sa.json"' _ "$fixture/case$((case_no + 1))"
+expect_line NG 'SA の鍵 がある: ' '作業ユーザーが読める SA の鍵のファイルは NG' sa_key .config/dev-infra/gcp-viewer-key.json "$viewer"
+expect_line NG '.config/mlbot/colab-sa.json（mlbot-colab の鍵' 'mlbot-colab の鍵も NG（例外にしない）' sa_key .config/mlbot/colab-sa.json mlbot-colab@p
+expect_line NG '.config/gsc-mcp/search-console-sa.json（Codex の MCP' 'gsc-mcp の鍵も NG（例外にしない）' sa_key .config/gsc-mcp/search-console-sa.json x-compute@p
+# 決まった場所でなくても、中身で見つける
+expect_line NG 'work/notes/key copy.txt' 'ホームのどこにあっても、名前が違っても SA の鍵は NG' sa_key 'work/notes/key copy.txt' "$viewer"
+expect_line NG '.claude/projects/x.jsonl' '会話の記録に書かれた refresh token は NG' refresh_file .claude/projects/x.jsonl '{"text": "refresh_token=' //
+expect_line NG '.local/state/x.log' 'URL の形（1%2F%2F）の refresh token も NG' refresh_file .local/state/x.log 'grant_type=refresh_token&refresh_token=' %2F%2F
+expect_line last '読める（1 か所）。目標に届いていない' '鍵が 1 つでもあれば、最後の行は「読める」' sa_key some/where.json "$viewer"
+expect_line last '読めない。目標に届いている' '期限の長い資格情報が無ければ、最後の行は「読めない」' nothing
+expect_line OK 'SA の鍵も Google の refresh token も AWS の access key も書かれていない' 'base64 の途中の 1// は refresh token と取り違えない' refresh_file report.html 'data:image/png;base64,iVBORw0' //
+expect_line OK 'SA の鍵も Google の refresh token も AWS の access key も書かれていない' '依存・キャッシュの中は見ない' sa_key .cache/uv/x/key.json "$viewer"
+expect_line OK 'SA の鍵も Google の refresh token も AWS の access key も書かれていない' '名前が似ているだけの公開鍵の話は NG にしない' \
+  bash -c 'printf "type service_account, private_key is -----BEGIN %s KEY----- and so on\n" PRIVATE >"$1/memo.md"' _ "$fixture/case$((case_no + 1))"
+# ホームの外を指すリンクの先も見る
+expect_line NG 'linked.json' 'ホームの外の鍵を指すリンクは NG' bash -c 'mkdir -p "$2"; printf "%s" "$3" >"$2/k.json"; ln -s "$2/k.json" "$1/linked.json"' \
+  _ "$fixture/case$((case_no + 1))" "$fixture/outside-home" "{\"type\": \"service_account\", \"private_key\": \"-----BEGIN $(printf PRIVATE) KEY-----\\n$(filler 64)\"}"
+# AWS
+aws_key_file() {  # aws_key_file <AKIA|ASIA>: ~/.aws の外に書かれた access key の形
+  mkdir -p "$home/work"
+  printf 'AWS_ACCESS_KEY_ID=%s%s\nAWS_SECRET_ACCESS_KEY=%s\n' "$1" "$(filler 16 B)" "$(filler 40 c)" >"$home/work/.env"
+}
+expect_line NG 'work/.env' '~/.aws の外に書かれた AWS の期限のない access key も NG' aws_key_file AKIA
+expect_line last '読める（1 か所）' '~/.aws の外の AWS の access key も最後の行に数える' aws_key_file AKIA
+expect_line last '読めない。目標に届いている' 'AWS の一時の鍵（ASIA）は数えない' aws_key_file ASIA
+expect_line NG 'AWS のログインの refresh token がある' 'aws login の cache に refresh token があれば NG' aws_cache login '{"accessToken": {}, "refreshToken": "r"}'
+expect_line NG 'aws logout --all で消す' 'aws login の消し方を出す' aws_cache login '{"accessToken": {}, "refreshToken": "r"}'
+expect_line last '読める（1 か所）' 'AWS の refresh token も最後の行に数える' aws_cache login '{"refreshToken": "r"}'
+expect_line OK '~/.aws に refresh token も期限のない access key もない' 'refresh token の無い cache は NG にしない' aws_cache login '{"accessToken": {"accessKeyId": "x"}}'
+expect_line NG '期限のない access key がある' 'session token の無い access key は NG' \
+  bash -c 'mkdir -p "$1/.aws"; printf "[default]\naws_access_key_id = x\naws_secret_access_key = y\n" >"$1/.aws/credentials"' _ "$fixture/case$((case_no + 1))"
+expect_line NG '.aws' '読めない形の credentials は NG' bash -c 'mkdir -p "$1/.aws"; printf "broken\n" >"$1/.aws/credentials"' _ "$fixture/case$((case_no + 1))"
 expect_line NG 'gcloud の中に SA の鍵がある' '既定の gcloud の legacy_credentials に dev-infra-viewer があれば NG' legacy "$viewer"
-expect_line WARN '鍵のまま残している SA がある' '既定の gcloud の mlbot-colab は WARN' legacy mlbot-colab@first-impression-490413.iam.gserviceaccount.com
-expect_line OK 'gcloud の中に SA の鍵もユーザー本人の資格情報もない' '既定の gcloud に mlbot-colab だけなら NG にしない' legacy mlbot-colab@first-impression-490413.iam.gserviceaccount.com
+expect_line NG 'gcloud の中に SA の鍵がある' '既定の gcloud の mlbot-colab も NG（例外にしない）' legacy mlbot-colab@first-impression-490413.iam.gserviceaccount.com
 expect_line NG 'gcloud の中に SA の鍵がある' 'deploy の gcloud の credentials.db に dev-deployer があれば NG' \
   credentials_db dev-deployer/gcloud dev-deployer@first-impression-490413.iam.gserviceaccount.com
 expect_line OK 'gcloud の中に SA の鍵もユーザー本人の資格情報もない' 'access_tokens.db の SA（1 時間の token の写し）は NG にしない' \
@@ -155,9 +191,8 @@ expect_line OK 'root の鍵の置き場所は作業ユーザーから読めな�
 expect_line WARN '仕組みが入っていない' '仕組みを入れていなければ WARN' bash -c 'rm -rf "$1/etc"' _ "$fixture/case$((case_no + 1))"
 
 # Issue #110: ユーザー本人のログイン（Colab 用）を root に移した後の確認
-expect_line NG 'refresh token の形の文字列がある' 'gcloud のログに refresh token の形の文字列があれば NG' \
-  bash -c 'mkdir -p "$1/.config/gcloud/logs/2026.12.06"; printf "body refresh_token=1//0eFAKEfakeFAKEfakeFAKEfake\n" >"$1/.config/gcloud/logs/2026.12.06/x.log"' _ "$fixture/case$((case_no + 1))"
-expect_line OK 'refresh token の形の文字列が書かれたファイルがない' 'refresh token の形の文字列が無ければ OK' \
+expect_line NG '.config/gcloud/logs/2026.12.06/x.log' 'gcloud のログに refresh token の形の文字列があれば NG' refresh_file .config/gcloud/logs/2026.12.06/x.log 'body refresh_token=' //
+expect_line OK 'SA の鍵も Google の refresh token も AWS の access key も書かれていない' '1 時間の token だけなら OK' \
   bash -c 'mkdir -p "$1/.config/colab-cli"; printf "{\"token\": \"ya29.short\"}" >"$1/.config/colab-cli/sessions.json"' _ "$fixture/case$((case_no + 1))"
 expect_line OK 'ユーザー本人のログイン colab-user（Colab 用）は root の側にあり' 'root の側のログインは鍵の古さの WARN にしない' make_token colab-user 3000 200 640
 mkdir -p "$fixture/colab-bin" "$fixture/plain-colab-bin"

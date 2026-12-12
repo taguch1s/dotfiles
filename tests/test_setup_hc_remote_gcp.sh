@@ -336,21 +336,6 @@ printf '{"type": "service_account", "client_email": "deployer@%s.iam.gserviceacc
 lines="$(gcloud_lines "$other_adc_home")"
 check 'SA の application default credentials は NG' grep -q "^NG .*SA の鍵がある.*application_default_credentials.json" <<<"$lines"
 
-# 鍵のまま残す鍵の古さ: WARN に日数を出す。終了コードは鍵の古さで変わらない
-key_lines() {  # key_lines <HOME> [DEV_KEY_MAX_AGE_DAYS]: 鍵の行と NG の件数の行だけを出す
-  HOME="$1" DEV_KEY_MAX_AGE_DAYS="${2:-90}" bash "$verify" 2>&1 | grep -E '鍵|件の NG' || true
-}
-key_home="$fixture/verify-keys"
-mkdir -p "$key_home/.config/mlbot"
-printf '{"type": "service_account", "private_key": "x"}\n' >"$key_home/.config/mlbot/colab-sa.json"
-touch -d '100 days ago' "$key_home/.config/mlbot/colab-sa.json"
-lines="$(key_lines "$key_home")"
-check '鍵のまま残す鍵は日数つきの WARN' grep -q '^WARN .*colab-sa.json.*100 日前' <<<"$lines"
-check '鍵のまま残す鍵は NG にしない' bash -c '! grep -q "^NG.*colab-sa" <<<"$1"' _ "$lines"
-plain_status=0; HOME="$empty_home" bash "$verify" >/dev/null 2>&1 || plain_status=$?
-old_key_status=0; HOME="$key_home" DEV_KEY_MAX_AGE_DAYS=5 bash "$verify" >/dev/null 2>&1 || old_key_status=$?
-check '鍵のまま残す鍵で終了コードが変わらない' test "$plain_status" -eq "$old_key_status"
-
 hc_user_home="$fixture/verify-hc-user"
 make_credentials_db "$hc_user_home/.config/hc-remote/gcloud" user@example.com
 lines="$(gcloud_lines "$hc_user_home")"

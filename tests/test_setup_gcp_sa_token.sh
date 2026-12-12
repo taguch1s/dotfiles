@@ -68,7 +68,9 @@ case "$1 $2" in
     if [[ -f "$f" ]]; then grep -v access_token_file "$f" >"$f.new" || true; mv "$f.new" "$f"; fi ;;
   "auth list") account="${3#--filter=account:}"; grep -xF "$account" "$dir/fake_accounts" 2>/dev/null || true ;;
   "auth revoke") grep -vxF "$3" "$dir/fake_accounts" >"$dir/fake_accounts.new" || true; mv "$dir/fake_accounts.new" "$dir/fake_accounts" ;;
-  "auth activate-service-account") python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["client_email"])' "$4" >>"$dir/fake_accounts" ;;
+  "auth activate-service-account")
+    printf '[core]\naccount = activated\n' >"$dir/activated.$cfg"
+    python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["client_email"])' "$4" >>"$dir/fake_accounts" ;;
 esac
 EOF
 # check-colab-token.sh の作り物（FAKE_CHECK_FAIL=1 なら通らない）
@@ -85,7 +87,7 @@ case_root="" case_home=""
 new_case() {  # new_case: dev の root と HOME を作る。dev-infra-viewer と dev-deployer の鍵と gcloud の設定がある状態
   case_root="$fixture/case$((++case_no))/root"
   case_home="$fixture/case$case_no/home"
-  mkdir -p "$case_root/etc" "$case_home/.local/bin"
+  mkdir -p "$case_root/etc" "$case_root/proc" "$case_home/.local/bin"
   echo dev >"$case_root/etc/dotfiles-role"
   user_key dev-infra-viewer "$case_home/.config/dev-infra/gcp-viewer-key.json"
   user_key dev-deployer "$case_home/.config/dev-deployer/gcp-deployer-key.json"
@@ -360,6 +362,112 @@ user_key mlbot-colab "$adc"
 before="$(snapshot)"
 run_setup --apply
 check 'Colab: ADC が authorized_user でなければ止まり、何も変えない' bash -c '[[ "$1" == 1 && "$2" == *"authorized_user"* && "$3" == "$4" ]]' _ "$status" "$out" "$before" "$(snapshot)"
+
+# 11. mlbot-colab（mlbot-dev の Colab の job とバケットへの書き込み）の鍵
+colab_sa="mlbot-colab@$project.iam.gserviceaccount.com"
+write_db() {  # write_db <credentials.db> <消す SA> <残す SA...>: 鍵の形の行を入れ、1 つ目を消す（消した行の中身がファイルに残る）
+  python3 - "$@" <<'PY'
+import sqlite3, sys
+path, gone, *keep = sys.argv[1:]
+db = sqlite3.connect(path)
+db.execute("PRAGMA secure_delete = OFF")
+db.execute("CREATE TABLE IF NOT EXISTS credentials (account_id TEXT PRIMARY KEY, value BLOB)")
+for name in (gone, *keep):
+    edge = "-----%s PRIVATE" + " KEY-----"
+    key = '{"type": "service_account", "private_key": "%s%s-FAKE%s"}' % (edge % "BEGIN", name, edge % "END")
+    db.execute("INSERT INTO credentials VALUES (?, ?)", (name, key))
+db.commit()
+db.execute("DELETE FROM credentials WHERE account_id = ?", (gone,))
+db.commit()
+PY
+}
+colab_sa_case() {  # colab_sa_case: 今の dev の形（viewer・deployer は移し終え、mlbot-colab の鍵が作業ユーザーの側にある）
+  new_case
+  mkdir -p "$case_home/.config/gcloud/configurations"
+  printf '[core]\naccount = %s\n' "$colab_sa" >"$case_home/.config/gcloud/configurations/config_mlbot-colab"
+  run_setup --apply
+  [[ "$status" == 0 ]] || printf '%s\n' "$out" >&2
+  colab_key="$case_home/.config/mlbot/colab-sa.json"
+  user_key mlbot-colab "$colab_key"
+  mkdir -p "$case_home/.config/gcloud/legacy_credentials/$colab_sa" "$case_home/mlbot-dev/src/mlbot/remote"
+  echo 'token_file' >"$case_home/mlbot-dev/src/mlbot/remote/colab_backend.py"
+  printf '#!/usr/bin/env bash\necho "${FAKE_SESSIONS-[colab] No active sessions found on server.}"; exit "${FAKE_SESSIONS_STATUS:-0}"\n' >"$case_home/.local/bin/colab"
+  chmod +x "$case_home/.local/bin/colab"
+  : >"$fixture/case$case_no/log"
+}
+fake_process() {  # fake_process <pid> <引数...>: /proc の作り物
+  mkdir -p "$case_root/proc/$1"
+  printf '%s\0' "${@:2}" >"$case_root/proc/$1/cmdline"
+}
+colab_sa_case
+write_db "$case_home/.config/dev-deployer/gcloud/credentials.db" dev-deployer
+write_db "$case_home/.config/gcloud/credentials.db" dev-infra-viewer
+fake_process 10 /usr/bin/zsh -c 'grep mlbot-remote log'
+before="$(snapshot)"
+run_setup
+changes="$(grep -F '(dry-run) ' <<<"$out" | grep -v '^dry-run' || true)"
+want="  (dry-run) install -m 0600 $colab_key $case_root/etc/gcp-sa-token/keys/mlbot-colab.json
+  (dry-run) systemctl start gcp-sa-token-refresh.service（token を今すぐ作る）
+  (dry-run) (issei) CLOUDSDK_CONFIG=$case_home/.config/gcloud gcloud auth revoke $colab_sa（手元の資格情報を消すだけ。GCP の鍵は消えない）
+  (dry-run) rm $colab_key（root の側に写した。古い鍵は admin で無効にする）
+  (dry-run) (issei) VACUUM $case_home/.config/gcloud/credentials.db（消した鍵の中身が読める形で残っているので、作り直して消す）
+  (dry-run) (issei) VACUUM $case_home/.config/dev-deployer/gcloud/credentials.db（消した鍵の中身が読める形で残っているので、作り直して消す）"
+check 'mlbot-colab: dry-run の変更は、移す・作る・revoke・rm・VACUUM だけ' test "$changes" = "$want" || diff <(echo "$want") <(echo "$changes") >&2 || true
+check 'mlbot-colab: dry-run は何も変えない' bash -c '[[ "$1" == 0 && "$2" == "$3" ]]' _ "$status" "$before" "$(snapshot)"
+run_setup --apply
+check 'mlbot-colab: --apply は終了コード 0' test "$status" = 0 || printf '%s\n' "$out" >&2
+check 'mlbot-colab: 鍵を root の側へ移し、作業ユーザーの側から消す' bash -c '[[ -f "$1/etc/gcp-sa-token/keys/mlbot-colab.json" && ! -e "$2" ]]' _ "$case_root" "$colab_key"
+check 'mlbot-colab: gcloud の中の写しも消す' bash -c '! grep -q mlbot-colab "$1/fake_accounts" && [[ ! -e "$1/legacy_credentials/$2" ]]' _ "$case_home/.config/gcloud" "$colab_sa"
+check 'mlbot-colab: configuration は残す（shim が token を渡す）' test -f "$case_home/.config/gcloud/configurations/config_mlbot-colab"
+check '消した鍵の残りを credentials.db から消す' bash -c '! grep -qa "dev-deployer-FAKE" "$1"' _ "$case_home/.config/dev-deployer/gcloud/credentials.db"
+run_setup --apply
+check 'mlbot-colab: 2 回目の --apply は変えない' test -z "$(grep -E '^  \+ ' <<<"$out" | grep -v 'systemctl start gcp-sa-token-refresh.service' || true)"
+run_setup --uninstall --apply
+check 'mlbot-colab: --uninstall は鍵を戻し、mlbot-colab の configuration にだけ入れる' \
+  bash -c '[[ "$1" == 0 && "$(stat -c %a "$2")" == 600 && -f "$3/activated.mlbot-colab" ]] && [[ "$(grep -c "configuration mlbot-colab auth activate" "$4")" == 1 ]]' \
+  _ "$status" "$colab_key" "$case_home/.config/gcloud" "$fixture/case$case_no/log"
+# 生きている行の鍵だけなら VACUUM しない（何度実行しても同じ）
+colab_sa_case
+write_db "$case_home/.config/dev-deployer/gcloud/credentials.db" gone keep
+python3 -c 'import sqlite3, sys; sqlite3.connect(sys.argv[1], isolation_level=None).execute("VACUUM")' "$case_home/.config/dev-deployer/gcloud/credentials.db"
+run_setup
+check '今ある行の鍵だけなら VACUUM しない' bash -c '! grep -q "VACUUM.*dev-deployer" <<<"$1"' _ "$out"
+# 鍵を使っているかもしれないものがあれば、何も変えずに止まる
+blocked() {  # blocked <説明> <表示に含まれる文字列>: dry-run は止まる理由を出し、--apply は何も変えずに止まる
+  local before
+  before="$(snapshot)"
+  run_setup
+  check "$1: dry-run が理由を出す" bash -c '[[ "$1" == 0 && "$2" == *"$3"* && "$2" == *"--apply はここで止まる"* ]]' _ "$status" "$out" "$2"
+  run_setup --apply
+  check "$1: --apply は何も変えずに止まる" bash -c '[[ "$1" == 1 && "$2" == *"$3"* && "$4" == "$5" ]]' _ "$status" "$out" "$2" "$before" "$(snapshot)"
+}
+colab_sa_case; fake_process 21 /w/.venv/bin/python -m mlbot.remote.cli fetch --wait JOB-1
+blocked 'mlbot-remote の見張りが動いている' 'PID 21: /w/.venv/bin/python -m mlbot.remote.cli fetch --wait JOB-1'
+colab_sa_case; fake_process 22 /w/.venv/bin/python /w/.venv/bin/mlbot-remote run --backend colab
+blocked 'mlbot-remote run が動いている' 'PID 22'
+colab_sa_case; export FAKE_SESSIONS='[mlbot-2026-a1] m-s-x | Hardware: CPU | Shape: Standard'
+blocked 'mlbot の Colab の runtime が動いている' '[mlbot-2026-a1]'
+colab_sa_case; export FAKE_SESSIONS='[?] m-s-x | Hardware: CPU | Shape: Standard'
+blocked '名前の分からない runtime がある' '[?] m-s-x'
+colab_sa_case; export FAKE_SESSIONS='boom' FAKE_SESSIONS_STATUS=1
+blocked 'Colab の一覧を読めない' 'Colab の runtime の一覧を読めない'
+colab_sa_case; rm "$case_home/.local/bin/colab"
+blocked 'colab が無い' 'が無いか、実行できない'
+colab_sa_case
+unset FAKE_SESSIONS_STATUS; export FAKE_SESSIONS='[notebook] m-s-x | Hardware: CPU | Shape: Standard'
+run_setup
+check 'mlbot でない名前の runtime だけなら止まらない' bash -c '! grep -q "ここで止まる" <<<"$1"' _ "$out"
+unset FAKE_SESSIONS
+colab_sa_case; echo 'key_file only' >"$case_home/mlbot-dev/src/mlbot/remote/colab_backend.py"
+blocked 'mlbot-dev の本体が古い' 'token に対応する前の版'
+# 鍵を移した後は、job が動いていても --apply できる（鍵を使っているものはない）
+colab_sa_case; run_setup --apply; fake_process 23 python -m mlbot.remote.cli fetch --wait JOB-2
+run_setup --apply
+check '鍵を移した後は mlbot-remote が動いていても止まらない' test "$status" = 0
+# 新しい鍵を root に渡す
+user_key mlbot-colab "$fixture/new-colab-key.json"; printf ' ' >>"$fixture/new-colab-key.json"
+run_setup --install-key mlbot-colab --apply <"$fixture/new-colab-key.json"
+check '--install-key mlbot-colab で新しい鍵を入れる' bash -c '[[ "$1" == 0 ]] && cmp -s "$2" "$3"' _ "$status" "$fixture/new-colab-key.json" "$case_root/etc/gcp-sa-token/keys/mlbot-colab.json"
 
 # 9. dev でないディストリでは止まる
 new_case
