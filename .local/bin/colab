@@ -1,13 +1,34 @@
 #!/usr/bin/env bash
 # dev: Colab CLI（uv tool の google-colab-cli）を、root が作る 1 時間の token（/run/gcp-sa-token/colab-user）で動かす。
 # token のディレクトリがあれば、Colab CLI の Python で .local/libexec/colab-token.py を動かす（`--auth adc` の資格情報を
-# token に差し替える。refresh token は読まない）。無ければ（入れる前・戻した後）本物の colab をそのまま動かす。
+# token に差し替える。refresh token は読まない）。無ければ（入れる前・戻した後・起動の直後）本物の colab をそのまま動かす。
+# どちらでも新しい Google のログインは始めない。Colab CLI の既定の `--auth oauth2` は、cloud-platform の範囲の
+# 期限のないログインを作業ユーザーの側に作るので、--auth が無ければ adc にし、adc 以外は断る（Issue #107）。
 # ~/.local/bin/colab にリンクして使う（wsl/dev/setup-gcp-sa-token.sh が置く）。設計と手順は docs/gcp-sa-token.md（Issue #110）。
 set -uo pipefail
 
 token_dir="${COLAB_TOKEN_DIR:-/run/gcp-sa-token/colab-user}"
 tool_dir="${COLAB_TOOL_DIR:-$HOME/.local/share/uv/tools/google-colab-cli}"
 here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+
+# --auth はコマンドの前に書く全体の option。コマンドより後ろ（colab run のスクリプトの引数など）は見ない
+args=("$@")
+auth=""
+for ((i = 0; i < ${#args[@]}; i++)); do
+  case "${args[i]}" in
+    --auth) value="${args[i + 1]:-}"; i=$((i + 1)) ;;
+    --auth=*) value="${args[i]#*=}" ;;
+    -c|--client-oauth-config|--config) i=$((i + 1)); continue ;;  # 値を取る option
+    -*) continue ;;
+    *) break ;;
+  esac
+  auth=given
+  if [[ "${value,,}" != adc ]]; then
+    printf 'colab（dotfiles の colab-token）: --auth %s は使えない（新しい Google のログインを作業ユーザーの側に作るため）。--auth を外して実行する（docs/gcp-sa-token.md の「Colab のログイン」）\n' "$value" >&2
+    exit 2
+  fi
+done
+if [[ -z "$auth" ]] && (($#)); then set -- --auth adc "$@"; fi  # 引数なしは使い方の表示のまま
 
 if [[ -d "$token_dir" ]]; then
   [[ -x "$tool_dir/bin/python" ]] \

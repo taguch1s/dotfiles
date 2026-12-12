@@ -5,6 +5,7 @@ Issue #110）を、作り物の Colab CLI（colab_cli）と google.oauth2 で確
 - Colab CLI の ADC の読み込みだけを、token のファイルを読む Credentials に差し替える（refresh token は使わない）
 - 期限が近ければ作り直しを socket で頼み、refresh_handler はファイルを読み直す
 - token が無く作り直せなければ、理由を出して終了コード 1（Colab CLI を動かさない）
+- 新しい Google のログインを始めない（--auth が無ければ adc、adc 以外は断る。Issue #107）
 """
 
 import os
@@ -25,6 +26,9 @@ LIBEXEC = ROOT / ".local/libexec/colab-token.py"
 FAKE_AUTH = """
 def _get_adc_credentials():
     raise SystemExit("本物の ADC を読んだ")
+
+def _get_google_auth_credentials(config_path):
+    raise SystemExit("新しいログインを始めた")
 """
 # 作り物の Colab CLI: ADC の資格情報を受け取り、token・期限を表示し、refresh_handler を 1 回呼ぶ
 FAKE_CLI = """
@@ -32,6 +36,8 @@ import sys
 from colab_cli import auth
 
 def main():
+    if "login" in sys.argv:
+        auth._get_google_auth_credentials(None)
     creds = auth._get_adc_credentials()
     print("argv0", sys.argv[0], "args", " ".join(sys.argv[1:]))
     print("token", creds.token, "expiry", creds.expiry.isoformat())
@@ -159,6 +165,41 @@ class ColabTokenTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("argv0 colab args --auth adc sessions", done.stdout)
         self.assertIn("token ya29.colab", done.stdout)
+
+    def test_wrapper_never_starts_a_login(self):
+        tool = self.make_tool()
+        for installed in (False, True):  # token のディレクトリが無い間（起動の直後など）も同じ
+            if installed:
+                self.write_token("ya29.colab", 3000)
+            prefix = "argv0 colab args" if installed else "REAL colab"
+            for args, expected in (
+                (("sessions",), "--auth adc sessions"),
+                (("--auth=ADC", "sessions"), "--auth=ADC sessions"),
+                (("--config", "s.json", "sessions"), "--auth adc --config s.json sessions"),
+                (("run", "x.py", "--auth", "oauth2"), "--auth adc run x.py --auth oauth2"),  # スクリプトの引数
+            ):
+                with self.subTest(installed=installed, args=args):
+                    done = self.run_wrapper(tool, *args)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual(done.stdout.splitlines()[0], f"{prefix} {expected}")
+            for args in (("--auth", "oauth2", "sessions"), ("--auth=oauth2", "sessions"), ("--auth",),
+                         ("-c", "adc", "--auth", "oauth2", "usage"), ("--auth", "adc", "--auth", "oauth2", "usage")):
+                with self.subTest(installed=installed, refused=args):
+                    done = self.run_wrapper(tool, *args)
+                    self.assertEqual(done.returncode, 2)
+                    self.assertIn("使えない", done.stderr)
+                    self.assertEqual(done.stdout, "")
+
+    def test_wrapper_without_arguments_shows_the_usage(self):
+        done = self.run_wrapper(self.make_tool())
+        self.assertEqual(done.stdout.strip(), "REAL colab")
+
+    def test_libexec_refuses_the_login_function(self):
+        self.write_token("ya29.colab", 3000)
+        done = self.run_libexec("login")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("ログインは始めない", done.stderr)
+        self.assertNotIn("新しいログインを始めた", done.stdout + done.stderr)
 
     def test_wrapper_without_colab_cli(self):
         self.write_token("ya29.colab", 3000)

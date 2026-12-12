@@ -113,7 +113,7 @@ bash /home/issei/dotfiles-main/wsl/dev/verify-dev-boundary.sh
 CLOUDSDK_CONFIG=$HOME/.config/dev-deployer/gcloud gcloud run jobs list --region=asia-northeast1
 ```
 
-`verify-dev-boundary.sh` に `gcloud の中に SA の鍵がある` と `gcloud の設定に auth/access_token_file がある` の NG が無く、最後の行が成功すれば終わりです。`mlbot-builder` がまだ無ければ、admin で mlbot-dev の `cloudrun.sh setup` を実行した後に、`setup-dev-deployer-gcp.sh --apply` をもう一度実行します（鍵は作り直さない）。
+`verify-dev-boundary.sh` に `gcloud の中に SA の鍵がある` と `gcloud の設定に auth/access_token_file がある` の NG が無く、最後の行が成功すれば終わりです。`mlbot-builder` がまだ無ければ、admin で mlbot-dev の `cloudrun.sh setup` を実行した後に、`setup-dev-deployer-gcp.sh --apply` をもう一度実行します（GCP に有効な鍵があれば、鍵は作らない）。
 
 ## 戻し方
 
@@ -125,7 +125,7 @@ CLOUDSDK_CONFIG=$HOME/.config/dev-deployer/gcloud gcloud run jobs list --region=
 
 - すぐ止める（漏れたと思われるとき、admin）: `gcloud iam service-accounts disable dev-deployer@first-impression-490413.iam.gserviceaccount.com --project=first-impression-490413`（`enable` で戻せる）。
 - SA を無効にしても、dev の root が作り済みの token は最大 1 時間使える場合があるものとして扱う（新しい token は作れなくなる。[gcp-sa-token.md](gcp-sa-token.md) の「鍵の作り直し・無効化」）。
-- 鍵の作り直し: [gcp-sa-token.md](gcp-sa-token.md) の「ユーザーの手順」の 3（`dev-deployer` の例）。admin で新しい鍵を作り、`setup-gcp-sa-token.sh --install-key dev-deployer --apply` で dev の root に渡し、古い鍵を消す。dev の gcloud の設定はそのまま（token を指している）。`verify-dev-boundary.sh` は 90 日より古い鍵に `WARN` を出す。
+- 鍵の作り直し: [gcp-sa-token.md](gcp-sa-token.md) の「ユーザーの手順」の 3（`wsl/admin/rotate-dev-keys.sh`）。新しい鍵を dev の root に渡し、古い鍵を無効にする。admin に鍵のファイルは残らない。dev の gcloud の設定はそのまま（token を指している）。`verify-dev-boundary.sh` は 90 日より古い鍵に `WARN` を出す。
 - 全部消す（admin）: project の付与 6 件を `gcloud projects remove-iam-policy-binding first-impression-490413 --member=serviceAccount:dev-deployer@first-impression-490413.iam.gserviceaccount.com --role=<ロール> --all` で外し、`gcloud iam service-accounts delete dev-deployer@first-impression-490413.iam.gserviceaccount.com`、`gcloud iam roles delete devDeployer`（`devDeployerSource`・`devDeployerConfigObject` も）を `--project=first-impression-490413` で実行する。SA 単位・バケット単位の付与は SA を消すと効かなくなる。dev では `rm -rf ~/.config/dev-deployer` と、dev の root の鍵を消す（Windows の PowerShell で `wsl -d dev -u root -- rm /etc/gcp-sa-token/keys/dev-deployer.json`。次の作り直しで token も消える）。
 - 一覧から外したロール: project の付与は `--apply` が外す（dry-run にも出る）。actAs・バケットの付与は外さないので、admin で `gcloud iam service-accounts remove-iam-policy-binding`・`gcloud storage buckets remove-iam-policy-binding` で外す。
 

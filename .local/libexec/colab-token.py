@@ -84,7 +84,12 @@ def main() -> int:
         token, expiry = fresh_token(MIN_REMAINING_S)
         return Credentials(token=token, expiry=expiry, refresh_handler=refresh_handler)
 
+    def refuse_login(*args, **kwargs):  # .local/bin/colab が --auth を adc にするので、ここには来ないはず（最後の守り）
+        say("新しい Google のログインは始めない。--auth を外して実行する（docs/gcp-sa-token.md の「Colab のログイン」）")
+        sys.exit(2)
+
     colab_auth._get_adc_credentials = token_credentials
+    colab_auth._get_google_auth_credentials = refuse_login
     from colab_cli.cli import main as colab_main
     sys.argv[0] = "colab"  # Colab CLI の使い方の表示に出る名前
     colab_main()  # typer が終了コードで抜ける

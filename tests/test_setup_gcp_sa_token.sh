@@ -79,7 +79,18 @@ cat >"$fakes/check-colab" <<'EOF'
 printf 'check-colab %s\n' "$*" >>"$FAKE_LOG"
 exit "${FAKE_CHECK_FAIL:-0}"
 EOF
+# gcp-sa-token-refresh の作り物（--install-key が新しい鍵を試すとき。本物は Google に繋ぐ）
+cat >"$fakes/refresh" <<'EOF'
+#!/usr/bin/env bash
+[[ "$1" == --keys-dir && "$3" == --out-dir ]] || exit 9
+[[ "${FAKE_NO_TOKEN:-}" != 1 ]] || { echo 'token を作れなかった: HTTP 400 (invalid_grant)'; exit 1; }
+for key in "$2"/*.json; do
+  dir="$4/$(basename "$key" .json)"; mkdir -p "$dir"
+  printf 'ya29.new' >"$dir/token"; echo $(($(date +%s) + 3599)) >"$dir/expiry"; stat -c %Y "$key" >"$dir/key_mtime"
+done
+EOF
 chmod +x "$fakes"/*
+export GCP_SA_TOKEN_REFRESH="$fakes/refresh"
 export GCP_SA_TOKEN_CHECK_COLAB="$fakes/check-colab"
 
 project=first-impression-490413
@@ -228,10 +239,10 @@ printf '  ' >>"$fixture/bad-key.json"
 status=0
 out="$(FAKE_NO_TOKEN=1 PATH="$fakes:$PATH" FAKE_LOG="$fixture/case$case_no/log" GCP_SA_TOKEN_TEST_ROOT="$case_root" GCP_SA_TOKEN_TEST_HOME="$case_home" \
   GCP_SA_TOKEN_GCLOUD="$fakes/gcloud" bash "$setup" --install-key dev-deployer --apply <"$fixture/bad-key.json" 2>&1)" || status=$?
-check '新しい鍵で token を作れなければ止まる' bash -c '[[ "$1" == 1 && "$2" == *"古い鍵と token に戻した"* ]]' _ "$status" "$out"
+check '新しい鍵で token を作れなければ止まる' bash -c '[[ "$1" == 1 && "$2" == *"今の鍵と token は変えていない"* ]]' _ "$status" "$out"
 check '新しい鍵で token を作れなければ古い鍵に戻す' cmp -s "$fixture/current-key.json" "$case_root/etc/gcp-sa-token/keys/dev-deployer.json"
 check '新しい鍵で token を作れなければ古い token を残す' cmp -s "$fixture/current-token" "$case_root/run/gcp-sa-token/dev-deployer/token"
-check '脇に置いたものを残さない' test -z "$(find "$case_root" -name '*.prev')"
+check '試した鍵を残さない' test -z "$(find "$case_root" -name '.new')"
 # Windows の PowerShell を通して BOM が付いた鍵も入れられる
 { printf '\xef\xbb\xbf'; cat "$fixture/new-key.json"; printf ' '; } >"$fixture/bom-key.json"
 status=0
@@ -239,14 +250,18 @@ out="$(PATH="$fakes:$PATH" FAKE_LOG="$fixture/case$case_no/log" GCP_SA_TOKEN_TES
   GCP_SA_TOKEN_GCLOUD="$fakes/gcloud" bash "$setup" --install-key dev-deployer --apply <"$fixture/bom-key.json" 2>&1)" || status=$?
 check 'BOM の付いた鍵も入れられる' bash -c '[[ "$1" == 0 ]] && cmp -s "$2" "$3"' _ "$status" "$fixture/bom-key.json" "$case_root/etc/gcp-sa-token/keys/dev-deployer.json"
 cp "$fixture/new-key.json" "$case_root/etc/gcp-sa-token/keys/dev-deployer.json"
-# 前の --install-key の途中のもの（.prev）が残っていれば、何も変えずに止まる
-cp "$fixture/current-key.json" "$case_root/etc/gcp-sa-token/keys/dev-deployer.json.prev"
-status=0
-out="$(PATH="$fakes:$PATH" FAKE_LOG="$fixture/case$case_no/log" GCP_SA_TOKEN_TEST_ROOT="$case_root" GCP_SA_TOKEN_TEST_HOME="$case_home" \
-  GCP_SA_TOKEN_GCLOUD="$fakes/gcloud" bash "$setup" --install-key dev-deployer --apply <"$fixture/bom-key.json" 2>&1)" || status=$?
-check '途中のものが残っていれば止まる' bash -c '[[ "$1" == 1 && "$2" == *"途中のもの"* ]] && cmp -s "$3" "$4"' _ "$status" "$out" \
-  "$fixture/current-key.json" "$case_root/etc/gcp-sa-token/keys/dev-deployer.json.prev"
-rm "$case_root/etc/gcp-sa-token/keys/dev-deployer.json.prev"
+# 置き換えの間も token の無い瞬間を作らず（token のディレクトリは同じもの）、token・鍵の日付も新しい鍵のものになる
+inode="$(stat -c %i "$case_root/run/gcp-sa-token/dev-deployer")"
+echo old-token >"$case_root/run/gcp-sa-token/dev-deployer/token"
+run_setup --install-key dev-deployer --apply <"$fixture/bad-key.json"
+check '--install-key は token のディレクトリを残したまま中身を替える' test "$status:$(stat -c %i "$case_root/run/gcp-sa-token/dev-deployer"):$(cat "$case_root/run/gcp-sa-token/dev-deployer/token")" = "0:$inode:ya29.new"
+check '--install-key の後の token は今の鍵のもの' test "$(cat "$case_root/run/gcp-sa-token/dev-deployer/key_mtime")" = "$(stat -c %Y "$case_root/etc/gcp-sa-token/keys/dev-deployer.json")"
+check '試した所に何も残さない' test -z "$(find "$case_root" -name '.new')"
+# 途中で切れて、鍵だけが新しく token が前のもの: 同じ鍵を渡し直すと token も替わる
+echo 1 >"$case_root/run/gcp-sa-token/dev-deployer/key_mtime"; echo old-token >"$case_root/run/gcp-sa-token/dev-deployer/token"
+run_setup --install-key dev-deployer --apply <"$fixture/bad-key.json"
+check '同じ鍵でも、token が前の鍵のものなら替える' test "$status:$(cat "$case_root/run/gcp-sa-token/dev-deployer/token")" = "0:ya29.new"
+cp "$fixture/new-key.json" "$case_root/etc/gcp-sa-token/keys/dev-deployer.json"
 # unit が変わっていれば、動いている socket と timer を読み直す
 printf '# changed\n' >>"$case_root/etc/systemd/system/gcp-sa-token-refresh.timer"
 run_setup --apply
@@ -446,9 +461,9 @@ blocked 'mlbot-remote の見張りが動いている' 'PID 21: /w/.venv/bin/pyth
 colab_sa_case; fake_process 22 /w/.venv/bin/python /w/.venv/bin/mlbot-remote run --backend colab
 blocked 'mlbot-remote run が動いている' 'PID 22'
 colab_sa_case; export FAKE_SESSIONS='[mlbot-2026-a1] m-s-x | Hardware: CPU | Shape: Standard'
-blocked 'mlbot の Colab の runtime が動いている' '[mlbot-2026-a1]'
+blocked 'mlbot の Colab の runtime が動いている' 'Colab の runtime: mlbot-2026-a1'
 colab_sa_case; export FAKE_SESSIONS='[?] m-s-x | Hardware: CPU | Shape: Standard'
-blocked '名前の分からない runtime がある' '[?] m-s-x'
+blocked '名前の分からない runtime がある' 'Colab の runtime: ?'
 colab_sa_case; export FAKE_SESSIONS='boom' FAKE_SESSIONS_STATUS=1
 blocked 'Colab の一覧を読めない' 'Colab の runtime の一覧を読めない'
 colab_sa_case; rm "$case_home/.local/bin/colab"
@@ -460,6 +475,30 @@ check 'mlbot でない名前の runtime だけなら止まらない' bash -c '! 
 unset FAKE_SESSIONS
 colab_sa_case; echo 'key_file only' >"$case_home/mlbot-dev/src/mlbot/remote/colab_backend.py"
 blocked 'mlbot-dev の本体が古い' 'token に対応する前の版'
+# token で動く版の job（新しいコードの checkout で始めた mlbot-remote と、記録に auth: token がある runtime）は、動いたままでよい
+started_process() {  # started_process <pid> <親の pid> <boot からの秒> <引数...>
+  fake_process "$1" "${@:4}"
+  echo "btime $(($(date +%s) - 1000))" >"$case_root/proc/stat"
+  printf '%s (a) b) S %s 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 %s 0\n' "$1" "$2" "$(($3 * $(getconf CLK_TCK)))" >"$case_root/proc/$1/stat"
+}
+token_job() {  # token_job <checkout>: 新しいコードの checkout（500 秒前に更新）と、その job の記録
+  mkdir -p "$1/src/mlbot/remote" "$case_home/mlbot-dev/runs/remote/JOB-3"
+  touch -d '500 seconds ago' "$1/src/mlbot/remote/gcs_token.py"
+  echo '{"handle": {"session": "mlbot-job-3-a1", "auth": "token"}}' >"$case_home/mlbot-dev/runs/remote/JOB-3/record.json"
+}
+colab_sa_case; wt="$fixture/case$case_no/wt"; token_job "$wt"
+started_process 30 1 600 /usr/bin/uv run mlbot-remote run
+started_process 31 30 601 "$wt/.venv/bin/python" "$wt/.venv/bin/mlbot-remote" run
+export FAKE_SESSIONS='[mlbot-job-3-a1] m-s-x | Hardware: CPU | Shape: Standard'
+run_setup --apply
+check 'token で動く版の job が動いていても止まらない' bash -c '[[ "$1" == 0 && ! -e "$2" ]]' _ "$status" "$colab_key" || printf '%s\n' "$out" >&2
+colab_sa_case; wt="$fixture/case$case_no/wt"; token_job "$wt"
+started_process 32 1 400 "$wt/.venv/bin/python" "$wt/.venv/bin/mlbot-remote" run
+blocked '新しいコードにする前に始まった mlbot-remote' 'PID 32'
+colab_sa_case; token_job "$fixture/case$case_no/wt"
+export FAKE_SESSIONS='[mlbot-job-3-a2] m-s-x | Hardware: CPU | Shape: Standard'
+blocked '記録と違う名前の runtime' 'Colab の runtime: mlbot-job-3-a2'
+unset FAKE_SESSIONS
 # 鍵を移した後は、job が動いていても --apply できる（鍵を使っているものはない）
 colab_sa_case; run_setup --apply; fake_process 23 python -m mlbot.remote.cli fetch --wait JOB-2
 run_setup --apply
@@ -468,6 +507,41 @@ check '鍵を移した後は mlbot-remote が動いていても止まらない' 
 user_key mlbot-colab "$fixture/new-colab-key.json"; printf ' ' >>"$fixture/new-colab-key.json"
 run_setup --install-key mlbot-colab --apply <"$fixture/new-colab-key.json"
 check '--install-key mlbot-colab で新しい鍵を入れる' bash -c '[[ "$1" == 0 ]] && cmp -s "$2" "$3"' _ "$status" "$fixture/new-colab-key.json" "$case_root/etc/gcp-sa-token/keys/mlbot-colab.json"
+
+# 12. --key-status・--verify-key（admin の rotate-dev-keys.sh が読む。何も変えない）
+export GCP_SA_TOKEN_SHIM="$fakes/gcloud"
+colab_sa_case
+run_setup --key-status mlbot-colab
+check '--key-status: 移す前は待つ理由を出す' bash -c '[[ "$1" == 0 && "$2" == *"key_id"$'"'\t\n'"'* && "$2" == *"wait"*"作業ユーザーの側に鍵がまだある"* && "$2" == *"gcloud の中に鍵がまだある"* && "$2" == *$'"'\n'"'end ]]' _ "$status" "$out"
+run_setup --apply
+before="$(snapshot)"
+run_setup --key-status mlbot-colab
+check '--key-status: 移した後は鍵の ID と、作業ユーザーの側から移した印だけ' test "$status:$out" = "0:key_id"$'\t'"kid-mlbot-colab"$'\n'"from_user"$'\t'"kid-mlbot-colab"$'\n'"end"
+export FAKE_SESSIONS='[mlbot-2026-a1] m-s-x | Hardware: CPU | Shape: Standard'
+run_setup --key-status mlbot-colab
+check '--key-status: 古い鍵を持つかもしれない runtime があれば待つ' grep -q '^wait.*mlbot-2026-a1' <<<"$out"
+run_setup --key-status dev-deployer
+check '--key-status: ほかの SA は runtime を見ない' bash -c '! grep -q "^wait" <<<"$1"' _ "$out"
+unset FAKE_SESSIONS
+run_setup --verify-key mlbot-colab
+check '--verify-key: 今の鍵で作った token でなければ失敗する' bash -c '[[ "$1" == 1 && "$2" == *"今の鍵で作ったものではない"* ]]' _ "$status" "$out"
+check '--key-status・--verify-key は何も変えない' test "$before" = "$(snapshot)"
+for name in mlbot-colab dev-deployer dev-infra-viewer; do
+  stat -c %Y "$case_root/etc/gcp-sa-token/keys/$name.json" >"$case_root/run/gcp-sa-token/$name/key_mtime"
+done
+run_setup --verify-key mlbot-colab
+check '--verify-key: token で読めれば成功する' bash -c '[[ "$1" == 0 && "$2" == "OK "*"kid-mlbot-colab"* ]] && grep -q "configuration=mlbot-colab .*storage ls" "$3"' _ "$status" "$out" "$fixture/case$case_no/log"
+run_setup --verify-key dev-deployer
+check '--verify-key: dev-deployer は自分の設定で読む' bash -c '[[ "$1" == 0 ]] && grep -q "dev-deployer/gcloud .*run jobs list" "$2"' _ "$status" "$fixture/case$case_no/log"
+GCP_SA_TOKEN_SHIM=/bin/false run_setup --verify-key dev-infra-viewer
+check '--verify-key: 読めなければ失敗する' bash -c '[[ "$1" == 1 && "$2" == *"通らない"* ]]' _ "$status" "$out"
+printf '{"type": "service_account", "client_email": "dev-deployer@%s.iam.gserviceaccount.com", "private_key_id": "kid-rotated"}\n' "$project" >"$fixture/rotated.json"
+run_setup --install-key dev-deployer --apply <"$fixture/rotated.json"
+run_setup --key-status dev-deployer
+check '--key-status: admin から渡した鍵には、移した印が付かない' test "$out" = "key_id"$'\t'"kid-rotated"$'\n'"end"
+run_setup --key-status nobody
+check '--key-status: 知らない名前は断る' test "$status" = 1
+unset GCP_SA_TOKEN_SHIM
 
 # 9. dev でないディストリでは止まる
 new_case
