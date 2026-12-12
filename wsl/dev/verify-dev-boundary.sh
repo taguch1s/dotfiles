@@ -291,6 +291,8 @@ hints = {
     os.path.join(config, "mlbot", "colab-sa.json"): f"mlbot-colab の鍵。{doc} の「mlbot-colab の鍵」の手順で root の側へ移す",
     os.path.join(config, "gsc-mcp", "search-console-sa.json"):
         f"Codex の MCP サーバー gsc が読む、Compute Engine の既定の SA の鍵。{doc} の「まだ token にしていない鍵」",
+    os.path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"):
+        "Antigravity CLI（agy）のログイン。cloud-platform の範囲を含む。agy logout で消す。docs/antigravity-cli.md",
 }
 for path, kinds in sorted(hits):
     what = "・".join({"sa": "SA の鍵", "refresh": "Google のログインの refresh token", "aws": "AWS の期限のない access key"}[kind] for kind in sorted(kinds, reverse=True))

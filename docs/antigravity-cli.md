@@ -1,0 +1,97 @@
+# Antigravity CLI（agy）を Google AI Pro で使う
+
+Google AI Pro の契約で使える Google の CLI です。Claude Code の設定は変えずに、並べて使います。個人の Google AI Pro では、2026-06-18 から Gemini CLI が使えません（[Google の告知](https://developers.googleblog.com/en/an-important-update-transitioning-gemini-cli-to-antigravity-cli/)）。
+
+確かめたのは 2026-12-12、agy 1.5.30、hc 0.1.23 です。ログインが要ることは確かめていません（下の「ログインの後に確かめること」）。
+
+## 使い方
+
+Herdr app か hc の terminal で、作業するリポジトリに移って `agy` と打ちます。
+
+| したいこと | コマンド |
+| --- | --- |
+| 始める | `agy` |
+| 前の会話の続き | `agy -c` |
+| ログインしているか | `agy login --status` |
+| ログイン | `agy login --no-browser`（下の注意を読んでから） |
+| ログアウト | `agy logout` |
+
+最初の起動だけ、配色と利用規約の画面が出ます。利用規約の画面の「Google が Interactions data を集めて使うことに同意する」は、**最初からチェックが入っています**。送りたくなければ、Enter でチェックを外してから `[Done]` を選びます。
+
+## ログイン
+
+ログインはユーザーが自分で行います。エージェントには行わせません。
+
+- **GCP の project を持たない Google アカウントを使ってください。** agy のログインは GCP 全体を操作できる範囲（`cloud-platform`）を含みます（[issue 592](https://github.com/google-antigravity/antigravity-cli/issues/592)）。GCP を持つアカウントで入ると、[gcp-sa-token.md](gcp-sa-token.md) で dev から無くした「期限の長い本人のログイン」が戻ります。
+- 保存先は `~/.gemini/antigravity-cli/antigravity-oauth-token` です。この WSL には keyring（Secret Service）が無いので、agy はこのファイルを使います。中身は暗号化されていない JSON で、**dev のエージェントはどれも同じ Linux ユーザーで動くので、全部が読めます**。
+- `wsl/dev/verify-dev-boundary.sh` は、このファイルを見つけて NG を出します。ログインしている間は NG のままです。
+- `agy logout` はこのファイルを消します。Google の側の取り消しまでするかは確かめていないので、やめるときは [Google アカウントの接続](https://myaccount.google.com/connections) でも Antigravity を外します。
+
+API キーは使いません。`settings.json` に `modelProvider` が無ければ、環境変数 `GEMINI_API_KEY` があっても Google のログインが使われます（[公式の説明](https://antigravity.google/docs/install/?tab=cli)）。
+
+## 設定
+
+| ファイル | 内容 | 置き方 |
+| --- | --- | --- |
+| `~/.gemini/GEMINI.md` | 全プロジェクト共通の指示 | dotfiles へのリンク |
+| `~/.gemini/antigravity-cli/settings.json` | 既定のモデル | 無いときだけコピー。agy が `/model` の選択や許可を書き足すので、後から上書きしない |
+
+既定のモデルは `"model": "Gemini 4 Neon (Medium)"` です。`agy models` の右側の表示名でないと効きません。`gemini-4-neon`・`gemini-4-neon-medium`・`Gemini 4 Neon` と書くと、警告なしで別のモデル（API キーの経路では Gemini 3.1 Pro）で動きます。
+
+### 許可の聞き方
+
+agy の既定のままにしています。個人のアカウントの既定は Auto で、作業フォルダの中の編集と、sandbox の中のコマンドは**聞かずに動きます**。sandbox の外のコマンドは agy が安全かを判定し、戻せないものや危ないものだけ聞きます（[公式の説明](https://antigravity.google/docs/cli/modes/)）。Claude Code の事故よけの hook は、agy には効きません。
+
+毎回聞かせたいときは、`/config` の `Agent Mode` を `Default` にします（`Shift+Tab` でも切り替わる）。
+
+## hc と Herdr app の状態表示
+
+agy が自分で状態を知らせるので（OSC 7501、agy 1.4.0 以降）、hook は作っていません。ログインの代わりに手元の偽のモデルにつないだ agy を hc の terminal で動かし、`hc get` の表示を確かめました。Herdr app の画面では確かめていません。
+
+| agy の様子 | hc の状態 |
+| --- | --- |
+| 応答中・コマンドの実行中 | `working` |
+| コマンドの許可待ち | `blocked`（permission、コマンドの内容つき） |
+| 質問への回答待ち | `blocked`（question、質問の文つき） |
+| 未ログイン | `blocked`（auth） |
+| ターンの終わり | `done`（最後の返事の文つき） |
+| 次の入力を始めた・Esc で中断した | `idle` |
+| モデルの呼び出しの失敗 | `error`（エラーの文つき） |
+
+区別できないもの:
+
+- モデルの混雑（HTTP 429）で待って再試行している間は `working` のままです。
+- 開発サーバーのような動かし続けるコマンドが残っていても `done` になります（agy の変更履歴による）。
+- 会話の ID は hc に届きません。hc の作り直しで terminal が失われたときは、`agy -c` で続けます。
+
+## 入れ直しと更新
+
+公式のインストーラーはダウンロードしたものをそのまま実行する形なので使わず、GitHub のリリースのファイルを確かめて置きました。
+
+1. `gh release download 1.5.30 --repo google-antigravity/antigravity-cli --pattern agy_cli_linux_x64.tar.gz`
+2. `sha512sum` の値を、公式のインストーラーが見る一覧 `https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json` の `sha512` と比べる。
+3. 展開した `antigravity` を `install -m 0755 antigravity ~/.local/bin/agy` で置く。
+4. `python3 .bin/manage-dotfiles-configs.py install` で、`settings.json` が無ければ置く。
+
+agy は自分で新しい版に更新します。止めるときは環境変数 `AGY_CLI_DISABLE_AUTO_UPDATE=true` を設定します。
+
+## 全部やめるとき
+
+1. `agy logout` の後、[Google アカウントの接続](https://myaccount.google.com/connections) で Antigravity を外す。
+2. `dotfiles.toml` の `Antigravity CLI` の 2 つの項目と、`.gemini/` を消す（先に消さないと、自動同期がリンクを置き直す）。
+3. `rm ~/.local/bin/agy` と `rm -r ~/.gemini` を実行する。`~/.gemini` は agy を入れる前には無かったので、丸ごと消せます（会話の記録も消えます）。
+
+Claude Code と Herdr の設定は変えていないので、戻すものはありません。
+
+## ログインの後に確かめること
+
+- `agy login --status` がログイン済みを返し、`agy models` の一覧に `Gemini 4 Neon (Medium)` がある。
+- 画面の上に AI Pro の契約が、右下に `Gemini 4 Neon · medium` が出る。
+- `ls -l ~/.gemini/antigravity-cli/antigravity-oauth-token` が `-rw-------` になっている。
+- `verify-dev-boundary.sh` がこのファイルを NG にする。
+- 許可の聞き方が Auto で始まるか（この WSL で agy の sandbox が動くか）。
+- Herdr app のサイドバーに状態が出る。
+
+## 事故よけの hook（`hc-permission`）を使えるか
+
+今は入れていません。agy にもコマンドの実行前に止められる hook（`~/.gemini/config/hooks.json` の `PreToolUse`）がありますが、`hc-permission` はそのままでは使えません。入力の形（agy は `toolCall.args.CommandLine`、Claude Code は `tool_input.command`）と、答えの形（agy は `{"decision": "deny", "reason": …}`）が違うので、間に変換が要ります。止めるかどうかの判定はそのまま使えます。

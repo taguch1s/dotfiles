@@ -97,6 +97,7 @@ Issue #107 の root の作業（[gcp-sa-token.md](gcp-sa-token.md) の「ユー�
 | GitHub（`gh` のトークン） | `~/.config/gh` | 受け入れたリスク（#26。スコープは限定していない） | トークンのスコープ（ユーザーのリポジトリへの書き込みを含む） | GitHub の Settings の「Applications」→「Authorized OAuth Apps」で GitHub CLI を取り消し、dev で `gh auth logout` |
 | Modal のトークン | `~/.modal.toml` | 受け入れたリスク（ワークスペース全体で、資源を絞れない） | Modal のワークスペースの使用額（無料枠と hc-remote の記録上の予算。[hc-remote.md](hc-remote.md)）。Modal の Secret を関数に渡して読める | Modal の Settings の「API Tokens」で取り消す |
 | Claude の認証 | `~/.claude` | 受け入れたリスク（エージェントそのものの認証） | アカウントの使用量 | claude.ai の設定でセッションを取り消し、dev で `/login` し直す |
+| Antigravity CLI（agy）のログイン | `~/.gemini/antigravity-cli/antigravity-oauth-token`（2026-12-12 の時点ではログインしていないので無い） | ユーザーがログインしたときだけできる、期限の長いログイン。`verify-dev-boundary.sh` は NG を出す。GCP を持たない Google アカウントで入る（[antigravity-cli.md](antigravity-cli.md)） | ログインしたアカウントの権限（`cloud-platform` を含む） | `agy logout` と、Google アカウントの接続の取り消し |
 | AWS | `~/.aws/config`（`[default]` の `login_session`）と、`aws login` の cache（`~/.aws/login/cache/`、`~/.aws/cli/cache/`。2026-12-06） | cache の refresh token は期限が長いので、`verify-dev-boundary.sh` は NG を出す。`aws logout --all` で消す（使うときに `aws login` し直す） | `aws login` したユーザーの権限 | `aws logout --all` |
 
 #63 で足したのは GCP の `dev-infra-viewer` だけで、GitHub・Modal・Claude・AWS の資格情報やスコープは変えていません。#107 は GCP の `dev-infra-viewer`・`dev-deployer`・`mlbot-colab` を token の形にし、ユーザー本人の ADC と AWS は変えていません。#110 はユーザー本人の ADC（Colab 用）を root の側に移し、Colab の範囲だけの token の形にします（AWS は変えていない）。

@@ -309,6 +309,20 @@ target = "%UserProfile%\\.wslconfig"
 mode = "manual"
 reason = "Windows 側へ書き込む"
 
+# Antigravity CLI（agy、Google AI Pro）。説明は docs/antigravity-cli.md
+[[config]]
+name = "Antigravity CLI の共通の指示"
+source = ".gemini/GEMINI.md"
+target = ".gemini/GEMINI.md"
+mode = "link"
+
+# agy が /model の選択や許可を書き足すので、無いときだけコピーする
+[[config]]
+name = "Antigravity CLI の既定のモデル"
+source = ".gemini/antigravity-cli/settings.json"
+target = ".gemini/antigravity-cli/settings.json"
+mode = "copy-if-missing"
+
 [[config]]
 name = "Claude global instructions"
 source = ".claude/CLAUDE.md"

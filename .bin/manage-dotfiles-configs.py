@@ -422,8 +422,13 @@ def doctor(*, static: bool = False, auto: bool = False) -> int:
                 print(f"{'OK' if ok else 'NG'}    管理対象: {config['source']}")
             failures += not ok
         elif mode == "copy-if-missing":
-            ok = target.is_file()
-            print(f"{'OK' if ok else 'NG'}    設定: {config['target']}")
+            if check_links:
+                ok = target.is_file()
+                hint = "" if ok else "（.bin/manage-dotfiles-configs.py install で導入できます）"
+                print(f"{'OK' if ok else 'NG'}    設定: {config['target']}{hint}")
+            else:
+                ok = source_path(config).is_file()
+                print(f"{'OK' if ok else 'NG'}    管理対象: {config['source']}")
             failures += not ok
         elif mode == "merge-toml-features":
             if not target.is_file():
