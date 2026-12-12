@@ -15,7 +15,7 @@ import time
 import tomllib
 import types
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from unittest import mock
@@ -178,6 +178,8 @@ class FakeModal(types.SimpleNamespace):
         self.detach = []
         self.calls = {}
         self.report_calls = []
+        self.fail_report_call = None  # n 回目の report 呼び出しだけ失敗させる
+        self.later_report = []
         self.report = report  # list of costs, or an Exception
         self.volumes = {}
         sdk = self
@@ -209,9 +211,16 @@ class FakeModal(types.SimpleNamespace):
             def from_context():
                 def report(**kwargs):
                     sdk.report_calls.append(kwargs)
+                    # Modal と同じく、時間単位の report は 7 日を超える範囲を拒否する
+                    if kwargs["end"] - kwargs["start"] > timedelta(days=7):
+                        raise RuntimeError("Billing report range limit exceeded. Hourly reports cannot span more than 7 days.")
+                    if sdk.fail_report_call is not None and len(sdk.report_calls) == sdk.fail_report_call:
+                        raise RuntimeError("boom")
                     if isinstance(sdk.report, Exception):
                         raise sdk.report
-                    return [types.SimpleNamespace(cost=Decimal(str(c))) for c in sdk.report or []]
+                    # report は 1 区間目の費用。2 区間目以降は later_report（既定は空）
+                    costs = sdk.report if kwargs["start"].day == 1 else sdk.later_report
+                    return [types.SimpleNamespace(cost=Decimal(str(c))) for c in costs or []]
 
                 return types.SimpleNamespace(billing=types.SimpleNamespace(report=report))
 
@@ -736,10 +745,9 @@ class ModalTest(Base):
         self.assertEqual(args[1]["timeout_s"], 600)
         self.assertEqual(args[2], "hc-remote")
         self.assertGreater(sdk.volumes["hc-remote"].commits, 0)
-        # billing report を今月の月初から時間単位で取った
-        (call,) = sdk.report_calls
-        self.assertEqual(call["start"], datetime(2026, 11, 1, tzinfo=timezone.utc))
-        self.assertEqual(call["resolution"], "h")
+        # billing report を今月の月初から時間単位で（7 日以内の区間に分けて）取った
+        self.assertEqual(sdk.report_calls[0]["start"], datetime(2026, 11, 1, tzinfo=timezone.utc))
+        self.assertEqual({c["resolution"] for c in sdk.report_calls}, {"h"})
         self.assertIn("billing report", err)
         (record,) = self.records().values()
         self.assertEqual(record["backend"], "modal")
@@ -750,6 +758,48 @@ class ModalTest(Base):
         self.assertFalse((job / "bundle.tar").exists())
         self.assertFalse((job / "out.tar").exists())
         self.assertTrue((job / "log").exists())
+
+    def month_usage(self, sdk, days):
+        start = datetime(2026, 11, 1, tzinfo=timezone.utc)
+        backend = HC.ModalBackend(HC.DEFAULTS, self.state, sdk=sdk)
+        return backend.month_usage(start, start + timedelta(days=days))
+
+    def test_month_usage_splits_the_month_into_spans_of_at_most_7_days(self):
+        start = datetime(2026, 11, 1, tzinfo=timezone.utc)
+        for days, spans in ((1, 1), (7, 1), (8, 2), (14, 2), (15, 3), (31, 5)):
+            with self.subTest(days=days):
+                sdk = FakeModal(tempfile.mkdtemp(dir=self.tmp), report=[1.5])
+                sdk.later_report = [1.0]
+                usage = self.month_usage(sdk, days)
+                self.assertEqual(len(sdk.report_calls), spans)
+                self.assertEqual(usage, 1.5 + (spans - 1))
+                self.assertEqual(sdk.report_calls[0]["start"], start)
+                self.assertEqual(sdk.report_calls[-1]["end"], start + timedelta(days=days))
+                for call in sdk.report_calls:
+                    self.assertEqual(call["resolution"], "h")
+                    self.assertLessEqual(call["end"] - call["start"], timedelta(days=7))
+                    self.assertLess(call["start"], call["end"])
+                # 隙間も重なりもない
+                for before, after in zip(sdk.report_calls, sdk.report_calls[1:]):
+                    self.assertEqual(before["end"], after["start"])
+
+    def test_month_usage_never_returns_a_partial_total(self):
+        sdk = self.sdk(report=[1.5])
+        sdk.fail_report_call = 3
+        with self.assertRaises(HC.Unavailable) as ctx:
+            self.month_usage(sdk, 31)
+        self.assertIn("billing report", str(ctx.exception))
+
+    def test_failing_later_span_falls_back_to_the_estimate(self):
+        sdk = self.sdk(report=[1.0])
+        sdk.fail_report_call = 2
+        # 月初から 8 日目以降の now（2 区間）。2 つ目が失敗しても止めず、見積もりで budget を出す
+        code, out, err = self.run_cli(
+            "budget", sdk=sdk, now=lambda: datetime(2026, 11, 9, tzinfo=timezone.utc)
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("billing report", err + out)
+        self.assertEqual(len(sdk.report_calls), 2)
 
     def test_report_over_the_free_credit_refuses_modal(self):
         # 枠は 30 − 3 = 27。使用 26.95 + 既定のジョブ（2 コア・4 GiB・30 分 + 猶予、約 $0.07）の最大で超える

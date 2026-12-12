@@ -202,7 +202,7 @@ GPU（https://modal.com/pricing を 2026-12-03 に確かめた値。1 台あた�
   gcp:   枠 = monthly_budget_jpy ÷ usd_jpy（1000 円 ÷ 170 = $5.88）
 ```
 
-- 今月の使用額: UTC の月初から今までの `modal.Workspace.from_context().billing.report(start=…, end=…, resolution="h")` の `cost` の合計。`resolution="d"` だと途中の区間（今日）がまるごと抜けるので時間単位にする。`mlbot-remote` など hc-remote 以外の Modal の使用分も入るので、同じ枠で数えられる。
+- 今月の使用額: UTC の月初から今までの `modal.Workspace.from_context().billing.report(start=…, end=…, resolution="h")` の `cost` の合計。`resolution="d"` だと途中の区間（今日）がまるごと抜けるので時間単位にする。時間単位の report は 7 日を超える範囲を Modal が拒否するので、月初から今までを 7 日以内の区間（隙間も重なりもない）に分けて足す。1 区間でも失敗したら合計は返さず、手元の見積もりに切り替える。`mlbot-remote` など hc-remote 以外の Modal の使用分も入るので、同じ枠で数えられる。
 - report を取れないとき（資格情報が無い、プランで使えないなど）は、手元の記録（`jobs.jsonl` の今月の hc-remote の modal のジョブの見積額）を使い、どちらを使ったかと取れなかった理由を出す。この見積もりには hc-remote 以外の使用分が入らない。
 - 実行中のジョブは最大見積額で数える（report に一部が入っていても二重に数える側に倒す）。起動し直しがあれば、失われた回の分を足す。
 - 起動し直し: Modal は preemption（https://modal.com/docs/guide/preemption）でコンテナを止め、同じ入力で最初からやり直す（`retries=0` でも起きた。GPU のジョブは preemption を外せない）。コンテナは回ごとの開始と最後に生きていた時刻（10 秒ごと）を Volume の `jobs/<id>/attempts.json` に残し、終了の記録の `seconds`・`est_usd` は全部の回の合計になる（`restarts`・`lost_seconds` も記録する）。起動前の最大見積額は 1 回分なので、起動し直しがあると超えることがある。
