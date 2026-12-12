@@ -110,6 +110,43 @@ source = ".config/herdr-core/claude/worker-prompt.md"
 target = ".config/herdr-core/claude/worker-prompt.md"
 mode = "link"
 
+[[config]]
+name = "herdr-core の Antigravity CLI 起動（dev ディストリでだけ権限確認なし）"
+source = ".local/bin/hc-agy"
+target = ".local/bin/hc-agy"
+mode = "link"
+executable = true
+
+[[config]]
+name = "herdr-core 監督役テンプレート（Antigravity CLI）"
+source = ".config/herdr-core/templates/agy-supervisor.md"
+target = ".config/herdr-core/templates/agy-supervisor.md"
+mode = "link"
+
+[[config]]
+name = "herdr-core ワーカーテンプレート（Antigravity CLI）"
+source = ".config/herdr-core/templates/agy-worker.md"
+target = ".config/herdr-core/templates/agy-worker.md"
+mode = "link"
+
+[[config]]
+name = "herdr-core ワーカーテンプレート（Antigravity CLI、Neon High）"
+source = ".config/herdr-core/templates/agy-worker-high.md"
+target = ".config/herdr-core/templates/agy-worker-high.md"
+mode = "link"
+
+[[config]]
+name = "herdr-core 監督役プロンプト（Antigravity CLI・スリム版）"
+source = ".config/herdr-core/agy/supervisor-prompt.md"
+target = ".config/herdr-core/agy/supervisor-prompt.md"
+mode = "link"
+
+[[config]]
+name = "herdr-core ワーカープロンプト（Antigravity CLI・スリム版）"
+source = ".config/herdr-core/agy/worker-prompt.md"
+target = ".config/herdr-core/agy/worker-prompt.md"
+mode = "link"
+
 # mod はファイルごとにリンクする（フォルダごとだと Herdr app が書く jsconfig.json・*.d.ts が入る）。
 [[config]]
 name = "Herdr app 監督役ボード（Changes パネルの代わりの mod）"
@@ -148,6 +185,13 @@ executable = true
 name = "Claude worktree launcher"
 source = ".local/bin/claude-worktree"
 target = ".local/bin/claude-worktree"
+mode = "link"
+executable = true
+
+[[config]]
+name = "Antigravity worktree launcher"
+source = ".local/bin/agy-worktree"
+target = ".local/bin/agy-worktree"
 mode = "link"
 executable = true
 
@@ -322,6 +366,12 @@ name = "Antigravity CLI の既定のモデル"
 source = ".gemini/antigravity-cli/settings.json"
 target = ".gemini/antigravity-cli/settings.json"
 mode = "copy-if-missing"
+
+[[config]]
+name = "Antigravity CLI のグローバル hook（hc-permission・dotfiles-autosync）"
+source = ".gemini/config/hooks.json"
+target = ".gemini/config/hooks.json"
+mode = "link"
 
 [[config]]
 name = "Claude global instructions"

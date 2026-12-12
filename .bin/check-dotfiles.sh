@@ -25,6 +25,7 @@ without_git_env() { (unset $(compgen -e | grep '^GIT_' || true); "$@"); }
 "$root/.bin/doctor-agent-terminal.sh" --worktree-safe
 bash "$root/tests/test_herdr_codex_orchestrate.sh"
 bash "$root/tests/test_hc_claude.sh"
+bash "$root/tests/test_hc_agy.sh"
 socket_test test_hc_supervisor.sh
 PYTHONDONTWRITEBYTECODE=1 python3 "$root/tests/test_hc_supervisor_resources.py"
 socket_test test_awake_keeper.sh

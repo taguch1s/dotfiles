@@ -353,6 +353,21 @@ class AutosyncIntegrationTest(unittest.TestCase):
         result, _ = self.run_autosync("--force")
         self.assertIn("1 commit 更新", result.stdout)
 
+    def test_agy_hook_outputs_valid_json(self):
+        # 変更なし時は空オブジェクト {}
+        result, _ = self.run_autosync("--agy-hook")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {})
+
+        # 更新があるときは injectSteps.systemMessage で返す
+        self.advance_origin()
+        result, _ = self.run_autosync("--force", "--agy-hook")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = json.loads(result.stdout)
+        steps = output["injectSteps"]
+        self.assertEqual(len(steps), 1)
+        self.assertIn("1 commit 更新", steps[0]["systemMessage"]["systemMessage"])
+
     def test_a_held_lock_skips_the_run(self):
         self.advance_origin()
         before_tracking = self.tracking()

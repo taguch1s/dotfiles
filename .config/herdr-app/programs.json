@@ -1,5 +1,6 @@
 {
   "programs": {
-    "claude": { "run": ["/home/issei/.local/bin/hc-claude", "topic"] }
+    "claude": { "run": ["/home/issei/.local/bin/hc-claude", "topic"] },
+    "antigravity": { "run": ["/home/issei/.local/bin/agy"] }
   }
 }

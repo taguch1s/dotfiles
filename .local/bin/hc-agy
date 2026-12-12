@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# hc 上の Antigravity CLI（agy）を監督役・ワーカーとして起動する。
+# 権限確認なし（--dangerously-skip-permissions）で動かすので、境界になる dev ディストリ
+# （/etc/dotfiles-role が dev）でだけ起動し、それ以外では起動しない。
+# 事故よけの PreToolUse hook（hc-permission）は ~/.gemini/config/hooks.json で効く。
+set -euo pipefail
+
+role_file="${HC_AGY_ROLE_FILE:-/etc/dotfiles-role}"
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/herdr-core/agy"
+
+die() {
+  printf 'hc-agy: %s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+Usage: hc-agy supervisor [--model <モデル>] [--effort <effort>] [初期依頼文...]
+       hc-agy worker [--model <モデル>] [--effort <effort>] [初期依頼文...]
+
+dev ディストリ（/etc/dotfiles-role が dev）でだけ動く。
+既定モデル:
+  supervisor: Gemini 4 Neon (High)
+  worker:     Gemini 4 Neon (Medium)
+
+--model の短縮名:
+  neon-low | neon-medium | neon-high | neon-xhigh
+  carbon-low | carbon-medium | carbon-high
+  hydrogen-low | hydrogen-medium | hydrogen-high
+  上記以外はそのまま agy --model に渡す。
+EOF
+}
+
+resolve_model() {
+  case "$1" in
+    neon-low) printf '%s' 'Gemini 4 Neon (Low)' ;;
+    neon-medium) printf '%s' 'Gemini 4 Neon (Medium)' ;;
+    neon-high) printf '%s' 'Gemini 4 Neon (High)' ;;
+    neon-xhigh) printf '%s' 'Gemini 4 Neon (XHigh)' ;;
+    carbon-low) printf '%s' 'Gemini 4 Carbon (Low)' ;;
+    carbon-medium) printf '%s' 'Gemini 4 Carbon (Medium)' ;;
+    carbon-high) printf '%s' 'Gemini 4 Carbon (High)' ;;
+    hydrogen-low) printf '%s' 'Gemini 4 Hydrogen (Low)' ;;
+    hydrogen-medium) printf '%s' 'Gemini 4 Hydrogen (Medium)' ;;
+    hydrogen-high) printf '%s' 'Gemini 4 Hydrogen (High)' ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+role="${1:-}"
+case "$role" in
+  supervisor|worker) shift ;;
+  -h|--help) usage; exit 0 ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+if [[ "$role" == supervisor ]]; then
+  model='Gemini 4 Neon (High)'
+else
+  model='Gemini 4 Neon (Medium)'
+fi
+effort=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --model)
+      [[ $# -ge 2 ]] || die '--model に値が必要です'
+      model="$(resolve_model "$2")"
+      shift 2
+      ;;
+    --effort)
+      [[ $# -ge 2 ]] || die '--effort に値が必要です'
+      effort="$2"
+      shift 2
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      die "未対応のオプションです: $1"
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+[[ -r "$role_file" ]] || die "$role_file がありません（dev ディストリでだけ動きます）"
+current_role="$(tr -d '[:space:]' <"$role_file")"
+[[ "$current_role" == dev ]] || die "role=$current_role では動きません（dev ディストリ専用）"
+
+prompt_file="$config_dir/${role}-prompt.md"
+[[ -r "$prompt_file" ]] || die "プロンプトがありません: $prompt_file"
+
+export HC_AGY_ROLE="$role"
+initial_prompt="最初に ${prompt_file} を読み、その役割に従って動いてください。"
+if [[ $# -gt 0 ]]; then
+  initial_prompt="${initial_prompt}"$'\n\n'"$*"
+fi
+
+cmd=("${HC_AGY_BIN:-agy}" --dangerously-skip-permissions --model "$model")
+[[ -z "$effort" ]] || cmd+=(--effort "$effort")
+cmd+=(-i "$initial_prompt")
+
+exec "${cmd[@]}"

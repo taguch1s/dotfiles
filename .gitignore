@@ -56,6 +56,9 @@
 !/.gemini/
 /.gemini/*
 !/.gemini/GEMINI.md
+!/.gemini/config/
+/.gemini/config/*
+!/.gemini/config/hooks.json
 !/.gemini/antigravity-cli/
 /.gemini/antigravity-cli/*
 !/.gemini/antigravity-cli/settings.json
@@ -69,8 +72,10 @@
 !/.local/bin/hc-permission
 !/.local/bin/hc-supervisor
 !/.local/bin/hc-claude
+!/.local/bin/hc-agy
 !/.local/bin/codex-worktree
 !/.local/bin/claude-worktree
+!/.local/bin/agy-worktree
 !/.local/bin/agent-browser-guard
 !/.local/bin/awake-hook
 !/.local/bin/awake-keeper

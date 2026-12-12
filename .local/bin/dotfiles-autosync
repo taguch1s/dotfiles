@@ -261,6 +261,7 @@ def default_state_dir() -> Path:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="dotfiles の checkout・リンク・管理設定を origin/main に合わせる")
     parser.add_argument("--force", action="store_true", help="間隔を無視して今すぐ確認する")
+    parser.add_argument("--agy-hook", action="store_true", help="Antigravity CLI の SessionStart hook 向け JSON を出力する")
     args = parser.parse_args(argv)
     try:
         line = autosync(
@@ -272,7 +273,14 @@ def main(argv: list[str] | None = None) -> int:
         )
     except Exception as error:  # hook がセッションを止めないよう、想定外の失敗も exit 0 にする。
         line = summarize([f"自動同期に失敗しました（{one_line(str(error)) or type(error).__name__}）"])
-    if line:
+    if args.agy_hook:
+        if line:
+            print(json.dumps({
+                "injectSteps": [{"systemMessage": {"systemMessage": line}}],
+            }, ensure_ascii=False))
+        else:
+            print("{}")
+    elif line:
         print(line)
     return 0
 

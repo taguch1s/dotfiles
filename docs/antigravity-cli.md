@@ -92,6 +92,16 @@ Claude Code と Herdr の設定は変えていないので、戻すものはあ�
 - 許可の聞き方が Auto で始まるか（この WSL で agy の sandbox が動くか）。
 - Herdr app のサイドバーに状態が出る。
 
-## 事故よけの hook（`hc-permission`）を使えるか
+## グローバル hook（`~/.gemini/config/hooks.json`）
 
-今は入れていません。agy にもコマンドの実行前に止められる hook（`~/.gemini/config/hooks.json` の `PreToolUse`）がありますが、`hc-permission` はそのままでは使えません。入力の形（agy は `toolCall.args.CommandLine`、Claude Code は `tool_input.command`）と、答えの形（agy は `{"decision": "deny", "reason": …}`）が違うので、間に変換が要ります。止めるかどうかの判定はそのまま使えます。
+`dotfiles.toml` でリンク管理している。
+
+- `PreToolUse`（`run_command`）: `hc-permission hook` が Antigravity 形式（`toolCall.args.CommandLine` → `{"decision": "deny", "reason": ...}`）を自動判別して危険コマンドを止める。
+- `SessionStart`: `dotfiles-autosync --agy-hook` が `dotfiles-main` の更新・リンク同期を行い、結果があれば `injectSteps` で知らせる。
+
+## worktree と herdr-core（`hc-agy`）
+
+- worktree 起動: `agy-worktree [--start] <branch> [base-ref]`（`codex-worktree` の symlink）。
+- herdr-core の監督役・ワーカー: `hc-agy supervisor|worker [--model <モデル>] [--effort <effort>]`（dev ディストリ専用、`--dangerously-skip-permissions` で起動）。
+  - テンプレート: `agy-supervisor`（Gemini 4 Neon High）、`agy-worker`（Gemini 4 Neon Medium）、`agy-worker-high`（Gemini 4 Neon High）。
+  - プロンプト（`.config/herdr-core/agy/supervisor-prompt.md`・`worker-prompt.md`）は、Claude 用の肥大化したプロンプトをそのまま移植せず、境界・判断方針・報告形式だけに絞ったスリム版を使う。

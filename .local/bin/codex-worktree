@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 起動する agent は呼び出された名前で決まる。claude-worktree はこの file への symlink である。
+# 起動する agent は呼び出された名前で決まる。claude-worktree / agy-worktree はこの file への symlink である。
 command_name="$(basename "$0")"
 agent="${command_name%-worktree}"
-[[ "$agent" == codex || "$agent" == claude ]] || { echo "Unsupported launcher name: $command_name" >&2; exit 2; }
+[[ "$agent" == codex || "$agent" == claude || "$agent" == agy ]] || { echo "Unsupported launcher name: $command_name" >&2; exit 2; }
 start=false
 [[ "${1:-}" == "--start" ]] && { start=true; shift; }
 [[ $# -ge 1 && $# -le 2 ]] || { echo "Usage: $command_name [--start] <branch> [base-ref]" >&2; exit 2; }
@@ -45,6 +45,6 @@ if [[ "$start" == true ]]; then
   flock -n 9 || { echo "An agent session is already using this worktree" >&2; exit 1; }
   [[ "$agent" == codex ]] && exec codex -C "$worktree"
   cd "$worktree"
-  exec claude
+  exec "$agent"
 fi
 echo "Ready worktree: $worktree"

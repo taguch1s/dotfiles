@@ -268,7 +268,12 @@ def merge_json_managed(config: dict[str, object]) -> bool:
 
 def backup(target: Path) -> None:
     stamp = time.strftime("%Y%m%d%H%M%S")
-    destination = target.with_name(f"{target.name}.dotfiles-backup-{stamp}")
+    if target.parent.name == "skills":
+        backup_dir = Path.home() / ".local" / "state" / "dotfiles-backups" / "skills"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        destination = backup_dir / f"{target.name}.dotfiles-backup-{stamp}"
+    else:
+        destination = target.with_name(f"{target.name}.dotfiles-backup-{stamp}")
     shutil.move(target, destination)
     print(f"退避  {target} → {destination}")
 

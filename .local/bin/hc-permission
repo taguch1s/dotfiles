@@ -506,7 +506,33 @@ def hook() -> int:
         payload = json.load(sys.stdin)
     except (json.JSONDecodeError, ValueError):
         return 0
-    if not isinstance(payload, dict) or payload.get("tool_name") != "Bash":
+    if not isinstance(payload, dict):
+        return 0
+
+    # Antigravity CLI（agy）の PreToolUse 契約（toolCall.name == "run_command"）
+    tool_call = payload.get("toolCall")
+    if isinstance(tool_call, dict):
+        if tool_call.get("name") != "run_command":
+            print("{}")
+            return 0
+        args = tool_call.get("args") or {}
+        command = args.get("CommandLine") if isinstance(args, dict) else None
+        if not isinstance(command, str):
+            print("{}")
+            return 0
+        decision = decide(command)
+        if decision is None:
+            print("{}")
+            return 0
+        reason, advice = decision
+        print(json.dumps({
+            "decision": "deny",
+            "reason": f"事故よけの hook が止めました: {reason}。{advice}",
+        }, ensure_ascii=False))
+        return 0
+
+    # Claude Code の PreToolUse 契約（tool_name == "Bash"）
+    if payload.get("tool_name") != "Bash":
         return 0
     command = (payload.get("tool_input") or {}).get("command")
     if not isinstance(command, str):

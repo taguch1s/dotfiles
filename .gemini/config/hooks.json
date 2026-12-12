@@ -1,0 +1,25 @@
+{
+  "hc-permission": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.local/bin/hc-permission hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "dotfiles-autosync": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "~/.local/bin/dotfiles-autosync --agy-hook",
+        "timeout": 25
+      }
+    ]
+  }
+}

@@ -61,7 +61,7 @@ git -C "$primary" restore README.md
 
 stubs="$fixture/stubs"
 mkdir -p "$stubs"
-for agent in codex claude; do
+for agent in codex claude agy; do
   printf '%s\n' '#!/usr/bin/env bash' "printf '%s|%s|%s\n' $agent \"\$(pwd -P)\" \"\$*\" >\"\$AGENT_RECORD\"" >"$stubs/$agent"
   chmod +x "$stubs/$agent"
 done
@@ -71,6 +71,8 @@ second="$(cd "$fixture/worktrees/chore-no-issue-second" && pwd -P)"
 [[ "$(<"$AGENT_RECORD")" == "codex|$(cd "$primary" && pwd -P)|-C $second" ]]
 (cd "$primary" && PATH="$stubs:$PATH" "$repository_root/.local/bin/claude-worktree" --start chore/no-issue/second)
 [[ "$(<"$AGENT_RECORD")" == "claude|$second|" ]]
+(cd "$primary" && PATH="$stubs:$PATH" "$repository_root/.local/bin/agy-worktree" --start chore/no-issue/second)
+[[ "$(<"$AGENT_RECORD")" == "agy|$second|" ]]
 ln -s "$launcher" "$fixture/other-worktree"
 expect_failure bash -c 'cd "$1" && "$2" chore/no-issue/third' -- "$primary" "$fixture/other-worktree"
 

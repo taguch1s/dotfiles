@@ -392,6 +392,31 @@ class HookTest(unittest.TestCase):
                 result = self.run_hook(name, stdin=payload)
                 self.assertEqual((result.returncode, result.stdout), (0, ""))
 
+    def test_agy_deny_output(self):
+        payload = {
+            "toolCall": {
+                "id": "toolu_01",
+                "name": "run_command",
+                "args": {"CommandLine": "git push --force"},
+            },
+            "hookEventName": "PreToolUse",
+        }
+        result = self.run_hook("hook", stdin=json.dumps(payload))
+        self.assertEqual(result.returncode, 0)
+        output = json.loads(result.stdout)
+        self.assertEqual(output["decision"], "deny")
+        self.assertIn("force push", output["reason"])
+
+    def test_agy_allow_and_other_tools(self):
+        for payload in (
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}}},
+            {"toolCall": {"name": "write_file", "args": {"Content": "sudo rm -rf /"}}},
+        ):
+            with self.subTest(payload=payload):
+                result = self.run_hook("hook", stdin=json.dumps(payload))
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(json.loads(result.stdout), {})
+
     def test_check_command(self):
         self.assertEqual(self.run_hook("check", "git reset --hard").returncode, 1)
         self.assertEqual(self.run_hook("check", "git status").returncode, 0)
