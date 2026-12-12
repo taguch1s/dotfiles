@@ -110,6 +110,7 @@ export default class SupervisorBoard extends View {
     this.now = Date.now();
     this.expanded = new Set(); // 全文を開いた長い文の id。
     this.raw = false; // Markdown のまま見る。
+    this.selecting = false; // いま文字を選んでいる間は、長い文を開閉しない。
     this.reload(cx);
     if (checking()) return;
     // 経過時間の表示と、フォルダ監視が使えないときの読み直し。
@@ -169,14 +170,27 @@ export default class SupervisorBoard extends View {
         .bg(t.surface).border_1().border_color(t.border).child(String(count))));
   }
 
+  // マウスのドラッグで選べる文。TextView は Markdown か HTML しか受けないので、行の文字（`*`・`_`・
+  // バッククォート・URL など）が書式にならないよう、HTML の特殊文字だけを逃がして HTML で渡す。
+  selectableText(id, text) {
+    const html = text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    return TextView.html(`${id}-text`, html).selectable(true)
+      .on_selection_change((sel) => { this.selecting = Boolean(sel); });
+  }
+
   // 長い文。閉じているときは 2 行で切り、押すと全文を出す。全文はホバーでも読める。
+  // ドラッグで選んだ直後の click では開閉しない。
   longText(id, text, t, color) {
     const open = this.expanded.has(id);
     return div().id(id).w_full().min_w(0).whitespace_normal().line_height(LINE).cursor_pointer()
       .text_color(color ?? t.foreground).tooltip(text)
       .when(!open, (el) => el.max_h(LINE * 2).overflow_hidden())
-      .on_click((_e, cx) => { open ? this.expanded.delete(id) : this.expanded.add(id); cx.notify(); })
-      .child(text);
+      .on_click((_e, cx) => {
+        if (this.selecting) return;
+        open ? this.expanded.delete(id) : this.expanded.add(id);
+        cx.notify();
+      })
+      .child(this.selectableText(id, text));
   }
 
   // 形の崩れた行も落とさず、普通の文として出す。
@@ -193,7 +207,7 @@ export default class SupervisorBoard extends View {
         .child(lines.length ? `あなたの対応待ち ${lines.length} 件` : "あなたの対応待ちはありません"));
     return card.children(lines.map((line, i) => h_flex().items_start().gap(6).text_size(13)
       .child(div().flex_none().text_color(t.blocked).child("•"))
-      .child(div().flex_1().min_w(0).whitespace_normal().child(bullet(line)))));
+      .child(div().flex_1().min_w(0).whitespace_normal().child(this.selectableText(`waiting-${i}`, bullet(line))))));
   }
 
   nextList(lines, t) {
@@ -201,7 +215,7 @@ export default class SupervisorBoard extends View {
       .child(div().flex_none().w(20).h(18).rounded(4).bg(t.surface).border_1().border_color(t.border)
         .text_size(11).text_color(t.muted).flex().items_center().justify_center()
         .child((/^(\d+)[.)]/.exec(line) ?? [])[1] ?? String(i + 1)))
-      .child(div().flex_1().min_w(0).whitespace_normal().child(bullet(line)))));
+      .child(div().flex_1().min_w(0).whitespace_normal().child(this.selectableText(`next-${i}`, bullet(line))))));
   }
 
   // 表の見出し行。列の幅は行と同じ固定幅にそろえる。
@@ -261,7 +275,7 @@ export default class SupervisorBoard extends View {
       if (!x) return this.plainRow(`decision-${i}`, line, t);
       return h_flex().items_start().gap(8).py(4).border_t(1).border_color(t.border).text_size(12)
         .child(div().flex_none().w(112).pt(1).text_size(11).text_color(t.muted).child(x.id))
-        .child(div().flex_1().min_w(0).whitespace_normal().text_color(t.foreground).child(x.text));
+        .child(div().flex_1().min_w(0).whitespace_normal().text_color(t.foreground).child(this.selectableText(`decision-${i}`, x.text)));
     }));
   }
 
