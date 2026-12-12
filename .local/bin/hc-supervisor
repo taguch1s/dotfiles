@@ -17,6 +17,7 @@ Usage: hc-supervisor [start] [--cwd DIR] [--model opus|fable]
        hc-supervisor board line PREFIX [LINE] [--due DATE] | board check
        hc-supervisor check-handoff [PATH]
        hc-supervisor capacity [--json]
+       hc-supervisor resources [--json] [--only pc|modal|colab]
        hc-supervisor on-limit < <StopFailure の hook 入力>
 
 start    監督役（名前 supervisor、ラベル role=supervisor）を起動する。既に監督役がいれば起動しない。
@@ -73,6 +74,12 @@ capacity 今あと何個ワーカーを起動してよいか（slots）と、効
          から決める。値が読めない制約は安全側の slots（HC_SUPERVISOR_FALLBACK_SLOTS、既定 1）にして理由を出し、
          止まらない（終了コードは常に 0）。--json で JSON を出す。式・既定値・環境変数は
          docs/herdr-core-orchestration.md の「ワーカーの同時数」。
+resources
+         この PC・Modal・Colab の資源を 1 行ずつ出す: 使用中か、動いているもの、使用量と上限。ボードの「資源」の
+         表も同じ物を使う。ジョブ・runtime・設定は変えない（書くのは ~/.cache/hc-supervisor/resources だけ）。
+         取れない物は 0 にせず「取得できない（理由）」と書く（終了コードは 0）。調べる先ごとに時間切れ
+         （HC_SUPERVISOR_RESOURCES_TIMEOUT、既定 20 秒）があり、並べて調べる。Modal の動いているものと Colab は
+         60 秒、Modal の使用額は 5 分、前の値を使う。--only で 1 行だけにする。--json で JSON を出す。
 on-limit Claude Code の StopFailure hook（session-settings.json、matcher rate_limit）から呼ぶ。標準入力の
          hook 入力の error が rate_limit（使用上限）で、呼んだのが監督役（HC_CLAUDE_ROLE=supervisor、
          HC_TERMINAL_ID が監督役の terminal）のときだけ動く。監督役のラベル model（無ければ opus）が fable なら、
@@ -1090,6 +1097,524 @@ for note in notes:
 PY
 }
 
+# この PC・Modal・Colab の資源の状況を 3 行で出す（読み取りだけ。終了コードは常に 0）。ボードの「資源」の表も使う。
+# 調べる先ごとに時間切れを持ち、並べて調べる。取れない物は 0 や「未使用」にせず「取得できない（理由）」にする。
+# 遠隔の値は ~/.cache/hc-supervisor/resources に短く取っておき、何度呼ばれても取りに行く回数を増やさない。
+# HC_SUPERVISOR_PROC_DIR・HC_SUPERVISOR_NPROC・HC_SUPERVISOR_REMOTE_BIN は検証用（偽物に差し替える）。
+resources() {
+  local as_json=0 only=""
+  while (($#)); do
+    case "$1" in
+      --json) as_json=1; shift ;;
+      --only)
+        [[ "${2:-}" =~ ^(pc|modal|colab)$ ]] || die '--only は pc・modal・colab のどれかにしてください'
+        only="$2"
+        shift 2
+        ;;
+      -h|--help) usage; exit 0 ;;
+      *) usage >&2; exit 2 ;;
+    esac
+  done
+  # hc-remote は同じ場所（同じ版）の物を先に使う。
+  local remote_bin="${HC_SUPERVISOR_REMOTE_BIN:-}"
+  [[ -n "$remote_bin" || ! -x "$(dirname "$self_path")/hc-remote" ]] || remote_bin="$(dirname "$self_path")/hc-remote"
+  python3 - "$as_json" "$only" "${remote_bin:-hc-remote}" <<'PY'
+import concurrent.futures, datetime, fcntl, glob, json, os, re, shutil, signal, subprocess, sys, tempfile, time
+
+as_json, only, remote_bin = sys.argv[1] == "1", sys.argv[2], sys.argv[3]
+home = os.path.expanduser("~")
+proc = os.environ.get("HC_SUPERVISOR_PROC_DIR") or "/proc"
+cache_dir = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(home, ".cache"), "hc-supervisor", "resources")
+TTL = {"modal_apps": 60, "modal_usage": 300, "colab": 60}
+RETRY = 30  # 失敗した後、次に取りに行くまでの秒数
+try:
+    remote_timeout = float(os.environ.get("HC_SUPERVISOR_RESOURCES_TIMEOUT") or 20)
+except ValueError:
+    remote_timeout = 20.0
+# mlbot-remote のジョブの記録（runs/remote/<id>/record.json）がある作業フォルダ。名前を付けるためだけに読む。
+job_roots = os.environ.get("HC_SUPERVISOR_JOB_ROOTS") or ":".join(
+    os.path.join(home, p) for p in ("mlbot-dev", "mlbot-dev/.claude/worktrees/*", "mlbot-dev-worktrees/*"))
+
+
+class Failed(Exception):
+    pass
+
+
+def cut(text, limit):
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def hm(stamp):
+    return time.strftime("%H:%M", time.localtime(stamp))
+
+
+def run(argv, timeout):
+    """コマンドの標準出力。時間切れなら、起動した子も含めて止める（調べるコマンドだけで、ジョブには触らない）。"""
+    path = shutil.which(argv[0]) or next(
+        (p for p in (os.path.join(home, ".local/bin", argv[0]), os.path.join("/usr/lib/wsl/lib", argv[0])) if os.access(p, os.X_OK)), None)
+    name = os.path.basename(argv[0])
+    if not path:
+        raise Failed(f"{name} がない")
+    try:
+        p = subprocess.Popen([path, *argv[1:]], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, errors="replace", start_new_session=True,
+                             env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
+    except OSError as e:
+        raise Failed(f"{name} を実行できない: {e.strerror}") from e
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        p.communicate()
+        raise Failed(f"{name} が {timeout:g} 秒で時間切れ")
+    if p.returncode != 0:
+        lines = [l.strip() for l in re.sub(r"\x1b\[[0-9;]*m", "", err or out).splitlines() if l.strip()]
+        raise Failed(f"{name}: {cut(lines[-1].removeprefix(name + ': '), 200)}" if lines else f"{name} が終了コード {p.returncode} で失敗")
+    return out
+
+
+def attempt(fn):
+    try:
+        return fn(), None
+    except Failed as e:
+        return None, str(e)
+    except (OSError, KeyError, ValueError, IndexError) as e:
+        return None, f"{type(e).__name__}: {e}"
+
+
+def load_cache(key):
+    try:
+        with open(os.path.join(cache_dir, key + ".json"), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def cached(key, fetch):
+    """{"value", "at", "error"} を返す。error があるとき、value・at は最後に取れた値（無ければ None）。"""
+    def usable(entry):
+        now = time.time()
+        if entry.get("error"):
+            return 0 <= now - entry.get("error_at", 0) < RETRY
+        return "value" in entry and 0 <= now - entry.get("at", 0) < TTL[key]
+
+    entry = load_cache(key)
+    if usable(entry):
+        return entry
+    lock = None
+    try:
+        os.makedirs(cache_dir, mode=0o700, exist_ok=True)
+        lock = open(os.path.join(cache_dir, key + ".lock"), "w")
+    except OSError:
+        pass  # 取っておけないだけなので、そのまま取りに行く
+    try:
+        if lock:
+            deadline = time.monotonic() + remote_timeout + 5
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() > deadline:
+                        return {**entry, "error": "別の呼び出しの取得が終わらない"}
+                    time.sleep(0.1)
+            entry = load_cache(key)  # 待っている間に、別の呼び出しが取ったかもしれない
+            if usable(entry):
+                return entry
+        try:
+            entry = {"value": fetch(), "at": time.time()}
+        except Failed as e:
+            entry = {**entry, "error": str(e), "error_at": time.time()}
+        except Exception as e:
+            entry = {**entry, "error": f"{type(e).__name__}: {e}", "error_at": time.time()}
+        if lock:
+            path = os.path.join(cache_dir, key + ".json")
+            try:
+                with open(path + ".tmp", "w", encoding="utf-8") as f:
+                    json.dump(entry, f, ensure_ascii=False)
+                os.replace(path + ".tmp", path)
+            except OSError:
+                pass
+        return entry
+    finally:
+        if lock:
+            lock.close()
+
+
+def unavailable(entry, describe):
+    """取れなかったときの文。最後に取れた値があれば、その時刻と一緒に添える。"""
+    text = f"取得できない（{cut(entry['error'], 60)}）"
+    if entry.get("value") is not None:
+        text += f"・{hm(entry['at'])} の時点では {describe(entry['value'])}"
+    return text
+
+
+# ---------------------------------------------------------------- 名前
+
+WRAPPERS = {"bash", "sh", "zsh", "uv", "run", "env", "sudo", "nice", "timeout", "exec", "time"}
+
+
+def short_command(argv):
+    """コマンドの短い名前: 包むだけの語・環境変数・option を飛ばした、最初のスクリプトかプログラムの名前。"""
+    fallback = ""
+    for word in argv:
+        if not word or word.startswith("-") or re.match(r"[A-Za-z_]\w*=", word):
+            continue
+        name = os.path.basename(word.rstrip(";"))
+        fallback = fallback or name
+        if name in WRAPPERS or re.fullmatch(r"python[\d.]*|node", name):
+            continue
+        return name
+    return fallback
+
+
+def checkout_of(path):
+    """path を含む git の作業フォルダ（名前、ブランチ）。分からなければ (None, None)。"""
+    path = os.path.abspath(path)
+    while path != "/":
+        dot = os.path.join(path, ".git")
+        if os.path.exists(dot):
+            try:
+                if os.path.isfile(dot):
+                    dot = os.path.join(path, open(dot, encoding="utf-8").read().partition("gitdir:")[2].strip())
+                head = open(os.path.join(dot, "HEAD"), encoding="utf-8").read().strip()
+            except OSError:
+                head = ""
+            return os.path.basename(path), head.partition("refs/heads/")[2] or None
+        path = os.path.dirname(path)
+    return None, None
+
+
+def record_paths(job_id):
+    """mlbot-remote の記録の path（リンクで何度も当たる同じファイルは 1 つにする）。"""
+    return sorted({os.path.realpath(p) for root in job_roots.split(":") for p in glob.glob(os.path.join(root, "runs/remote", job_id, "record.json"))})
+
+
+def record_origin(path, commit):
+    """記録のジョブを起動した (作業フォルダ, ブランチ)。分からなければ (None, None)。
+
+    ほとんどの作業フォルダの runs は本体の runs へのリンクで、記録の場所だけでは誰が起動したか分からない。
+    記録の commit を含むブランチが 1 本だけならそれ、記録が worktree の中に実際にあるならその worktree とする。
+    """
+    real = os.path.realpath(path)
+    root = os.path.abspath(os.path.join(real, "../../../.."))  # <root>/runs/remote/<id>/record.json
+    if commit:
+        out, _ = attempt(lambda: run(["git", "-C", root, "for-each-ref", "--contains", commit, "--format=%(refname:short)", "refs/heads"], 5))
+        branches = (out or "").split()
+        if len(branches) == 1 and branches[0] not in ("main", "master"):
+            return None, branches[0]
+    return checkout_of(real) if os.path.isfile(os.path.join(root, ".git")) else (None, None)
+
+
+def mlbot_job(path):
+    """mlbot-remote の記録 1 件の、ジョブの名前（出力先の名前。無ければコマンド）と作業フォルダ。"""
+    with open(path, encoding="utf-8") as f:
+        record = json.load(f)
+    job = record["job"]
+    checkout, branch = record_origin(path, job.get("commit"))
+    return {"name": os.path.basename((job.get("out") or "").rstrip("/")) or short_command(job.get("command") or []),
+            "job": job.get("id"), "checkout": checkout, "branch": branch}, record
+
+
+def job_text(job, limit=32):
+    place = job.get("checkout") or (job.get("branch") or "").rpartition("/")[2]
+    return cut(job["name"], limit) + (f"（{cut(place, limit)}）" if place else "")
+
+
+# ---------------------------------------------------------------- この PC
+
+
+def processes():
+    """pid ごとの (ppid, CPU の tick, 実メモリの byte)。"""
+    out = {}
+    for name in os.listdir(proc):
+        if name.isdigit():
+            try:
+                f = open(os.path.join(proc, name, "stat"), encoding="utf-8", errors="replace").read().rpartition(")")[2].split()
+                out[int(name)] = (int(f[1]), int(f[11]) + int(f[12]), int(f[21]) * os.sysconf("SC_PAGE_SIZE"))
+            except (OSError, ValueError, IndexError):
+                pass  # 調べている間に終わった
+    return out
+
+
+def heavy_processes():
+    """CPU を 0.5 コア以上か、メモリを 1 GB 以上使っているプログラム（同じ名前はまとめる）。重い順。"""
+    before, start = processes(), time.monotonic()
+    time.sleep(0.5)
+    after, seconds = processes(), time.monotonic() - start
+    ticks, groups = os.sysconf("SC_CLK_TCK"), {}
+    for pid, (_, used, rss) in after.items():
+        up, seen = pid, set()
+        while up in after and up not in seen and up != os.getpid():  # この調べもの自身は数えない
+            seen.add(up)
+            up = after[up][0]
+        if up == os.getpid() or pid not in before:
+            continue
+        try:
+            argv = open(os.path.join(proc, str(pid), "cmdline"), encoding="utf-8", errors="replace").read().split("\0")
+        except OSError:
+            continue
+        name = short_command(argv)
+        if not name:
+            continue
+        try:
+            checkout, branch = checkout_of(os.readlink(os.path.join(proc, str(pid), "cwd")))
+        except OSError:
+            checkout = branch = None
+        g = groups.setdefault(name, {"name": name, "count": 0, "cores": 0.0, "memory_mb": 0.0, "places": set()})
+        g["count"] += 1
+        g["cores"] += max(0, used - before[pid][1]) / ticks / seconds
+        g["memory_mb"] += rss / 1048576
+        g["places"].add((checkout, branch))
+    heavy = []
+    for g in groups.values():
+        if g["cores"] >= 0.5 or g["memory_mb"] >= 1024:
+            places = g.pop("places")
+            checkout, branch = places.pop() if len(places) == 1 else (None, None)
+            heavy.append({**g, "cores": round(g["cores"], 1), "memory_mb": round(g["memory_mb"]), "checkout": checkout, "branch": branch})
+    return sorted(heavy, key=lambda g: (-g["cores"], -g["memory_mb"]))
+
+
+def gb(mb):
+    return f"{mb / 1024:.1f}"
+
+
+def read_memory():
+    info = {}
+    for line in open(os.path.join(proc, "meminfo"), encoding="utf-8"):
+        key, _, rest = line.partition(":")
+        if rest.split():
+            info[key] = int(rest.split()[0]) / 1024
+    total, free, available = info["MemTotal"], info["MemFree"], info["MemAvailable"]
+    # 使用 ＋ 控え ＋ 空き ＝ 合計 になる分け方。控えは、要るときにすぐ返せる分（MemAvailable − MemFree）。
+    return {"total_mb": round(total), "used_mb": round(total - available), "cache_mb": round(max(0, available - free)), "free_mb": round(free)}
+
+
+def read_cpu():
+    load = float(open(os.path.join(proc, "loadavg"), encoding="utf-8").read().split()[0])
+    return {"load1": load, "cores": int(os.environ.get("HC_SUPERVISOR_NPROC") or len(os.sched_getaffinity(0)))}
+
+
+def read_gpu():
+    out = run(["nvidia-smi", "--query-gpu=name,memory.used,memory.total,utilization.gpu", "--format=csv,noheader,nounits"], 5)
+    name, used, total, util = [x.strip() for x in out.strip().splitlines()[0].split(",")]
+    return {"name": name, "used_mb": int(used), "total_mb": int(total), "utilization_pct": int(util)}
+
+
+def pc():
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        futures = [pool.submit(attempt, f) for f in (read_memory, read_cpu, read_gpu, heavy_processes)]
+        (memory, memory_error), (cpu, cpu_error), (gpu, gpu_error), (heavy, heavy_error) = [f.result() for f in futures]
+    errors = {k: v for k, v in (("memory", memory_error), ("cpu", cpu_error), ("gpu", gpu_error), ("processes", heavy_error)) if v}
+    usage = (f"メモリ {gb(memory['used_mb'])} / {gb(memory['total_mb'])} GB＋ファイルの控え {gb(memory['cache_mb'])} GB（Windows からは両方が使用中に見える）" if memory
+             else f"メモリは取得できない（{cut(memory_error, 60)}）")
+    running = [f"CPU {cpu['load1']:.1f} / {cpu['cores']} コア" if cpu else f"CPU は取得できない（{cut(cpu_error, 60)}）",
+               f"GPU {gb(gpu['used_mb'])} / {gb(gpu['total_mb'])} GB・{gpu['utilization_pct']}%" if gpu else f"GPU は取得できない（{cut(gpu_error, 60)}）"]
+    names = []
+    for g in heavy or []:
+        text = job_text(g) if g["count"] == 1 else f"{g['name']} ×{g['count']}" + (f"（{g['checkout']}）" if g["checkout"] else "")
+        names.append(f"{text} {g['cores']:.1f} コア" if g["cores"] >= 0.5 else f"{text} {gb(g['memory_mb'])} GB")
+    if heavy is None:
+        running.append(f"動いているものは取得できない（{cut(heavy_error, 60)}）")
+    elif names:
+        running.append("、".join(names[:3]) + (f" ほか {len(names) - 3}" if len(names) > 3 else ""))
+    now = time.time()
+    return {
+        "key": "pc", "label": "この PC",
+        "state": "unknown" if heavy is None else "busy" if heavy else "idle",
+        "usage": usage, "running": "・".join(running),
+        "detail": "\n".join([
+            "Windows のタスク マネージャーには「使用」と「ファイルの控え」の両方が使用中に見えます。",
+            "控えは一度読んだファイルを Linux が覚えている分で、足りなくなれば自動で空きます（ps には出ません）。",
+            "ここの合計は Linux に割り当てた分（windows/.wslconfig）です。Windows 全体の使用量はここからは分かりません。",
+            *names]),
+        "jobs": heavy or [], "values": {"memory": memory, "cpu": cpu, "gpu": gpu}, "errors": errors,
+        "measured_at": now, "stale_at": now + 60,
+    }
+
+
+# ---------------------------------------------------------------- Modal
+
+
+def modal_json(what):
+    out = run([remote_bin, "modal", what], remote_timeout)
+    try:
+        return json.loads(out)
+    except ValueError as e:
+        raise Failed(f"hc-remote modal {what} の出力の形が想定と違う") from e
+
+
+def epoch(text):
+    return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+
+
+def fetch_modal_apps():
+    """動いているアプリに、記録から分かるジョブの名前を付ける。
+
+    アプリの名前はどのジョブでも同じなので、アプリができる直前（15 分以内）に作られた記録のうち、いちばん近い物を当てる。
+    """
+    data = modal_json("apps")
+    jobs = []
+    for app in sorted(data["apps"], key=lambda a: a.get("created_at") or ""):
+        job = {"name": app["name"] or app["app_id"], "job": None, "checkout": None, "branch": None,
+               "state": app["state"], "containers": app["containers"]}
+        jobs.append(job)
+        if not app.get("created_at"):
+            continue
+        created = epoch(app["created_at"])
+        taken = {j["job"] for j in jobs}
+        found = []
+        if app["name"] == data.get("app"):
+            for r in data.get("jobs", []):
+                checkout, branch = checkout_of(r.get("root") or "/")
+                found.append((created - epoch(r["created_at"]), {"name": short_command((r.get("cmd") or "").split()) or r["id"], "job": r["id"], "checkout": checkout, "branch": branch}))
+        else:
+            for path in record_paths("2*"):
+                try:  # id の先頭は作った時刻（UTC）。開くのは時刻の近い記録だけ
+                    stamp = datetime.datetime.strptime(os.path.basename(os.path.dirname(path))[:16], "%Y%m%dT%H%M%SZ")
+                    age = created - stamp.replace(tzinfo=datetime.timezone.utc).timestamp()
+                    if -5 <= age <= 900:
+                        info, record = mlbot_job(path)
+                        if record.get("backend") == "modal" and (record.get("options") or {}).get("app", "mlbot-remote") == app["name"]:
+                            found.append((age, info))
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    continue
+        found = [f for f in found if -5 <= f[0] <= 900 and f[1]["job"] not in taken]
+        if found:
+            job.update(min(found, key=lambda f: f[0])[1])
+    return jobs
+
+
+def listing(jobs, unit, extra=""):
+    if not jobs:
+        return "動いているものはない"
+    return f"{len(jobs)} {unit}{extra}: " + "、".join(job_text(j) for j in jobs)
+
+
+def modal():
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        apps_future = pool.submit(cached, "modal_apps", fetch_modal_apps)
+        usage = cached("modal_usage", lambda: modal_json("usage"))
+        apps = apps_future.result()
+
+    def money(v):
+        return f"今月 ${v['used_usd']:.2f} / ${v['limit_usd']:.2f}・残り ${v['left_usd']:.2f}"
+
+    jobs = None if apps.get("error") else apps["value"]
+    lines = [f"{job_text(j, 200)} {j['job'] or ''} {j['branch'] or ''} コンテナ {j['containers']}" for j in jobs or []]
+    if not usage.get("error"):
+        lines.append(f"枠は {usage['value']['limit_text']}（{usage['value']['month']}、UTC の月）。使用額は {hm(usage['at'])} の値（反映は遅れます）")
+    return {
+        "key": "modal", "label": "Modal",
+        "state": "unknown" if jobs is None else "busy" if jobs else "idle",
+        "usage": f"使用額は{unavailable(usage, money)}" if usage.get("error") else money(usage["value"]),
+        "running": unavailable(apps, lambda v: listing(v, "件")) if jobs is None else listing(jobs, "件"),
+        "detail": "\n".join(lines), "jobs": jobs, "values": None if usage.get("error") else usage["value"],
+        "errors": {k: v["error"] for k, v in (("running", apps), ("usage", usage)) if v.get("error")},
+        **times(("modal_apps", apps), ("modal_usage", usage)),
+    }
+
+
+def times(*entries):
+    """行の値の時刻。いちばん早く古くなる値に合わせる。取り直しが 2 分遅れたら古いとみなす。"""
+    good = [(e["at"] + TTL[key] + 120, e["at"]) for key, e in entries if not e.get("error")]
+    stale_at, at = min(good) if good else (None, None)
+    return {"measured_at": at, "stale_at": stale_at}
+
+
+# ---------------------------------------------------------------- Colab
+
+SESSION = re.compile(r"\[(.*?)\] (\S+) \| Hardware: (.*?) \| Shape: (.*?) \| Variant: \w+")
+
+
+def fetch_colab():
+    """動いている runtime と、残りのユニット。
+
+    `colab sessions` は手元の sessions.json を書き換える（消えた runtime の行を消し、token を更新する）ので、空の
+    一時ファイルを --config に渡し、名前だけを本物の sessions.json から読む（動いているジョブの管理に割り込まない）。
+    手元の記録が空だと、ログインの失敗でも「動いているものはない」と終了コード 0 で返るので、`colab usage` の台数と照らす。
+    """
+    with tempfile.TemporaryDirectory(prefix="hc-resources-") as tmp, concurrent.futures.ThreadPoolExecutor() as pool:
+        listed = pool.submit(attempt, lambda: run(["colab", "--auth", "adc", "--config", os.path.join(tmp, "sessions.json"), "sessions"], remote_timeout))
+        usage_text, usage_error = attempt(lambda: run(["colab", "--auth", "adc", "usage"], remote_timeout))
+        text, sessions_error = listed.result()
+    found = [re.search(p, usage_text or "") for p in (r"Current balance: ([\d.,]+)", r"Usage rate: ([\d.,]+)", r"Active assignments: (\d+)")]
+    usage = None
+    if usage_error is None and all(found):
+        usage = dict(zip(("units_left", "units_per_hour", "runtimes"), (float(m[1].replace(",", "")) for m in found)))
+    elif usage_error is None:
+        usage_error = "colab usage の出力の形が想定と違う"
+    rows = [m.groups() for m in map(SESSION.match, (text or "").splitlines()) if m]
+    if sessions_error is None and not rows and "No active sessions" not in text:
+        sessions_error = "colab sessions の出力の形が想定と違う"
+    if usage is None and (sessions_error or not rows):
+        raise Failed(sessions_error or usage_error)
+    try:
+        with open(os.path.join(home, ".config/colab-cli/sessions.json"), encoding="utf-8") as f:
+            names = {s["endpoint"]: name for name, s in json.load(f).items()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        names = {}
+    runtimes = []
+    for _, endpoint, hardware, shape in rows:
+        name = names.get(endpoint)
+        info = {"name": name or "名前の分からないもの", "job": None, "checkout": None, "branch": None}
+        m = re.fullmatch(r"mlbot-(\d{8}t\d{6}z)(-.+)-a\d+", name or "")
+        if m:
+            job_id = m[1].upper() + m[2]
+            for path in record_paths(job_id)[:1]:
+                try:
+                    info = mlbot_job(path)[0]
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    pass
+        runtimes.append({**info, "session": name, "shape": shape if hardware == "CPU" else f"{hardware} {shape}"})
+    count = max(len(runtimes), int(usage["runtimes"]) if usage else 0)
+    return {"runtimes": runtimes, "count": count, "usage": usage, "usage_error": usage_error}
+
+
+def colab():
+    entry = cached("colab", fetch_colab)
+
+    def describe(v):
+        if len(v["runtimes"]) < v["count"]:
+            known = "、".join(job_text(j) for j in v["runtimes"])
+            return f"{v['count']} 台" + (f": {known}、ほかは名前を取得できない" if known else "（名前は取得できない）")
+        shapes = [j["shape"] for j in v["runtimes"]]
+        return listing(v["runtimes"], "台", f"（{'、'.join(f'{s} ×{shapes.count(s)}' for s in sorted(set(shapes)))}）")
+
+    value = None if entry.get("error") else entry["value"]
+    if value and value["usage"]:
+        usage = f"残り {value['usage']['units_left']:.2f} ユニット・毎時 {value['usage']['units_per_hour']:.2f}"
+    else:
+        usage = f"残りは取得できない（{cut(value['usage_error'], 60)}）" if value else f"取得できない（{cut(entry['error'], 60)}）"
+    last = entry.get("value")
+    return {
+        "key": "colab", "label": "Colab",
+        "state": "unknown" if value is None else "busy" if value["count"] else "idle",
+        "usage": usage, "running": describe(value) if value else f"{hm(entry['at'])} の時点では {describe(last)}" if last else "動いているかどうかは分からない",
+        "detail": "\n".join(f"{job_text(j, 200)} {j['shape']} {j['branch'] or ''} {j['session'] or ''}" for j in (value or {}).get("runtimes", [])),
+        "jobs": value and value["runtimes"], "values": value and {**(value["usage"] or {}), "runtimes": value["count"]},
+        "errors": {"colab": entry["error"]} if entry.get("error") else {"usage": value["usage_error"]} if value["usage_error"] else {},
+        **times(("colab", entry)),
+    }
+
+
+sources = {"pc": pc, "modal": modal, "colab": colab}
+with concurrent.futures.ThreadPoolExecutor() as pool:
+    rows = [f.result() for f in [pool.submit(sources[k]) for k in sources if only in ("", k)]]
+if as_json:
+    print(json.dumps({"rows": rows}, ensure_ascii=False))
+    sys.exit(0)
+for r in rows:
+    state = {"busy": "使用中", "idle": "未使用", "unknown": "不明"}[r["state"]]
+    print(f"{r['label']}: {state}" + (f"（{hm(r['measured_at'])} の値）" if r["measured_at"] else ""))
+    print(f"  {r['usage']}\n  {r['running']}")
+PY
+}
+
 command="start"
 if (($#)) && [[ "$1" != -* ]]; then
   command="$1"
@@ -1131,9 +1656,9 @@ is_supervisor_model() {
   for m in "${supervisor_models[@]}"; do [[ "$1" == "$m" ]] && return 0; done
   return 1
 }
-# capacity・check-handoff・board の書き換えは自分の引数を持つので、ここでは読まずに後で渡す。
+# capacity・resources・check-handoff・board の書き換えは自分の引数を持つので、ここでは読まずに後で渡す。
 resume_args=()
-if [[ "$command" == capacity || "$command" == check-handoff \
+if [[ "$command" == capacity || "$command" == resources || "$command" == check-handoff \
   || ("$command" == board && $# -gt 0 && "$1" != --brief) ]]; then
   resume_args=("$@")
   set --
@@ -1181,6 +1706,11 @@ done
 # capacity は読み取りだけで、hc が使えなくても安全側の値を出す（admin でも使える）。
 if [[ "$command" == capacity ]]; then
   capacity "${resume_args[@]}"
+  exit 0
+fi
+# resources も読み取りだけで、hc を使わない。
+if [[ "$command" == resources ]]; then
+  resources "${resume_args[@]}"
   exit 0
 fi
 # board の書き換えは hc を使わない（admin でも使える）。

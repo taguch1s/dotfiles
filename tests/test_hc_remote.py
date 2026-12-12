@@ -722,6 +722,46 @@ class ModalTest(Base):
     def sdk(self, report=None):
         return FakeModal(self.tmp, report=report)
 
+    def test_modal_usage_reads_the_bill_and_writes_no_record(self):
+        code, out, err = self.run_cli("modal", "usage", sdk=self.sdk(report=[1.25, 2.5]))
+        self.assertEqual(code, 0, err)
+        usage = json.loads(out)
+        self.assertEqual((usage["used_usd"], usage["limit_usd"], usage["left_usd"]), (3.75, 27.0, 23.25))
+        self.assertFalse(self.state.exists())
+        # 取れなければ、手元の記録の見積もりで代えずに失敗する
+        shutil.rmtree(self.tmp / "volume")
+        code, out, err = self.run_cli("modal", "usage", sdk=self.sdk(report=RuntimeError("down")))
+        self.assertEqual((code, out), (HC.EXIT_USAGE, ""))
+        self.assertIn("down", err)
+
+    def test_modal_apps_lists_what_runs_now_with_the_running_records(self):
+        HC.Store(self.state).append({"id": "j1", "backend": "modal", "status": "running", "cmd": "x", "root": "/r", "created_at": "t"})
+        HC.Store(self.state).append({"id": "j2", "backend": "modal", "status": "done", "cmd": "x", "root": "/r", "created_at": "t"})
+        before = (self.state / "jobs.jsonl").read_text()
+        row = {"app_id": "ap", "description": "mlbot-remote", "created_at": "2026-12-12 14:00:00+09:00", "stopped_at": None}
+        rows = [
+            {**row, "state": "ephemeral (detached)", "tasks": "1"},
+            {**row, "state": "ephemeral (detached)", "tasks": "0"},  # コンテナを待っている
+            {**row, "state": "deployed", "tasks": "0"},  # 置いてあるだけ
+            {**row, "state": "stopped", "tasks": "0"},
+        ]
+
+        def apps(returncode=0, stdout=json.dumps(rows), stderr=""):
+            done = subprocess.CompletedProcess([], returncode, stdout, stderr)
+            with mock.patch.object(HC.ModalBackend.live_apps, "__defaults__", (lambda *a, **k: done,)):
+                return self.run_cli("modal", "apps", sdk=self.sdk())
+
+        code, out, err = apps()
+        self.assertEqual(code, 0, err)
+        self.assertEqual([a["containers"] for a in json.loads(out)["apps"]], [1, 0])
+        self.assertEqual([j["id"] for j in json.loads(out)["jobs"]], ["j1"])
+        self.assertEqual((self.state / "jobs.jsonl").read_text(), before)
+        for kwargs, reason in (({"returncode": 1, "stderr": "│ Token missing │\n╰──╯\n"}, "Token missing"), ({"stdout": '[{"a": 1}]'}, "形が想定と違う")):
+            shutil.rmtree(self.tmp / "volume")
+            code, out, err = apps(**kwargs)
+            self.assertEqual((code, out), (HC.EXIT_USAGE, ""))
+            self.assertIn(reason, err)
+
     def test_launch_uses_a_detached_serialized_function_with_capped_resources(self):
         sdk = self.sdk(report=[1.25, 2.5])
         code, out, err = self.run_cli(

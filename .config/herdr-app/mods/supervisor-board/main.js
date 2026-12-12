@@ -6,7 +6,7 @@
 // docs/herdr-core-orchestration.md。dotfiles で管理しているので、直すときは dotfiles 側を編集する。
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, TextView, Scrollbar } from "gpui-base";
-import { agents, terminals, readTextFile, watchFolder, theme, home, run, checking } from "herdr";
+import { agents, terminals, readTextFile, watchFolder, theme, home, run, checking, exec, window } from "herdr";
 
 const STALE_MINUTES = 30;
 const folder = () => `${home()}/.local/share/hc-supervisor`;
@@ -94,6 +94,10 @@ function parseDecision(line) {
   return m ? { id: m[1], text: m[2] } : null;
 }
 
+// 「資源」の表の行。hc-supervisor resources --json --only <行> の結果をそのまま出す。
+const RESOURCES = [["pc", "この PC"], ["modal", "Modal"], ["colab", "Colab"]];
+const clock = (seconds) => new Date(seconds * 1000).toTimeString().slice(0, 5);
+
 const LINE = 18; // 長い文を 2 行で切るときの 1 行の高さ。
 
 // ペインがあればそこへ移り、無ければ覗き窓（peek）で開く。
@@ -111,10 +115,25 @@ export default class SupervisorBoard extends View {
     this.expanded = new Set(); // 全文を開いた長い文の id。
     this.raw = false; // Markdown のまま見る。
     this.downAt = null; // 長い文でマウスを押した位置。動いて離したら（ドラッグ）開閉しない。
+    this.resources = {}; // 行ごとの最後の結果。
+    this.shownResources = {}; // 画面に出している結果。文字を選んでいる間は変えない。
+    this.resourceLoading = new Set();
+    this.resourceSelected = new Set(); // 文字が選ばれている欄の id。
+    this.resourceDown = false; // 表の上でマウスを押している。
     this.reload(cx);
     if (checking()) return;
-    // 経過時間の表示と、フォルダ監視が使えないときの読み直し。
-    cx.timer.every(10000, (cx) => { this.now = Date.now(); this.reload(cx); });
+    for (const [key] of RESOURCES) this.loadResource(key, cx);
+    // 経過時間の表示と、フォルダ監視が使えないときの読み直し。資源は、この PC が 10 秒ごと、Modal と Colab は
+    // 30 秒ごと（コマンドが 1〜5 分は前の値を返すので、サービスへの問い合わせはそれより少ない）。
+    let tick = 0;
+    cx.timer.every(10000, (cx) => {
+      this.now = Date.now();
+      this.reload(cx);
+      tick += 1;
+      if (window()?.visible === false) return;
+      for (const [key] of RESOURCES) if (key === "pc" || tick % 3 === 0) this.loadResource(key, cx);
+      this.showResources(cx);
+    });
     cx.spawn(async (cx) => {
       for (;;) {
         try {
@@ -141,6 +160,78 @@ export default class SupervisorBoard extends View {
         this.loading = false;
       }
     });
+  }
+
+  // 1 行分を取りに行く。行ごとに別に動かすので、1 つが遅くても他の行は止まらない。
+  loadResource(key, cx) {
+    if (this.resourceLoading.has(key)) return;
+    this.resourceLoading.add(key);
+    cx.spawn(async (cx) => {
+      try {
+        const out = await exec("hc-supervisor", ["resources", "--json", "--only", key], { timeout: 60000 });
+        if (out.code !== 0) throw new Error(out.stderr.trim().split("\n").pop() || `終了コード ${out.code}`);
+        this.resources[key] = JSON.parse(out.stdout).rows[0];
+      } catch (e) {
+        const last = this.resources[key]?.last ?? this.resources[key];
+        this.resources[key] = {
+          last, state: "unknown", usage: `取得できない（${String(e?.message ?? e)}）`,
+          running: last?.measured_at ? `${clock(last.measured_at)} の時点では ${last.usage}` : "", detail: "",
+        };
+      } finally {
+        this.resourceLoading.delete(key);
+      }
+      this.now = Date.now();
+      this.showResources(cx);
+    });
+  }
+
+  // 取れた値を画面に出す。文字を選んでいる（押している）間は、選択が消えないように前の表示のままにする。
+  // 見た目が変わらなければ描き直さない。
+  showResources(cx) {
+    if (!this.resourceDown && !this.resourceSelected.size) this.shownResources = { ...this.resources };
+    const view = JSON.stringify(RESOURCES.map(([key]) => this.resourceView(key)));
+    if (view === this.resourceDrawn) return;
+    this.resourceDrawn = view;
+    cx.notify();
+  }
+
+  resourceView(key) {
+    const r = this.shownResources[key];
+    if (!r) return { state: "loading", usage: "調べています", running: "", detail: "", old: "" };
+    const old = r.stale_at && this.now / 1000 > r.stale_at ? clock(r.measured_at) : ""; // 古い値なら、その時刻。
+    return { state: r.state, usage: r.usage, running: r.running, detail: r.detail, old };
+  }
+
+  resourceText(id, text, color) {
+    return div().id(id).flex_1().min_w(0).h(LINE).overflow_hidden().whitespace_nowrap().line_height(`${LINE}px`).text_color(color)
+      .child(this.selectableText(id, text).on_selection_change((selection, cx) => {
+        if (selection) this.resourceSelected.add(id);
+        else this.resourceSelected.delete(id);
+        this.showResources(cx);
+      }));
+  }
+
+  // この PC・Modal・Colab の 3 行。1 行目に使用量と上限、2 行目に動いているもの。切れた分はホバーで読める。
+  resourceTable(t) {
+    const head = this.tableHead([["資源", 52], ["状態", 40], ["使用量 / 上限・動いているもの", null]], t);
+    return v_flex().id("resources").pb(10).text_size(12)
+      .on_mouse_down("left", () => { this.resourceDown = true; })
+      .on_window_mouse_up("left", () => { this.resourceDown = false; }) // 表の外で離したときも
+      .child(head)
+      .children(RESOURCES.map(([key, label]) => {
+        const x = this.resourceView(key);
+        const [word, color] = {
+          busy: ["使用中", t.working], idle: ["未使用", t.muted], unknown: ["不明", t.blocked],
+        }[x.state] ?? ["…", t.dim];
+        return h_flex().id(`resource-${key}`).items_start().gap(8).py(3).border_t(1).border_color(t.border)
+          .tooltip([x.old && `${x.old} の値（新しい値をまだ取れていません）`, x.usage, x.running, x.detail].filter(Boolean).join("\n"))
+          .child(div().flex_none().w(52).line_height(`${LINE}px`).font_semibold().child(label))
+          .child(v_flex().flex_none().w(40).line_height(`${LINE}px`).text_color(color).child(word)
+            .when(Boolean(x.old), (el) => el.child(div().text_size(11).text_color(t.blocked).child(x.old))))
+          .child(v_flex().flex_1().min_w(0)
+            .child(h_flex().child(this.resourceText(`resource-${key}-usage`, x.usage, t.foreground)))
+            .child(h_flex().child(this.resourceText(`resource-${key}-running`, x.running, t.muted))));
+      }));
   }
 
   statusDot(status, t) {
@@ -361,6 +452,7 @@ export default class SupervisorBoard extends View {
     } else {
       body = this.boardView(t);
     }
+    if (!this.raw) body = v_flex().w_full().min_w(0).child(this.resourceTable(t)).child(body);
 
     return v_flex().id("supervisor-board").size_full().min_h(0).rounded(10).overflow_hidden()
       .bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)

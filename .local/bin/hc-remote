@@ -10,6 +10,7 @@
   hc-remote data put <DIR> <NAME> | data ls | data rm <NAME>
   hc-remote budget [--json]
   hc-remote ls [--json]
+  hc-remote modal apps | modal usage
   hc-remote logs <id>
   hc-remote wait <id>
   hc-remote cancel <id>
@@ -785,6 +786,39 @@ class ModalBackend(Backend):
         except Exception as exc:
             raise Unavailable(f"Modal の billing report を取れない: {type(exc).__name__}: {exc}") from exc
         return float(total)
+
+    def live_apps(self, run: Callable[..., Any] = subprocess.run) -> list[dict[str, Any]]:
+        """Modal で今動いているアプリ（このスクリプト以外が起動したものも含む）。
+
+        SDK には動いているコンテナの数を返す公開の関数が無いので、同じ環境に入っている Modal の CLI の
+        `modal app list --json` を読む。置いてあるだけの deployed は、コンテナが 0 なら数えない。
+        """
+        self.check_available()
+        try:
+            proc = run([sys.executable, "-m", "modal", "app", "list", "--json"], capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise Unavailable(f"modal app list を実行できない: {type(exc).__name__}: {exc}") from exc
+        if proc.returncode != 0:
+            lines = [line for line in (proc.stderr or proc.stdout or "").splitlines() if line.strip(" ╭╮╰╯│─")]
+            reason = lines[-1].strip(" │") if lines else f"終了コード {proc.returncode}"
+            raise Unavailable(f"modal app list が失敗した: {reason}")
+        try:
+            apps = []
+            for row in json.loads(proc.stdout):
+                state, containers = str(row["state"]), int(row["tasks"])
+                if containers > 0 or state.startswith(("ephemeral", "initializing")):
+                    apps.append(
+                        {
+                            "app_id": row["app_id"],
+                            "name": row["description"],
+                            "state": state,
+                            "containers": containers,
+                            "created_at": row.get("created_at"),
+                        }
+                    )
+        except (ValueError, KeyError, TypeError) as exc:
+            raise Unavailable(f"modal app list の出力の形が想定と違う: {type(exc).__name__}: {exc}") from exc
+        return apps
 
     def launch(self, job_id: str, spec: Spec, bundle: Path) -> dict[str, Any]:
         sdk = self.sdk
@@ -1826,6 +1860,36 @@ def cmd_budget(ctx: Ctx, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_modal(ctx: Ctx, args: argparse.Namespace) -> int:
+    """Modal から直接読む値を JSON で出す（hc-supervisor resources が使う）。
+
+    budget・ls と違い、終わったジョブを記録に書き込まない（読み取りだけ）。取れなければ見積もりで代えずに失敗する。
+    """
+    backend = ctx.backend("modal")
+    if args.modal_command == "usage":
+        now = ctx.now()
+        start = month_start(now)
+        used = backend.month_usage(start, now)
+        limit, _info, limit_text = backend.budget_limit()
+        result = {
+            "month": start.strftime("%Y-%m"),
+            "used_usd": round(used, 4),
+            "limit_usd": round(limit, 4),
+            "limit_text": limit_text,
+            "left_usd": round(limit - used, 4),
+        }
+    else:
+        # アプリの名前はどのジョブでも同じなので、記録で実行中のジョブを添える（名前を付けるためだけ）
+        jobs = [
+            {k: r.get(k) for k in ("id", "cmd", "root", "created_at")}
+            for r in ctx.store.records().values()
+            if r.get("backend") == "modal" and r.get("status") == "running"
+        ]
+        result = {"apps": backend.live_apps(), "app": ctx.cfg["modal"]["app"], "jobs": jobs}
+    ctx.out.write(json.dumps(result, ensure_ascii=False) + "\n")
+    return 0
+
+
 def list_data_files(src: Path) -> list[str]:
     """置くディレクトリの中のファイル（src からの相対 path）。symlink は送らない（中身が外を指しうる）。"""
     files = []
@@ -1955,6 +2019,8 @@ def build_parser() -> argparse.ArgumentParser:
     budget.add_argument("--json", action="store_true")
     ls = sub.add_parser("ls", help="hc-remote が起動したジョブ")
     ls.add_argument("--json", action="store_true")
+    modal = sub.add_parser("modal", help="Modal から直接読む値を JSON で出す（読み取りだけ）")
+    modal.add_argument("modal_command", choices=["apps", "usage"], help="apps: 今動いているアプリ、usage: 今月の使用額と枠")
     for name, text in (("logs", "ジョブのログ"), ("wait", "ジョブを待ってログと --out を持ち帰る"), ("cancel", "ジョブを止める")):
         p = sub.add_parser(name, help=text)
         p.add_argument("id")
@@ -1994,7 +2060,7 @@ def main(
         ctx = Ctx(load_config(), Store(state_dir()), sdk, out, err, now)
         if args.command == "run":
             return cmd_run(ctx, args, cwd or Path.cwd())
-        return {"budget": cmd_budget, "ls": cmd_ls, "data": cmd_data, "logs": cmd_logs, "wait": cmd_wait, "cancel": cmd_cancel, "gc": cmd_gc}[
+        return {"budget": cmd_budget, "ls": cmd_ls, "modal": cmd_modal, "data": cmd_data, "logs": cmd_logs, "wait": cmd_wait, "cancel": cmd_cancel, "gc": cmd_gc}[
             args.command
         ](ctx, args)
     except Refused as exc:
