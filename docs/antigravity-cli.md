@@ -23,7 +23,7 @@ Herdr app か hc の terminal で、作業するリポジトリに移って `agy
 ログインはユーザーが自分で行います。エージェントには行わせません。
 
 - **GCP の project を持たない Google アカウントを使ってください。** agy のログインは GCP 全体を操作できる範囲（`cloud-platform`）を含みます（[issue 592](https://github.com/google-antigravity/antigravity-cli/issues/592)）。GCP を持つアカウントで入ると、[gcp-sa-token.md](gcp-sa-token.md) で dev から無くした「期限の長い本人のログイン」が戻ります。
-- 保存先は `~/.gemini/antigravity-cli/antigravity-oauth-token` です。この WSL には keyring（Secret Service）が無いので、agy はこのファイルを使います。中身は暗号化されていない JSON で、**dev のエージェントはどれも同じ Linux ユーザーで動くので、全部が読めます**。
+- 保存先は `~/.gemini/antigravity-cli/antigravity-oauth-token-unified` です（旧形式は `antigravity-oauth-token`）。この WSL には keyring（Secret Service）が無いので、agy はこのファイルを使います。中身は暗号化されていない JSON で、**dev のエージェントはどれも同じ Linux ユーザーで動くので、全部が読めます**。
 - `wsl/dev/verify-dev-boundary.sh` は、このファイルを見つけて NG を出します。ログインしている間は NG のままです。
 - `agy logout` はこのファイルを消します。Google の側の取り消しまでするかは確かめていないので、やめるときは [Google アカウントの接続](https://myaccount.google.com/connections) でも Antigravity を外します。
 
@@ -39,11 +39,42 @@ API キーは使いません。`settings.json` に `modelProvider` が無けれ�
 
 既定のモデルは `"model": "Gemini 4 Neon (Medium)"` です。`agy models` の右側の表示名でないと効きません。`gemini-4-neon`・`gemini-4-neon-medium`・`Gemini 4 Neon` と書くと、警告なしで別のモデル（API キーの経路では Gemini 3.1 Pro）で動きます。
 
-### 許可の聞き方
+### 許可の聞き方と sandbox（`gcloud`・`colab`・実験）
 
 agy の既定のままにしています。個人のアカウントの既定は Auto で、作業フォルダの中の編集と、sandbox の中のコマンドは**聞かずに動きます**。sandbox の外のコマンドは agy が安全かを判定し、戻せないものや危ないものだけ聞きます（[公式の説明](https://antigravity.google/docs/cli/modes/)）。加えて `~/.gemini/config/hooks.json` で `hc-permission` が `run_command` に対する事故よけ hook として効きます。
 
 毎回聞かせたいときは、`/config` の `Agent Mode` を `Default` にします（`Shift+Tab` でも切り替わる）。
+
+#### 手動セッションの sandbox から `gcloud`・`colab`・実験を動かす設定
+
+Linux の agy sandbox は明示許可していないパスと通信先をすべて遮断します。そのままでは `~/.local/bin/gcloud`・`~/.local/bin/colab` のリンク先（`~/dotfiles-main/.local/`）と `/run/gcp-sa-token/` が見えず、`gcloud`・`colab` が失敗します。
+
+[gcp-sa-token.md](gcp-sa-token.md) の 1 時間 token の仕組みと合わせ、手動セッションでは **調査（`dev-infra-viewer`）と実験（`colab-user`・`mlbot-colab`）だけを許可し、本番デプロイ（`dev-deployer`）は sandbox 内に見せない**設定を `~/.gemini/antigravity-cli/settings.json` の `permissions.allow` に入れます（`copy-if-missing` なので既存端末には手で反映する）。
+
+```json
+"permissions": {
+  "allow": [
+    "read_file(/home/issei/dotfiles-main/.local)",
+    "read_file(/home/issei/.local/share/uv/tools/google-colab-cli)",
+    "read_file(/run/gcp-sa-token/dev-infra-viewer)",
+    "read_file(/run/gcp-sa-token/colab-user)",
+    "read_file(/run/gcp-sa-token/mlbot-colab)",
+    "write_file(/home/issei/.config/colab-cli)",
+    "read_url(googleapis.com)",
+    "read_url(colab.research.google.com)",
+    "read_url(googleusercontent.com)",
+    "command(uv run mlbot-remote)",
+    "command(mlbot-remote)"
+  ]
+}
+```
+
+実機で確認したこと（2026-12-13、agy 1.5.30、`--mode=auto`）:
+
+- 上記設定で、sandbox 内から `gcloud run jobs list`（`dev-infra-viewer` の 1 時間 token）と `colab usage`（`colab-user` の 1 時間 token）がどちらも終了コード 0 で通る。
+- `/run/gcp-sa-token/dev-deployer` は sandbox 内にマウントしない。また `command(gcloud)` は広く許可しない。
+- Linux sandbox の PID 名前空間ではコマンド終了時に切り離した子プロセスが終了するため、`mlbot-remote run --detach`（常駐見張りを起動する）は sandbox 外で動かす必要がある。`command(uv run mlbot-remote)`・`command(mlbot-remote)` を許可しておくと確認なしで sandbox 外実行できる。
+- `hc-agy`（監督役・ワーカー、`--dangerously-skip-permissions`）は sandbox なしで動くため、この設定なしでも `gcloud`・`colab`・`mlbot-remote` が動作する。
 
 ## hc と Herdr app の状態表示
 
@@ -86,12 +117,12 @@ Claude Code の設定は変えていないので、戻すものはありませ�
 
 ## ログインの後に確かめること
 
-- `agy login --status` がログイン済みを返し、`agy models` の一覧に `Gemini 4 Neon (Medium)` がある。
-- 画面の上に AI Pro の契約が、右下に `Gemini 4 Neon · medium` が出る。
-- `ls -l ~/.gemini/antigravity-cli/antigravity-oauth-token` が `-rw-------` になっている。
-- `verify-dev-boundary.sh` がこのファイルを NG にする。
-- 許可の聞き方が Auto で始まるか（この WSL で agy の sandbox が動くか）。
-- Herdr app のサイドバーに状態が出る。
+2026-12-13 に実機で確認済み:
+
+- `ls -l ~/.gemini/antigravity-cli/antigravity-oauth-token-unified` が `-rw-------` になっている（確認済み）。
+- `unshare --user --map-root-user true` が通り、WSL2 の dev で agy の Linux sandbox（`--mode=auto`）が動く（確認済み）。
+- `Gemini 4 Neon` が応答し、`hc ls` / Herdr app で `working` 等の状態が出る（確認済み）。
+- `verify-dev-boundary.sh` が `antigravity-oauth-token-unified` を NG として検知する（テスト・実装済み）。
 
 ## グローバル hook（`~/.gemini/config/hooks.json`）
 

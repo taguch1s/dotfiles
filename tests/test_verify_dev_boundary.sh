@@ -135,6 +135,9 @@ expect_line NG "$agy_token（Antigravity CLI（agy）のログイン" 'Antigravi
   refresh_file "$agy_token" '{"auth_method":"consumer","token":{"refresh_token":"' //
 expect_line last '読める（1 か所）' 'Antigravity CLI のログインも最後の行に数える' \
   refresh_file "$agy_token" '{"auth_method":"consumer","token":{"refresh_token":"' //
+agy_token_unified=.gemini/antigravity-cli/antigravity-oauth-token-unified
+expect_line NG "$agy_token_unified（Antigravity CLI（agy）のログイン" 'Antigravity CLI 1.5.30 の unified ログインも NG で、消し方を出す' \
+  refresh_file "$agy_token_unified" '{"auth_method":"consumer","token":{"refresh_token":"' //
 # 決まった場所でなくても、中身で見つける
 expect_line NG 'work/notes/key copy.txt' 'ホームのどこにあっても、名前が違っても SA の鍵は NG' sa_key 'work/notes/key copy.txt' "$viewer"
 expect_line NG '.claude/projects/x.jsonl' '会話の記録に書かれた refresh token は NG' refresh_file .claude/projects/x.jsonl '{"text": "refresh_token=' //
