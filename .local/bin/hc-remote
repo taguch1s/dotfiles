@@ -53,7 +53,7 @@ import threading
 import time
 import tomllib
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, TextIO
@@ -692,6 +692,11 @@ class LocalBackend(Backend):
             os.kill(int(record["handle"]["pid"]), signal.SIGTERM)
 
 
+# Modal は時間単位の billing report を 7 日を超える範囲では受け付けない
+# （"Hourly reports cannot span more than 7 days"）。
+HOURLY_REPORT_SPAN = timedelta(days=7)
+
+
 class ModalBackend(Backend):
     """Modal の Function（Sandbox ではない）を serialized=True で spawn し、detach する。
 
@@ -761,14 +766,20 @@ class ModalBackend(Backend):
     def month_usage(self, start: datetime, end: datetime) -> float:
         try:
             workspace = self.sdk.Workspace.from_context()
-            # resolution="h": 途中の区間は入らないので、日単位だと今日の分がまるごと抜ける
-            items = workspace.billing.report(start=start, end=end, resolution="h")
             total = Decimal(0)
-            for item in items:
-                cost = getattr(item, "cost", None)
-                if cost is None:
-                    cost = item["cost"]
-                total += Decimal(str(cost))
+            # resolution="h": 途中の区間は入らないので、日単位だと今日の分がまるごと抜ける。
+            # Modal は時間単位の report を 7 日までしか受け付けないので、7 日以内の区間に分けて足す
+            # （区間は隙間も重なりもない。start は含み end は含まない）。1 つでも失敗したら合計は返さない。
+            span_start = start
+            while span_start < end:
+                span_end = min(span_start + HOURLY_REPORT_SPAN, end)
+                items = workspace.billing.report(start=span_start, end=span_end, resolution="h")
+                for item in items:
+                    cost = getattr(item, "cost", None)
+                    if cost is None:
+                        cost = item["cost"]
+                    total += Decimal(str(cost))
+                span_start = span_end
         except Unavailable:
             raise
         except Exception as exc:

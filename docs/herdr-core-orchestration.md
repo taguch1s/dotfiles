@@ -19,7 +19,7 @@ TUI 版 `herdr` と herdr-core は別の実行基盤です。TUI で起動した
 | --- | --- | --- |
 | 1 | dev ディストリ | Windows・root・admin のファイルに届かない（境界） |
 | 2 | `PreToolUse` hook（[hc-permission](../.local/bin/hc-permission) `hook`） | 事故よけ。少数の危険操作を理由付きで deny する。allow・ask は返さず、判断を auto mode や監督役に回さない |
-| 3 | GitHub の ruleset | force push とブランチの削除をサーバー側で禁止する（下記「GitHub ruleset」） |
+| 3 | GitHub の ruleset | force push をサーバー側で禁止する（下記「GitHub ruleset」） |
 
 監督役は権限確認を代行しません。仕事は、判断と記録（仕様・設計を含めて 1 つに決めて `hc send` で返し、判断記録に残す）・ワーカーの起動・受理の 3 つです（[supervisor-prompt.md](../.config/herdr-core/claude/supervisor-prompt.md)）。
 
@@ -64,7 +64,7 @@ TUI 版 `herdr` と herdr-core は別の実行基盤です。TUI で起動した
 - 境界の内側にある Claude の認証情報と、作業に必要な gh 認証はエージェントから見える。
 - 同じ境界の中なので、ワーカーは hc 経由で他のセッションに干渉できる（プロンプトで禁じているだけ）。
 - WSL2 のディストリは同じ VM でネットワークを共有するため、admin の `127.0.0.1` のサービスに dev から届く。admin には localhost のサービスを置かない。
-- hook はコマンド文字列の検査なので、スクリプト経由などの回避は防げない（事故よけであり防御線ではない）。force push とブランチ削除は ruleset でも止める。
+- hook はコマンド文字列の検査なので、スクリプト経由などの回避は防げない（事故よけであり防御線ではない）。force push は ruleset でも止める（ブランチ削除は hook だけ）。
 - 秘密情報の扱いは対象外（境界の外に置き、操作だけを中継する仕組みを別に用意する）。
 
 ## 構成
@@ -332,33 +332,11 @@ herdr-app do layout.switch '{"name":"board"}'               # board レイアウ
 
 ## GitHub ruleset（ユーザーが設定する）
 
-force push とブランチの削除を GitHub 側で禁止します。dotfiles と mlbot-dev の両方に設定します。hook はこの変更（`gh api` の ruleset 操作）を拒否するので、admin か Web UI で行います。
+force push を GitHub 側で禁止します。dotfiles（taguch1s/dotfiles）と mlbot-dev（taguch1s/mlbot-dev）の両方に、ruleset `block-force-push`（全ブランチ、Active、ルールは `non_fast_forward` だけ）をユーザーが設定済みです（2026-12-12）。
 
-Web UI: リポジトリの Settings → Rules → Rulesets → New ruleset → New branch ruleset
-
-- Ruleset name: `protect-history`、Enforcement status: Active
-- Bypass list: 空
-- Target branches: Include all branches
-- Branch rules: 「Restrict deletions」と「Block force pushes」だけにチェック。「Require a pull request before merging」は付けない（dotfiles は main へ直接 push する）。
-
-gh で設定する場合（admin で実行）:
-
-```bash
-for repo in taguch1s/dotfiles taguch1s/mlbot-dev; do
-  gh api -X POST "repos/$repo/rulesets" --input - <<'EOF'
-{
-  "name": "protect-history",
-  "target": "branch",
-  "enforcement": "active",
-  "conditions": {"ref_name": {"include": ["~ALL"], "exclude": []}},
-  "rules": [{"type": "deletion"}, {"type": "non_fast_forward"}]
-}
-EOF
-done
-gh api repos/taguch1s/dotfiles/rulesets   # 確認
-```
-
-全ブランチで削除を禁止すると、マージ済みの作業ブランチもリモートから消せなくなります。消したいときは ruleset の Target を `main` などに絞るか、一時的に無効にします。PR の「Automatically delete head branches」も効かなくなります。
+- ブランチの削除は禁止していません。リモートのブランチ削除は hook が止め、既定ブランチの削除は GitHub が拒否し、mlbot-dev はマージ済みブランチを自動で削除します。
+- 確認: `gh ruleset list -R taguch1s/dotfiles`（mlbot-dev も同様）。
+- hook は ruleset の変更（`gh api` の ruleset 操作）を拒否するので、変更が要るときはユーザーが admin か Web UI（Settings → Rules → Rulesets）で行います。
 
 ## 外出先から操作する
 
