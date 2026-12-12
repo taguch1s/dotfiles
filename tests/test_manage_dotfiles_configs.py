@@ -121,6 +121,26 @@ class ManageDotfilesConfigsTest(unittest.TestCase):
 
         self.assertIn("OK    管理対象", output.getvalue())
 
+    def test_copy_if_missing_is_checked_at_the_target_only_for_an_installed_checkout(self):
+        (self.root / "app.json").write_text("{}\n")
+        target = self.root / "home" / "app.json"
+        config = {"name": "App", "mode": "copy-if-missing", "source": "app.json", "target": str(target)}
+        original_configs = MANAGER.configs
+        MANAGER.configs = lambda: [config]
+        output = io.StringIO()
+        try:
+            with redirect_stdout(output):
+                self.assertEqual(MANAGER.doctor(static=True), 0)
+                self.assertEqual(MANAGER.doctor(), 1)
+                self.assertEqual(MANAGER.install(), 0)
+                self.assertEqual(MANAGER.doctor(), 0)
+                target.write_text('{"changed": "by the app"}\n')
+                self.assertEqual(MANAGER.install(), 0)
+        finally:
+            MANAGER.configs = original_configs
+
+        self.assertEqual(target.read_text(), '{"changed": "by the app"}\n')
+
     def test_auto_doctor_uses_full_link_validation_for_an_installed_checkout(self):
         source_a = self.root / ".agents" / "skills" / "a"
         source_b = self.root / ".agents" / "skills" / "b"

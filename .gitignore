@@ -53,6 +53,12 @@
 !/.xinitrc
 !/.xprofile
 !/.xsessionrc
+!/.gemini/
+/.gemini/*
+!/.gemini/GEMINI.md
+!/.gemini/antigravity-cli/
+/.gemini/antigravity-cli/*
+!/.gemini/antigravity-cli/settings.json
 !/.config/
 !/.config/**
 !/.local/

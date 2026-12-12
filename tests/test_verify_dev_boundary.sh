@@ -129,6 +129,12 @@ make_token() {  # make_token <名前> <残り秒> <鍵の日数> <mode>
 expect_line NG 'SA の鍵 がある: ' '作業ユーザーが読める SA の鍵のファイルは NG' sa_key .config/dev-infra/gcp-viewer-key.json "$viewer"
 expect_line NG '.config/mlbot/colab-sa.json（mlbot-colab の鍵' 'mlbot-colab の鍵も NG（例外にしない）' sa_key .config/mlbot/colab-sa.json mlbot-colab@p
 expect_line NG '.config/gsc-mcp/search-console-sa.json（Codex の MCP' 'gsc-mcp の鍵も NG（例外にしない）' sa_key .config/gsc-mcp/search-console-sa.json x-compute@p
+# agy のログインの形（agy 1.5.30 が読む JSON。docs/antigravity-cli.md）
+agy_token=.gemini/antigravity-cli/antigravity-oauth-token
+expect_line NG "$agy_token（Antigravity CLI（agy）のログイン" 'Antigravity CLI のログインは NG で、消し方を出す' \
+  refresh_file "$agy_token" '{"auth_method":"consumer","token":{"refresh_token":"' //
+expect_line last '読める（1 か所）' 'Antigravity CLI のログインも最後の行に数える' \
+  refresh_file "$agy_token" '{"auth_method":"consumer","token":{"refresh_token":"' //
 # 決まった場所でなくても、中身で見つける
 expect_line NG 'work/notes/key copy.txt' 'ホームのどこにあっても、名前が違っても SA の鍵は NG' sa_key 'work/notes/key copy.txt' "$viewer"
 expect_line NG '.claude/projects/x.jsonl' '会話の記録に書かれた refresh token は NG' refresh_file .claude/projects/x.jsonl '{"text": "refresh_token=' //
