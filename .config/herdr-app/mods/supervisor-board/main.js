@@ -110,7 +110,7 @@ export default class SupervisorBoard extends View {
     this.now = Date.now();
     this.expanded = new Set(); // 全文を開いた長い文の id。
     this.raw = false; // Markdown のまま見る。
-    this.selecting = false; // いま文字を選んでいる間は、長い文を開閉しない。
+    this.downAt = null; // 長い文でマウスを押した位置。動いて離したら（ドラッグ）開閉しない。
     this.reload(cx);
     if (checking()) return;
     // 経過時間の表示と、フォルダ監視が使えないときの読み直し。
@@ -174,19 +174,22 @@ export default class SupervisorBoard extends View {
   // バッククォート・URL など）が書式にならないよう、HTML の特殊文字だけを逃がして HTML で渡す。
   selectableText(id, text) {
     const html = text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-    return TextView.html(`${id}-text`, html).selectable(true)
-      .on_selection_change((sel) => { this.selecting = Boolean(sel); });
+    return TextView.html(`${id}-text`, html).selectable(true);
   }
 
   // 長い文。閉じているときは 2 行で切り、押すと全文を出す。全文はホバーでも読める。
-  // ドラッグで選んだ直後の click では開閉しない。
+  // マウスを押した位置から 4px より動いて離したとき（ドラッグで選んだとき）は開閉しない。
+  // TextView の line_height は数値だと倍率になるので、px の文字列で渡す。
   longText(id, text, t, color) {
     const open = this.expanded.has(id);
-    return div().id(id).w_full().min_w(0).whitespace_normal().line_height(LINE).cursor_pointer()
+    return div().id(id).w_full().min_w(0).whitespace_normal().line_height(`${LINE}px`).cursor_pointer()
       .text_color(color ?? t.foreground).tooltip(text)
       .when(!open, (el) => el.max_h(LINE * 2).overflow_hidden())
-      .on_click((_e, cx) => {
-        if (this.selecting) return;
+      .on_mouse_down("left", (e) => { this.downAt = e.position; })
+      .on_mouse_up("left", (e, cx) => {
+        const d = this.downAt;
+        this.downAt = null;
+        if (d && Math.hypot(e.position.x - d.x, e.position.y - d.y) > 4) return;
         open ? this.expanded.delete(id) : this.expanded.add(id);
         cx.notify();
       })
