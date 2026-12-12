@@ -357,9 +357,9 @@ root の手順の前なので、root の側は、今の鍵から 1 時間の tok
 | 手元が 65 分止まる（06:03 に見張りを止めた。token も runtime を生かす合図も届かない） | 最後の token の期限（06:48:06）までは書けた（最後は 06:39:48）。その後は書けず、計算は続いた。07:08:09 に見張りを戻すと、**31 秒で**新しい token が届き、たまった分が書けた。同じ runtime のまま |
 | 期限の切れた token を持ったまま計算が終わる（07:08 に、05:52 に切れた token を置いた） | 計算は 07:34:07 に終わり、結果は 07:40:37 になってもバケットに無かった（runtime が持って待った）。07:40:39 に見張りを戻すと 77 秒で結果を持ち帰り、runtime は解放された |
 
-- 使ったのは約 0.22 units（0.08 units/時 × 2 時間 43 分）。runtime とバケットの試しの物は消しました。
-- 鍵は、job の記録・ログ・出力のどこにも入っていませんでした。
-- sandbox を真似た環境（`~/.config/gcloud` と `~/.config/mlbot` が空）で、`gcloud --configuration=mlbot-colab storage` の `ls`・`cp`・`cat`・`rm` が token で動きました。
+- 使ったのは約 0.22 units（単価 0.08 units/時 × 2 時間 43 分の計算。残高の差には、ほかに動いていた runtime の分が混ざる）。runtime とバケットの試しの物は消しました。
+- 手元に持ち帰った job の記録・`job.json`・ログ・出力を、消す前に中身で検索し、鍵も token も入っていませんでした。
+- job とは別に、sandbox を真似た環境（bwrap で `~/.config/gcloud` と `~/.config/mlbot` を空にした）で、`gcloud --configuration=mlbot-colab storage` の `ls`・`cp`・`cat`・`rm` が token で動きました。
 - 確かめていないもの: root で動かす下の手順そのもの（一時のディレクトリでのテストだけ）と、PowerShell から鍵を渡す 1 行。
 
 ### ユーザーの手順
