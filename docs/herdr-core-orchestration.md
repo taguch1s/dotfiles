@@ -258,6 +258,7 @@ make link          # hc-claude・hc-supervisor・hc-permission・テンプレー
 hc templates       # claude-supervisor / claude-worker / claude-worker-high / claude-worker-sonnet が出ることを確認
 hc-supervisor      # 監督役を起動。Herdr app のタブから実行すると、そのスペースに「supervisor」タブが出る
 hc-supervisor status
+hc-supervisor resources  # この PC・Modal・Colab の資源（ボードの「資源」の表と同じ）
 hc-supervisor board  # 進捗ボードを表示（どのセッションからでも）。--brief で「あなたの対応待ち」「次にやること」「進行中」だけ
 hc-supervisor board line '<先頭>' ['<行>'] [--due 日付] | board add <節> '<行>' [--due 日付] | board set <節> < 行  # 監督役がボードの 1 か所だけを書き換える
 hc-supervisor board check  # 古い行だけを理由付きで 1 行ずつ出す（書かない）
@@ -318,6 +319,13 @@ Herdr app の端末での貼り付けは **Ctrl+Shift+V**（または右クリ�
   - こうした理由: 直近 3 日（2026-12-02〜05、19 セッション）の実測で、ボードの書き換え 146 回の出力のうち 33% が毎回書く python（ファイルの読み書きと時刻）、44% が行の本文。相談への回答・ワーカーの引き継ぎ・監督役の作り直しのときの書き換えが 63 回あり、先頭に作り直しの経緯の行がたまって 38 KB になっていた。
 - 読む: どのセッションからでも `hc-supervisor board`（または `cat` で直接）。
 - Herdr app: `board` レイアウトに切り替えると、タブバーの **Changes** ボタンが監督役ボードを開きます。上に hc の状態から自動で出す「あなたの対応待ち」（権限の確認などで止まっているセッション。手動セッションも含む）と「ワーカー」の一覧（ラベルの `model`・`route` も出す）、下に `board.md` を表示します。「進行中」の表のモデル・経路も、行に無ければラベルから出します。行を押すとそのセッションへ移ります（ペインがなければ覗き窓で開く）。ワーカーが作業中なのに `board.md` が 30 分以上更新されていなければ、更新時刻を警告色で出します。表の文字はマウスのドラッグで選んでコピーできます（長い文は、ドラッグした直後は開閉せず、ただ押したときだけ開閉します）。
+- 資源の表: `board.md` の表示のいちばん上（あなたの対応待ちのすぐ上）に、この PC・Modal・Colab の 3 行を出します。1 行目が使用量と上限、2 行目が動いているもの（ジョブの名前と、分かるときは作業フォルダかブランチ）で、幅に入らない分はマウスを載せると読めます。中身は `hc-supervisor resources [--json] [--only pc|modal|colab]`（読み取りだけ）で、端末でも同じ物を見られます。
+  - 更新: ボードを開いている間、この PC は 10 秒ごと、Modal と Colab は 30 秒ごとに読み直します。サービスに問い合わせるのは Colab と Modal の動いているものが 60 秒、Modal の使用額が 5 分に 1 回までです（`~/.cache/hc-supervisor/resources` に取っておく。常に動く物は足していない）。新しい値が取れていなければ「状態」の下に値の時刻を出します。表の文字を選んでいる間は、選択が消えないように表示を変えません。
+  - 取れないとき: 0 や「未使用」にせず、状態を「不明」、値を「取得できない（理由）」にし、前に取れた値があれば時刻を付けて添えます。調べる先ごとに時間切れ（`HC_SUPERVISOR_RESOURCES_TIMEOUT`、既定 20 秒）があり、1 つが遅くてもほかの行は出ます。
+  - この PC のメモリ: WSL2 は Linux に割り当てた分（`windows/.wslconfig` の `memory`）の中で動きます。「使用」はプログラムが使っている分（合計 − MemAvailable）、「ファイルの控え」は一度読んだファイルを Linux が覚えている分（MemAvailable − MemFree。足りなくなれば自動で空く）です。Windows のタスク マネージャーは控えも含めて使用中と数えるので、`ps` の合計や「使用」より大きく見えます。Windows 全体の使用量は dev からは分からないので出しません。動いているものは、dev の中で CPU を 0.5 コア以上かメモリを 1 GB 以上使うプログラムです（admin の物は見えない。合計のメモリと CPU には入る）。
+  - Modal: 動いているものは `hc-remote modal apps`（Modal の `modal app list`）から取るので、`mlbot-remote` など `hc-remote` 以外が起動した分も入ります。アプリの名前はどのジョブでも同じなので、アプリができた時刻の直前（15 分以内）の記録からジョブの名前を付けます（推定。当たる記録が無ければアプリの名前）。残りは枠（無料枠 − 余裕）− 使用額で、`hc-remote budget` の残りと違い、実行中のジョブの最大見積額は引きません。
+  - Colab: `colab sessions` と `colab usage` から取ります。`colab sessions` は手元の `~/.config/colab-cli/sessions.json` を書き換えるので、空の一時ファイルを `--config` で渡し、runtime の名前だけをそのファイルから読みます。ログインの失敗でも「動いているものはない」と成功で返ることがあるので、`colab usage` の台数と合うときだけ「未使用」にします。
+  - ジョブの名前: `mlbot-remote` の記録（`runs/remote/<id>/record.json`）の出力先の名前です。`runs` は多くの worktree で本体へのリンクなので、記録の場所ではなく、記録の commit を含むブランチが 1 本だけのときにそのブランチを出します。
 
 導入（`make link` の後、Herdr app を開いた状態で）:
 
@@ -362,7 +370,7 @@ Windows 版 Herdr app から見る場合は、dev をマシンとして追加し
 
 ## 確認状況
 
-- テスト（`make check` で実行）: 事故よけのルールと hook の入出力は `tests/test_hc_permission.py`、起動ラッパーの role 判定・引数・ワーカーのモデル（`--model` の検査とテンプレート）・ワーカーの effort（`--effort` の検査）と、`session-settings.json` の hook・読める範囲（`additionalDirectories`）は `tests/test_hc_claude.sh`、`hc-supervisor`（外したコマンド・option の拒否、`capacity` の各制約と値が読めない場合、作り直しの `handoff-auto.md` を合成した transcript で書く場合と読めない場合を含む）は `tests/test_hc_supervisor.sh`（偽の `hc` を使用）。
+- テスト（`make check` で実行）: 事故よけのルールと hook の入出力は `tests/test_hc_permission.py`、起動ラッパーの role 判定・引数・ワーカーのモデル（`--model` の検査とテンプレート）・ワーカーの effort（`--effort` の検査）と、`session-settings.json` の hook・読める範囲（`additionalDirectories`）は `tests/test_hc_claude.sh`、`hc-supervisor`（外したコマンド・option の拒否、`capacity` の各制約と値が読めない場合、作り直しの `handoff-auto.md` を合成した transcript で書く場合と読めない場合を含む）は `tests/test_hc_supervisor.sh`（偽の `hc` を使用）、資源の表（`resources`。失敗・時間切れ・想定外の出力を含む）は `tests/test_hc_supervisor_resources.py`。
 - 実機で確認済み（hc 0.1.21、2026-11-14、旧構成で確認したもの）: `hc get --json` の形、Herdr app のラベル `herdr.space` / `herdr.tab` による配置、trust ダイアログ中は `hc run` の最初の依頼文が届かない（`first_message.sent: false`）こと。
 - dev の境界（sbx-test、2026-11-14）: [wsl-dev-distro.md](wsl-dev-distro.md) の「確認済みのこと」。
 - dev での実機確認が必要なもの（#26 の最後の受け入れ条件）:

@@ -26,6 +26,7 @@ without_git_env() { (unset $(compgen -e | grep '^GIT_' || true); "$@"); }
 bash "$root/tests/test_herdr_codex_orchestrate.sh"
 bash "$root/tests/test_hc_claude.sh"
 socket_test test_hc_supervisor.sh
+PYTHONDONTWRITEBYTECODE=1 python3 "$root/tests/test_hc_supervisor_resources.py"
 socket_test test_awake_keeper.sh
 without_git_env bash "$root/tests/test_workflow_pre_push.sh"
 without_git_env bash "$root/tests/test_codex_worktree.sh"

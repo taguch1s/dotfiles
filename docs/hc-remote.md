@@ -18,6 +18,8 @@ hc-remote run --cpu 4 --memory 8 --timeout 1h --out reports -- 'uv run pytest -q
 hc-remote budget          # 今月の使用額・その出どころ・残り・今月の記録にあるジョブ
 hc-remote budget --json
 hc-remote ls              # hc-remote が起動したジョブ（記録にあるものだけ）
+hc-remote modal apps      # Modal で今動いているアプリ（mlbot-remote など、ほかの物が起動した分も）。JSON、読み取りだけ
+hc-remote modal usage     # Modal の今月の使用額と枠。JSON、読み取りだけ（hc-supervisor resources とボードが使う）
 hc-remote logs <id>       # ジョブのログ
 hc-remote wait <id>       # run を Ctrl-C した後などに、続きを待ってログと --out を持ち帰る
 hc-remote cancel <id>     # ジョブを止める（記録にあるものだけ。GCP は VM を消す）
