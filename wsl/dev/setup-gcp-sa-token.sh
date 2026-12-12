@@ -8,6 +8,8 @@
 # 戻すとき: --uninstall（dry-run）→ --uninstall --apply。
 # ユーザー本人の Google のログイン（Colab 用の ADC）も root の側へ移し、Colab の範囲だけの 1 時間の token で動かす
 # （Issue #110。token だけで Colab が動くことを確かめてから、作業ユーザーの側のログインを消す）。
+# mlbot-colab（mlbot-dev の Colab の job とバケットへの書き込み）の鍵は、それを使っている mlbot-remote・Colab の runtime が
+# 動いている間は移さずに止まる。
 # 何度実行しても同じ状態になる。設計・手順・戻し方は docs/gcp-sa-token.md。
 set -euo pipefail
 
@@ -68,12 +70,17 @@ fi
 [[ "$(cat "$test_root/etc/dotfiles-role" 2>/dev/null)" == dev ]] \
   || die "$test_root/etc/dotfiles-role が dev ではない（dev ディストリの中で実行してください）"
 
-# 名前 | 作業ユーザーが持っていた鍵 | その SA を使う gcloud の設定ディレクトリ
+# 名前 | 作業ユーザーが持っていた鍵 | その SA を使う gcloud の設定ディレクトリ | その中の configuration
+colab_sa="mlbot-colab"  # mlbot-dev の mlbot-remote（Colab）とバケットへの書き込みが使う SA
 accounts=(
-  "dev-infra-viewer|$home/.config/dev-infra/gcp-viewer-key.json|$home/.config/gcloud"
-  "dev-deployer|$home/.config/dev-deployer/gcp-deployer-key.json|$home/.config/dev-deployer/gcloud"
-  "hc-remote-runner|$home/.config/hc-remote/gcp-key.json|$home/.config/hc-remote/gcloud"
+  "dev-infra-viewer|$home/.config/dev-infra/gcp-viewer-key.json|$home/.config/gcloud|default"
+  "dev-deployer|$home/.config/dev-deployer/gcp-deployer-key.json|$home/.config/dev-deployer/gcloud|default"
+  "hc-remote-runner|$home/.config/hc-remote/gcp-key.json|$home/.config/hc-remote/gcloud|default"
+  "$colab_sa|$home/.config/mlbot/colab-sa.json|$home/.config/gcloud|mlbot-colab"
 )
+colab_sa_key="$home/.config/mlbot/colab-sa.json"
+mlbot_repo="$home/mlbot-dev"  # mlbot-dev の本体の checkout（token に対応した版かを見る）
+proc_dir="$test_root/proc"
 
 # ユーザー本人の Google のログイン（Colab 用の ADC。Issue #110）。root が refresh token から Colab の範囲だけの token を作る
 login_name="colab-user"
@@ -167,6 +174,81 @@ gcloud_has_account() {  # gcloud_has_account <設定ディレクトリ> <SA>: �
   [[ -n "$(as_user env CLOUDSDK_CONFIG="$1" "$gcloud_bin" auth list --filter="account:$2" --format='value(account)' 2>/dev/null)" ]]
 }
 
+db_has_key_residue() {  # db_has_key_residue <credentials.db>: 消した行の鍵が、読める形で残っている（SQLite は消した行の中身を残す）
+  [[ -f "$1" ]] || return 1
+  as_user /usr/bin/python3 -I - "$1" <<'PY' 2>/dev/null
+import sqlite3, sys
+marker = b"PRIVATE KEY-----"
+with open(sys.argv[1], "rb") as handle:
+    total = handle.read().count(marker)
+db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+live = 0
+for (table,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall():
+    for row in db.execute(f'SELECT * FROM "{table}"'):
+        for value in row:
+            data = value.encode() if isinstance(value, str) else value
+            live += data.count(marker) if isinstance(data, bytes) else 0
+sys.exit(0 if total > live else 1)
+PY
+}
+
+vacuum_db() {  # vacuum_db <credentials.db>: 今ある行だけで作り直す（作業ユーザーとして）
+  as_user /usr/bin/python3 -I - "$1" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1], timeout=30, isolation_level=None)
+db.execute("VACUUM")
+db.close()
+PY
+}
+
+key_users() {  # key_users: mlbot-colab の鍵を使っているかもしれないもの（1 行ずつ）。確かめられなければそれも 1 行にする
+  # 鍵を runtime に上げる版の mlbot-remote は、動いている間と出し直しのときに鍵のファイルを読み、runtime は上げた鍵で動く
+  /usr/bin/python3 -I - "$proc_dir" <<'PY' || printf '動いているプロセスの一覧（%s）を読めない\n' "$proc_dir"
+import os, sys
+proc = sys.argv[1]
+for pid in sorted((p for p in os.listdir(proc) if p.isdigit()), key=int):
+    try:
+        with open(os.path.join(proc, pid, "cmdline"), "rb") as handle:
+            args = [a.decode(errors="replace") for a in handle.read().split(b"\0") if a]
+    except OSError:
+        continue  # 見ている間に終わった
+    # `…/bin/mlbot-remote …`（python が動かす形も）と、`--detach` の見張り `python -m mlbot.remote.cli …`
+    script = any(os.path.basename(a) == "mlbot-remote" for a in args[:3])
+    module = any(a == "-m" and b == "mlbot.remote.cli" for a, b in zip(args, args[1:]))
+    if script or module:
+        print(f"動いている mlbot-remote: PID {pid}: {' '.join(args)[:160]}")
+PY
+  if [[ -x "$colab_link" ]]; then
+    local sessions
+    if sessions="$(as_user timeout 90 "$colab_link" --auth adc sessions 2>&1)"; then
+      grep -E '^\[(mlbot-[^]]*|\?[^]]*)\]' <<<"$sessions" | sed 's/^/動いている Colab の runtime: /' || true
+    else
+      printf 'Colab の runtime の一覧を読めない（%s --auth adc sessions）: %s\n' "$colab_link" "$(tail -n 1 <<<"$sessions")"
+    fi
+  elif [[ -e "$mlbot_repo" ]]; then
+    printf 'Colab の runtime の一覧を読めない（%s が無いか、実行できない）\n' "$colab_link"
+  fi
+  if [[ -f "$mlbot_repo/src/mlbot/remote/colab_backend.py" ]] \
+    && ! grep -q 'token_file' "$mlbot_repo/src/mlbot/remote/colab_backend.py"; then
+    printf '%s が token に対応する前の版（git -C %s pull --ff-only で main を最新にする）\n' "$mlbot_repo" "$mlbot_repo"
+  fi
+}
+
+require_idle_colab() {  # require_idle_colab <止まるときに付ける説明>: mlbot-colab の鍵を消してよいか。作業ユーザーの側に鍵が無ければ見ない
+  [[ -f "$colab_sa_key" ]] || return 0
+  local users
+  users="$(key_users)" || die "$colab_sa の鍵を使っているものを調べられなかった。$1"
+  if [[ -z "$users" ]]; then
+    same "$colab_sa: 鍵を使っている mlbot-remote・Colab の runtime はない"
+    return 0
+  fi
+  sed 's/^/  ! /' <<<"$users"
+  if ((apply)); then
+    die "$colab_sa の鍵を使っているかもしれないもの（上の ! の行）がある。終わるのを待ってから実行し直す。$1"
+  fi
+  printf '  (dry-run) --apply はここで止まる（上の ! の行が無くなってから実行する）\n'
+}
+
 token_left() {  # token_left <名前>: token の残り秒（無ければ -1）
   local expiry
   expiry="$(cat "$run_dir/$1/expiry" 2>/dev/null || true)"
@@ -213,7 +295,7 @@ import_keys() {  # import_keys [check]: check は確かめるだけ（何かを�
   local check="${1:-}" entry name user_key gcloud_dir email dest
   [[ -n "$check" ]] || step '鍵を root だけが読める所へ移す（まず写し、token が作れてから元を消す）'
   for entry in "${accounts[@]}"; do
-    IFS='|' read -r name user_key gcloud_dir <<<"$entry"
+    IFS='|' read -r name user_key gcloud_dir _ <<<"$entry"
     dest="$keys_dir/$name.json"
     if [[ ! -f "$user_key" ]]; then
       [[ -n "$check" ]] && continue
@@ -355,9 +437,10 @@ switch_gcloud() {
   # （CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE。mlbot-dev の Colab など）より優先され、その呼び出しまで別の SA で動かすため。
   # token は ~/.local/bin/gcloud が、呼び出し元が自分の資格情報を渡さないときだけ環境変数で渡す。
   step 'gcloud の中の鍵を消し、作業ユーザーの側の鍵を消す（token は ~/.local/bin/gcloud が渡す）'
-  local entry name user_key gcloud_dir sa
+  local entry name user_key gcloud_dir sa revoked=" "
+  require_idle_colab "$colab_sa の鍵は root の側に写してあり、作業ユーザーの側の鍵（どの SA のものも）は消していない"
   for entry in "${accounts[@]}"; do
-    IFS='|' read -r name user_key gcloud_dir <<<"$entry"
+    IFS='|' read -r name user_key gcloud_dir _ <<<"$entry"
     [[ -f "$keys_dir/$name.json" || -f "$user_key" ]] || continue
     sa="$name@$project.iam.gserviceaccount.com"
     if [[ -d "$gcloud_dir" ]]; then
@@ -366,6 +449,7 @@ switch_gcloud() {
         run "($user) CLOUDSDK_CONFIG=$gcloud_dir gcloud auth revoke $sa（手元の資格情報を消すだけ。GCP の鍵は消えない）" \
           as_user env CLOUDSDK_CONFIG="$gcloud_dir" "$gcloud_bin" auth revoke "$sa" --quiet
         if ((apply)) && [[ -d "$gcloud_dir/legacy_credentials/$sa" ]]; then as_user rm -rf "$gcloud_dir/legacy_credentials/$sa"; fi
+        revoked+="$gcloud_dir "
       else
         same "$gcloud_dir: $name の鍵は gcloud の中にない"
       fi
@@ -376,13 +460,28 @@ switch_gcloud() {
       run "rm $user_key（root の側に写した。古い鍵は admin で無効にする）" rm -f "$user_key"
     fi
   done
+  # auth revoke は credentials.db の行を消すだけで、鍵の中身はファイルの空きに読める形で残る。作り直して消す
+  local db seen=" "
+  for entry in "${accounts[@]}"; do
+    IFS='|' read -r _ _ gcloud_dir _ <<<"$entry"
+    db="$gcloud_dir/credentials.db"
+    [[ -f "$db" && "$seen" != *" $gcloud_dir "* ]] || continue
+    seen+="$gcloud_dir "
+    # dry-run では、これから revoke する所も作り直しの対象になる
+    if db_has_key_residue "$db" || { ((!apply)) && [[ "$revoked" == *" $gcloud_dir "* ]]; }; then
+      run "($user) VACUUM $db（消した鍵の中身が読める形で残っているので、作り直して消す）" vacuum_db "$db"
+      if ((apply)) && db_has_key_residue "$db"; then die "$db に、消した鍵の中身がまだ残っている"; fi
+    else
+      same "$db に、消した鍵の残りはない"
+    fi
+  done
 }
 
 check_tokens() {  # --apply で、作業ユーザーの側を変える前に、移す鍵すべての token ができたことを確かめる
   ((apply)) || return 0
   local entry name user_key
   for entry in "${accounts[@]}"; do
-    IFS='|' read -r name user_key _ <<<"$entry"
+    IFS='|' read -r name user_key _ _ <<<"$entry"
     [[ -f "$keys_dir/$name.json" || -f "$user_key" ]] || continue
     (($(token_left "$name") > 0)) \
       || die "$name の token が作れていない（journalctl -u gcp-sa-token-refresh.service を確かめる）。作業ユーザーの側（gcloud・鍵・リンク）は変えていない"
@@ -404,8 +503,8 @@ link_shim() {
 show_status() {
   step 'token の状態'
   local entry name left
-  for entry in "${accounts[@]}" "$login_name||"; do
-    IFS='|' read -r name _ _ <<<"$entry"
+  for entry in "${accounts[@]}" "$login_name|||"; do
+    IFS='|' read -r name _ _ _ <<<"$entry"
     [[ -f "$keys_dir/$name.json" ]] || continue
     left="$(token_left "$name")"
     if ((left > 0)); then printf '  %s: 残り %s 秒\n' "$name" "$left"; else printf '  %s: token がない\n' "$name"; fi
@@ -416,6 +515,7 @@ case "$mode" in
   install)
     import_keys check
     import_login check
+    require_idle_colab '何も変えていない'
     install_root_files
     import_keys
     import_login
@@ -428,8 +528,8 @@ case "$mode" in
     switch_colab  # token だけで Colab が動くことを確かめてから、colab のリンクを替え、ログインを消す
     ;;
   install-key)
-    [[ "$key_name" =~ ^(dev-infra-viewer|dev-deployer|hc-remote-runner)$ ]] \
-      || die "--install-key の名前は dev-infra-viewer・dev-deployer・hc-remote-runner のどれか: $key_name"
+    [[ "$key_name" =~ ^(dev-infra-viewer|dev-deployer|hc-remote-runner|mlbot-colab)$ ]] \
+      || die "--install-key の名前は dev-infra-viewer・dev-deployer・hc-remote-runner・mlbot-colab のどれか: $key_name"
     [[ -d "$keys_dir" ]] || die "$keys_dir がない。先に引数なし（dry-run）→ --apply で入れる"
     step "$key_name の新しい鍵を標準入力から入れる"
     incoming="$(mktemp)"
@@ -479,7 +579,7 @@ case "$mode" in
   uninstall)
     step '鍵を作業ユーザーの元の場所に戻し、gcloud の設定を鍵に戻す'
     for entry in "${accounts[@]}"; do
-      IFS='|' read -r name user_key gcloud_dir <<<"$entry"
+      IFS='|' read -r name user_key gcloud_dir configuration <<<"$entry"
       [[ -f "$keys_dir/$name.json" ]] || { same "$name: root の側に鍵がない"; continue; }
       if [[ -f "$user_key" ]] && cmp -s "$keys_dir/$name.json" "$user_key"; then
         same "$user_key"
@@ -489,8 +589,16 @@ case "$mode" in
       fi
       if [[ -d "$gcloud_dir" ]]; then
         unset_token_files "$gcloud_dir"
-        run "($user) CLOUDSDK_CONFIG=$gcloud_dir gcloud auth activate-service-account --key-file $user_key" \
-          as_user env CLOUDSDK_CONFIG="$gcloud_dir" "$gcloud_bin" auth activate-service-account --key-file "$user_key"
+        # activate-service-account は選んだ configuration の account を変える。default 以外の SA で default を変えないよう指定する
+        if [[ "$configuration" == default ]]; then
+          run "($user) CLOUDSDK_CONFIG=$gcloud_dir gcloud auth activate-service-account --key-file $user_key" \
+            as_user env CLOUDSDK_CONFIG="$gcloud_dir" "$gcloud_bin" auth activate-service-account --key-file "$user_key"
+        elif [[ -f "$gcloud_dir/configurations/config_$configuration" ]]; then
+          run "($user) CLOUDSDK_CONFIG=$gcloud_dir gcloud --configuration $configuration auth activate-service-account --key-file $user_key" \
+            as_user env CLOUDSDK_CONFIG="$gcloud_dir" "$gcloud_bin" --configuration "$configuration" auth activate-service-account --key-file "$user_key"
+        else
+          same "$gcloud_dir に configuration $configuration がない（gcloud には鍵を入れず、鍵のファイルだけを戻した）"
+        fi
       fi
     done
     restore_login

@@ -192,6 +192,49 @@ out="$(shim gcloud compute ssh vm -- --account=x)"
 [[ "$out" == "REAL token=$viewer project= args=compute ssh vm -- --account=x" ]] && ok '-- より後の引数は見ない' || ng "-- の後: $out"
 make_token dev-infra-viewer -10
 
+# PATH にこのスクリプトの写しが 2 つあっても（別の worktree の .local/bin）、本物の gcloud を動かす
+mkdir -p "$fixture/copy"
+cp "$repository_root/.local/bin/gcloud" "$fixture/copy/gcloud"
+out="$(shim "PATH=$fixture/copy:$fixture/shim:$fixture/real:/usr/bin:/bin" timeout 10 gcloud version 2>&1)" || true
+[[ "$out" == "REAL "*" args=version" ]] && ok 'shim の写しが PATH に 2 つあっても本物の gcloud を動かす' || ng "shim の写し: $out"
+
+# 10c. 既定の設定のディレクトリの configuration mlbot-colab（バケットへの書き込み）には mlbot-colab の token を渡す
+colab_sa_token="$tokens/mlbot-colab/token"
+colab_account=mlbot-colab@first-impression-490413.iam.gserviceaccount.com
+printf '[core]\naccount = %s\nproject = p\n' "$colab_account" >"$home/.config/gcloud/configurations/config_mlbot-colab"
+out="$(shim gcloud storage cp --configuration=mlbot-colab a gs://b)"
+[[ "$out" == "REAL token= project= args=storage cp --configuration=mlbot-colab a gs://b" ]] \
+  && ok 'mlbot-colab の鍵を移す前は何も渡さない（gcloud の中の鍵で動く）' || ng "mlbot-colab（移す前）: $out"
+make_token mlbot-colab 3000
+for case in \
+  'gcloud storage cp --configuration=mlbot-colab a gs://b' \
+  'gcloud --configuration mlbot-colab storage ls' \
+  'CLOUDSDK_ACTIVE_CONFIG_NAME=mlbot-colab gcloud storage ls'; do
+  read -r -a words <<<"$case"
+  out="$(shim "${words[@]}")"
+  [[ "$out" == "REAL token=$colab_sa_token project= "* ]] && ok "mlbot-colab の token を渡す: $case" || ng "mlbot-colab: $case → $out"
+done
+printf 'mlbot-colab' >"$home/.config/gcloud/active_config"
+out="$(shim gcloud storage ls)"
+[[ "$out" == "REAL token=$colab_sa_token project= args=storage ls" ]] && ok 'active_config が mlbot-colab なら mlbot-colab の token を渡す' || ng "active_config mlbot-colab: $out"
+printf 'default' >"$home/.config/gcloud/active_config"
+for case in \
+  'CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=/k.json gcloud --configuration=mlbot-colab storage ls' \
+  'gcloud --configuration=mlbot-colab --account=x@y storage ls' \
+  "CLOUDSDK_CONFIG=$home/.config/dev-deployer/gcloud gcloud --configuration=mlbot-colab storage ls"; do
+  read -r -a words <<<"$case"
+  out="$(shim "${words[@]}")"
+  [[ "$out" == "REAL token= project= "* ]] && ok "mlbot-colab の token を渡さない: $case" || ng "mlbot-colab と自分の資格情報: $case → $out"
+done
+# 選んだ configuration の中身（account・鍵）を見る。default の中身ではない
+printf '[core]\naccount = x@first-impression-490413.iam.gserviceaccount.com\n' >"$home/.config/gcloud/configurations/config_mlbot-colab"
+out="$(shim gcloud --configuration=mlbot-colab storage ls)"
+[[ "$out" == "REAL token= project= "* ]] && ok 'configuration mlbot-colab の account が別の主体なら渡さない' || ng "mlbot-colab の account: $out"
+printf '[auth]\ncredential_file_override = /x\n' >"$home/.config/gcloud/configurations/config_mlbot-colab"
+out="$(shim gcloud --configuration=mlbot-colab storage ls)"
+[[ "$out" == "REAL token= project= "* ]] && ok 'configuration mlbot-colab に鍵があれば渡さない' || ng "mlbot-colab の鍵: $out"
+rm "$home/.config/gcloud/configurations/config_mlbot-colab"
+
 # 10b. token を使わないコマンド（config・version）は、期限が切れていても確かめずに動かす
 status=0; out="$(shim gcloud --project p config get account)" || status=$?
 [[ $status == 0 && "$out" == "REAL token= project= args=--project p config get account" ]] \
@@ -203,6 +246,13 @@ rm -rf "$home/.config/gcloud"; make_token dev-infra-viewer 3000
 out="$(shim gcloud run jobs list)"
 [[ "$out" == "REAL token=$viewer project=first-impression-490413 args=run jobs list" ]] \
   && ok 'sandbox では dev-infra-viewer の token を環境変数で渡す' || ng "sandbox: $out"
+# sandbox で configuration mlbot-colab を明示した呼び出しには、mlbot-colab の token を渡す
+make_token mlbot-colab 3000
+out="$(shim gcloud storage cp --configuration=mlbot-colab a gs://b)"
+[[ "$out" == "REAL token=$colab_sa_token project=first-impression-490413 args=storage cp --configuration=mlbot-colab a gs://b" ]] \
+  && ok 'sandbox でも --configuration=mlbot-colab には mlbot-colab の token を渡す' || ng "sandbox と mlbot-colab: $out"
+out="$(shim gcloud --configuration=other storage ls)"
+[[ "$out" == "REAL token= project= "* ]] && ok 'sandbox で知らない configuration には渡さない' || ng "sandbox と other: $out"
 # sandbox でも、鍵を渡す呼び出しには渡さない
 out="$(shim CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=/k.json gcloud storage ls)"
 [[ "$out" == "REAL token= project= args=storage ls" ]] && ok 'sandbox でも鍵を渡す呼び出しには渡さない' || ng "sandbox と鍵: $out"
