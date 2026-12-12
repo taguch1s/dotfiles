@@ -189,7 +189,7 @@ export default class SupervisorBoard extends View {
       .on_mouse_up("left", (e, cx) => {
         const d = this.downAt;
         this.downAt = null;
-        if (d && Math.hypot(e.position.x - d.x, e.position.y - d.y) > 4) return;
+        if (!d || Math.hypot(e.position.x - d.x, e.position.y - d.y) > 4) return;
         open ? this.expanded.delete(id) : this.expanded.add(id);
         cx.notify();
       })
