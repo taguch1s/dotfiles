@@ -358,6 +358,9 @@ fi
 section "service account の鍵: ${key_file}（0600、ディレクトリは 0700）"
 if [[ -s "$key_file" ]]; then
   info "既にある（作り直すときは docs/infra-credentials.md の「鍵の作り直し」と同じ形）"
+elif [[ -n "$(read_gcloud iam service-accounts keys list --iam-account="$sa_email" --project "$project" --managed-by=user \
+  --format='value(name.basename(),disabled)' | grep -v 'True$')" ]]; then
+  info "有効な鍵が GCP にある。dev の root が持っているので作らない（作り直すときは wsl/admin/rotate-dev-keys.sh。docs/gcp-sa-token.md）"
 elif ((apply)); then
   (umask 077 && mkdir -p "$key_dir")
   chmod 700 "$key_dir"

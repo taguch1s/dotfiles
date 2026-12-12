@@ -36,6 +36,7 @@ bash "$root/tests/test_setup_dev_infra_viewer_gcp.sh"
 bash "$root/tests/test_setup_dev_deployer_gcp.sh"
 bash "$root/tests/test_verify_dev_boundary.sh"
 bash "$root/tests/test_setup_gcp_sa_token.sh"
+bash "$root/tests/test_rotate_dev_keys.sh"
 socket_test test_gcloud_shim.sh
 PYTHONDONTWRITEBYTECODE=1 python3 "$root/tests/test_gcp_sa_token_refresh.py"
 if [[ -n "$unix_socket_denied" ]]; then

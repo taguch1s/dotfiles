@@ -3,13 +3,12 @@
 # （dotfiles Issue #107）。Windows 側から root で実行する。引数なしは dry-run（変更を表示するだけ）:
 #   wsl -d dev -u root -- bash /home/issei/dotfiles-main/wsl/dev/setup-gcp-sa-token.sh
 #   wsl -d dev -u root -- bash /home/issei/dotfiles-main/wsl/dev/setup-gcp-sa-token.sh --apply
-# 鍵の作り直しで admin から新しい鍵を渡すとき（標準入力に鍵の JSON）:
-#   ... | wsl -d dev -u root -- bash /home/issei/dotfiles-main/wsl/dev/setup-gcp-sa-token.sh --install-key dev-deployer --apply
+# 鍵の作り直しは admin の wsl/admin/rotate-dev-keys.sh が行う（下の --key-status・--install-key・--verify-key をここに頼む）。
 # 戻すとき: --uninstall（dry-run）→ --uninstall --apply。
 # ユーザー本人の Google のログイン（Colab 用の ADC）も root の側へ移し、Colab の範囲だけの 1 時間の token で動かす
 # （Issue #110。token だけで Colab が動くことを確かめてから、作業ユーザーの側のログインを消す）。
-# mlbot-colab（mlbot-dev の Colab の job とバケットへの書き込み）の鍵は、それを使っている mlbot-remote・Colab の runtime が
-# 動いている間は移さずに止まる。
+# mlbot-colab（mlbot-dev の Colab の job とバケットへの書き込み）の鍵は、それを使う版の mlbot-remote・Colab の runtime が
+# 動いている間は移さずに止まる（token で動く版の job は動いたままでよい）。
 # 何度実行しても同じ状態になる。設計・手順・戻し方は docs/gcp-sa-token.md。
 set -euo pipefail
 
@@ -17,11 +16,15 @@ usage() {
   cat <<'EOF'
 Usage: setup-gcp-sa-token.sh [--apply]
        setup-gcp-sa-token.sh --install-key NAME [--apply]   (標準入力に SA の鍵の JSON)
+       setup-gcp-sa-token.sh --key-status NAME             (読むだけ)
+       setup-gcp-sa-token.sh --verify-key NAME             (読むだけ)
        setup-gcp-sa-token.sh --uninstall [--apply]
        setup-gcp-sa-token.sh --uninstall-login [--apply]
 
 --apply            変更する（付けなければ dry-run で、変更を表示するだけ）
 --install-key      admin で作った NAME の SA の鍵を標準入力から root の置き場所に入れ、token を作り直す
+--key-status       NAME の root の鍵の ID と、作り直しを待つ理由を 1 行ずつ表示する（鍵の中身は出さない）
+--verify-key       NAME の今の鍵で作った token で、作業ユーザーの gcloud の読み取りが通るかを確かめる
 --uninstall        入れたものを外し、鍵とログインを作業ユーザーの元の場所に戻す（戻し方）
 --uninstall-login  ユーザー本人のログイン（Colab 用）だけを元の場所に戻し、colab を uv tool のものに戻す（SA の token はそのまま）
 EOF
@@ -38,6 +41,7 @@ while (($#)); do
   case "$1" in
     --apply) apply=1; shift ;;
     --install-key) (($# >= 2)) || die '--install-key に名前を指定してください'; mode=install-key; key_name="$2"; shift 2 ;;
+    --key-status|--verify-key) (($# >= 2)) || die "$1 に名前を指定してください"; mode="${1#--}"; key_name="$2"; shift 2 ;;
     --uninstall) mode=uninstall; shift ;;
     --uninstall-login) mode=uninstall-login; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -117,6 +121,19 @@ except (OSError, ValueError):
     sys.exit(1)
 if isinstance(data, dict) and data.get("type") == "service_account" and isinstance(data.get("client_email"), str):
     print(data["client_email"])
+PY
+}
+
+key_id() {  # key_id <鍵の JSON>: 鍵の ID（private_key_id）。中身は出さない
+  /usr/bin/python3 -I - "$1" <<'PY' 2>/dev/null
+import json, re, sys
+try:
+    value = json.load(open(sys.argv[1], encoding="utf-8-sig")).get("private_key_id")
+except (OSError, ValueError, AttributeError):
+    sys.exit(1)
+if not isinstance(value, str) or not re.fullmatch(r"[0-9A-Za-z_-]{1,64}", value):
+    sys.exit(1)
+print(value)
 PY
 }
 
@@ -201,33 +218,81 @@ db.close()
 PY
 }
 
+old_colab_runtimes() {  # 古い鍵を持っているかもしれない Colab の runtime（1 行ずつ）。token だけで動く runtime は出さない
+  # mlbot-remote は、token で動く runtime の job の記録（runs/remote/<job>/record.json）の handle に auth: token と session を書く
+  if [[ ! -x "$colab_link" ]]; then
+    [[ ! -e "$mlbot_repo" ]] || printf 'Colab の runtime の一覧を読めない（%s が無いか、実行できない）\n' "$colab_link"
+    return 0
+  fi
+  local sessions
+  if ! sessions="$(as_user timeout 90 "$colab_link" --auth adc sessions 2>&1)"; then
+    printf 'Colab の runtime の一覧を読めない（%s --auth adc sessions）: %s\n' "$colab_link" "$(tail -n 1 <<<"$sessions")"
+    return 0
+  fi
+  as_user /usr/bin/python3 -I -c '
+import glob, json, os, re, sys
+token = set()
+for path in glob.glob(os.path.join(sys.argv[1], "runs/remote/*/record.json")):
+    try:
+        with open(path) as handle:
+            job = json.load(handle).get("handle")
+    except (OSError, ValueError, AttributeError):
+        continue
+    if isinstance(job, dict) and job.get("auth") == "token":
+        token.add(job.get("session"))
+for name in re.findall(r"^\[(mlbot-[^\]]*|\?[^\]]*)\]", sys.argv[2], re.M):
+    if name not in token:
+        print(f"古い鍵を持っているかもしれない Colab の runtime: {name}")
+' "$mlbot_repo" "$sessions" || printf 'Colab の job の記録を読めない（%s/runs/remote）\n' "$mlbot_repo"
+}
+
 key_users() {  # key_users: mlbot-colab の鍵を使っているかもしれないもの（1 行ずつ）。確かめられなければそれも 1 行にする
-  # 鍵を runtime に上げる版の mlbot-remote は、動いている間と出し直しのときに鍵のファイルを読み、runtime は上げた鍵で動く
+  # 鍵を runtime に上げる版の mlbot-remote は、動いている間と出し直しのときに鍵のファイルを読み、runtime は上げた鍵で動く。
+  # token に対応した版（gcs_token.py がある）は、呼び出しのたびに token の置き場所を先に見るので、動いたまま切り替えられる
   /usr/bin/python3 -I - "$proc_dir" <<'PY' || printf '動いているプロセスの一覧（%s）を読めない\n' "$proc_dir"
 import os, sys
 proc = sys.argv[1]
+
+
+def read(*path):
+    with open(os.path.join(proc, *path), "rb") as handle:
+        return handle.read()
+
+
+def uses_tokens(pid, args):
+    """token に対応した版の checkout で、その版になった後に始まったか（分からなければ False）。"""
+    root = next((a.split("/.venv/bin/")[0] for a in args[:3] if "/.venv/bin/" in a), None)
+    try:
+        boot = next(int(line.split()[1]) for line in read("stat").decode().splitlines() if line.startswith("btime "))
+        ticks = int(read(pid, "stat").decode(errors="replace").rpartition(")")[2].split()[19])
+        started = boot + ticks / os.sysconf("SC_CLK_TCK")
+        return root is not None and os.stat(os.path.join(root, "src/mlbot/remote/gcs_token.py")).st_mtime < started
+    except (OSError, ValueError, IndexError, StopIteration):
+        return False
+
+
+found, parents = [], set()
 for pid in sorted((p for p in os.listdir(proc) if p.isdigit()), key=int):
     try:
-        with open(os.path.join(proc, pid, "cmdline"), "rb") as handle:
-            args = [a.decode(errors="replace") for a in handle.read().split(b"\0") if a]
+        args = [a.decode(errors="replace") for a in read(pid, "cmdline").split(b"\0") if a]
     except OSError:
         continue  # 見ている間に終わった
     # `…/bin/mlbot-remote …`（python が動かす形も）と、`--detach` の見張り `python -m mlbot.remote.cli …`
     script = any(os.path.basename(a) == "mlbot-remote" for a in args[:3])
     module = any(a == "-m" and b == "mlbot.remote.cli" for a, b in zip(args, args[1:]))
     if script or module:
-        print(f"動いている mlbot-remote: PID {pid}: {' '.join(args)[:160]}")
+        found.append((pid, args))
+        try:
+            parents.add(read(pid, "stat").decode(errors="replace").rpartition(")")[2].split()[1])
+        except (OSError, IndexError):
+            pass
+for pid, args in found:
+    if os.path.basename(args[0]) == "uv" and pid in parents:
+        continue  # `uv run mlbot-remote …`。中の python を見る
+    if not uses_tokens(pid, args):
+        print(f"鍵を使う版の mlbot-remote: PID {pid}: {' '.join(args)[:160]}")
 PY
-  if [[ -x "$colab_link" ]]; then
-    local sessions
-    if sessions="$(as_user timeout 90 "$colab_link" --auth adc sessions 2>&1)"; then
-      grep -E '^\[(mlbot-[^]]*|\?[^]]*)\]' <<<"$sessions" | sed 's/^/動いている Colab の runtime: /' || true
-    else
-      printf 'Colab の runtime の一覧を読めない（%s --auth adc sessions）: %s\n' "$colab_link" "$(tail -n 1 <<<"$sessions")"
-    fi
-  elif [[ -e "$mlbot_repo" ]]; then
-    printf 'Colab の runtime の一覧を読めない（%s が無いか、実行できない）\n' "$colab_link"
-  fi
+  old_colab_runtimes
   if [[ -f "$mlbot_repo/src/mlbot/remote/colab_backend.py" ]] \
     && ! grep -q 'token_file' "$mlbot_repo/src/mlbot/remote/colab_backend.py"; then
     printf '%s が token に対応する前の版（git -C %s pull --ff-only で main を最新にする）\n' "$mlbot_repo" "$mlbot_repo"
@@ -239,7 +304,7 @@ require_idle_colab() {  # require_idle_colab <止まるときに付ける説明>
   local users
   users="$(key_users)" || die "$colab_sa の鍵を使っているものを調べられなかった。$1"
   if [[ -z "$users" ]]; then
-    same "$colab_sa: 鍵を使っている mlbot-remote・Colab の runtime はない"
+    same "$colab_sa: 鍵を使う mlbot-remote・Colab の runtime はない"
     return 0
   fi
   sed 's/^/  ! /' <<<"$users"
@@ -510,6 +575,50 @@ show_status() {
     if ((left > 0)); then printf '  %s: 残り %s 秒\n' "$name" "$left"; else printf '  %s: token がない\n' "$name"; fi
   done
 }
+
+if [[ "$mode" == key-status || "$mode" == verify-key ]]; then  # 読むだけ。wsl/admin/rotate-dev-keys.sh が出力を読む
+  user_key="" gcloud_dir="" configuration=""
+  for entry in "${accounts[@]}"; do
+    [[ "${entry%%|*}" != "$key_name" ]] || IFS='|' read -r _ user_key gcloud_dir configuration <<<"$entry"
+  done
+  [[ -n "$user_key" ]] || die "--$mode の名前が違う: $key_name"
+  key="$keys_dir/$key_name.json"
+  sa="$key_name@$project.iam.gserviceaccount.com"
+  if [[ "$mode" == key-status ]]; then
+    if [[ -f "$key" ]]; then
+      id="$(key_id "$key")" || die "$key の鍵の ID を読めない"
+      printf 'key_id\t%s\n' "$id"
+    else
+      printf 'key_id\t\n'
+    fi
+    [[ ! -f "$user_key" ]] || printf 'wait\t作業ユーザーの側に鍵がまだある: %s\n' "$user_key"
+    if gcloud_has_account "$gcloud_dir" "$sa"; then printf 'wait\t作業ユーザーの gcloud の中に鍵がまだある: %s\n' "$gcloud_dir"; fi
+    for left in "$key.prev" "$run_dir/.$key_name.prev"; do
+      [[ ! -e "$left" ]] || printf 'wait\t前の --install-key の途中のものが残っている: %s\n' "$left"
+    done
+    [[ "$key_name" != "$colab_sa" ]] || old_colab_runtimes | sed 's/^/wait\t/'
+    printf 'end\n'  # 途中で切れた出力と見分ける
+    exit 0
+  fi
+  [[ -f "$key" ]] || die "$key がない"
+  [[ "$(cat "$run_dir/$key_name/key_mtime" 2>/dev/null)" == "$(stat -c %Y "$key")" ]] && (($(token_left "$key_name") > 0)) \
+    || die "$key_name の token が、今の鍵で作ったものではない（journalctl -u gcp-sa-token-refresh.service）"
+  if [[ "$key_name" == "$colab_sa" ]]; then
+    reading=(storage ls "gs://mlbot-data-$project/remote/")
+  elif [[ "$key_name" == hc-remote-runner ]]; then
+    reading=(compute zones list --filter=name=asia-northeast1-a)
+  else
+    reading=(run jobs list --region=asia-northeast1 --limit=1)
+  fi
+  # token の置き場所を明示する（ほかの資格情報で通ったものを、新しい鍵で通ったと取り違えない）
+  if ! result="$(as_user env CLOUDSDK_CONFIG="$gcloud_dir" CLOUDSDK_AUTH_ACCESS_TOKEN_FILE="$run_dir/$key_name/token" \
+    timeout 120 "${GCP_SA_TOKEN_SHIM:-$home/.local/bin/gcloud}" --configuration="$configuration" --project="$project" "${reading[@]}" </dev/null 2>&1)"; then
+    tail -n 5 <<<"$result" >&2
+    die "$key_name の token で gcloud ${reading[*]} が通らない"
+  fi
+  printf 'OK   %s: 鍵 %s で作った token で gcloud %s が通った\n' "$key_name" "$(key_id "$key")" "${reading[*]}"
+  exit 0
+fi
 
 case "$mode" in
   install)

@@ -33,7 +33,9 @@ case "$1 $2" in
   "iam service-accounts")
     case "$3" in
       describe) has sa && { echo "$4"; exit 0; }; echo 'NOT_FOUND' >&2; exit 1 ;;
-      keys) printf '{"type": "service_account"}\n' >"$5"; exit 0 ;;
+      keys)
+        if [[ "$4" == list ]]; then has active-key && printf 'abc\t\n'; has disabled-key && printf 'def\tTrue\n'; exit 0; fi
+        printf '{"type": "service_account"}\n' >"$5"; exit 0 ;;
     esac
     exit 0 ;;
   "projects get-iam-policy")
@@ -152,6 +154,12 @@ log="$fixture/case$case_no.log"; : >"$log"
 HOME="$existing_home" PATH="$fixture/bin:$PATH" FAKE_LOG="$log" FAKE_STATE="$fixture/case$case_no/state" \
   DOTFILES_ROLE_FILE=/nonexistent bash "$setup" --apply >/dev/null 2>&1 || ng '鍵が既にあるときの --apply'
 check '鍵が既にあれば作らない' not_called '^iam service-accounts keys create'
+
+# 鍵のファイルが admin に無くても、有効な鍵が GCP にあれば作らない（dev の root が持っている。rotate-dev-keys.sh の後）
+run_setup sa active-key disabled-key -- --apply
+check '有効な鍵が GCP にあれば作らない' bash -c '[[ "$1" == 0 ]] && ! grep -q "keys create" "$2"' _ "$status" "$log"
+run_setup sa disabled-key -- --apply
+check '無効な鍵だけなら作る' called '^iam service-accounts keys create'
 
 # 4. 既定のロールに付けない権限が入っている（Google がロールを広げた）: 付与せずに止める
 for perm in secretmanager.versions.access storage.objects.create storage.objects.update storage.objects.delete \

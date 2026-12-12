@@ -251,14 +251,15 @@ gcloud policy-intelligence troubleshoot-policy iam //cloudresourcemanager.google
 
 組織に属さない project なので、SA の鍵の有効期限は強制できません。`verify-dev-boundary.sh` は、dev の root の鍵の日付（`/run/gcp-sa-token/<名前>/key_mtime`）が 90 日より古いと `WARN` を出します（NG ではなく、終了コードも変わらない。D-20261129-0124-4）。日数は鍵のファイルの更新時刻（admin から渡した日）で数え、環境変数 `DEV_KEY_MAX_AGE_DAYS` で変えられます。
 
-### 作り直す（admin で新しい鍵を作って dev の root に渡し、古い鍵を消す）
+### 作り直す（新しい鍵を dev の root に渡し、古い鍵を無効にする）
 
-[gcp-sa-token.md](gcp-sa-token.md) の「ユーザーの手順」の 3 です（`dev-deployer` の例と、`dev-infra-viewer` への読み替え）。新しい鍵は作業ユーザーの場所を通さず、`setup-gcp-sa-token.sh --install-key` で dev の root に渡します。hc-remote の鍵は [hc-remote-gcp.md](hc-remote-gcp.md) の「鍵の作り直し・無効化」です。
+[gcp-sa-token.md](gcp-sa-token.md) の「ユーザーの手順」の 3 です（PowerShell から `wsl/admin/rotate-dev-keys.sh` を実行する。`dev-infra-viewer`・`dev-deployer`・`mlbot-colab` をまとめて扱う）。新しい鍵は作業ユーザーの場所を通さずに dev の root に渡します。hc-remote の鍵は [hc-remote-gcp.md](hc-remote-gcp.md) の「鍵の作り直し・無効化」です。
 
 ### すぐ止める（漏れたと思われるとき、admin）
 
 ```bash
-gcloud iam service-accounts keys disable "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["private_key_id"])' ~/.config/dev-infra/gcp-viewer-key.json)" --iam-account=dev-infra-viewer@first-impression-490413.iam.gserviceaccount.com
+gcloud iam service-accounts keys list --iam-account=dev-infra-viewer@first-impression-490413.iam.gserviceaccount.com --managed-by=user
+gcloud iam service-accounts keys disable <一覧の ID> --iam-account=dev-infra-viewer@first-impression-490413.iam.gserviceaccount.com
 ```
 
 `gcloud iam service-accounts keys enable` で戻せます。戻さないなら、上の「作り直す」を行います。無効にした後、dev の root は新しい token を作れなくなりますが、作り済みの token は最大 1 時間使える場合があるものとして扱います（[gcp-sa-token.md](gcp-sa-token.md) の「鍵の作り直し・無効化」）。
