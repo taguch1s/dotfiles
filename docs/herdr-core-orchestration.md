@@ -81,7 +81,7 @@ supervisor（dev、role=supervisor、親なし）
 
 | ファイル | 内容 |
 | --- | --- |
-| [hc-claude](../.local/bin/hc-claude) | 監督役・ワーカーの起動ラッパー。`/etc/dotfiles-role` が `dev` のときだけ `claude --model <fable|opus|sonnet> --effort <high|medium> --permission-mode bypassPermissions --settings session-settings.json --disallowed-tools <役割が使わない道具> --append-system-prompt-file <role>-prompt.md` を exec し（外す道具は下記「使わない道具と skill を外す」）（effort は監督役 high・ワーカー medium。ワーカーは `hc-claude worker --effort <low|medium|high|xhigh|max>` で替えられる。下記「ワーカーの effort」。モデルは、監督役の既定が fable で `hc-claude supervisor --model opus` で opus、ワーカーの既定が opus で `hc-claude worker --model sonnet` で sonnet を選べる。下記「監督役のモデル」「ワーカーのモデル」）、それ以外（admin）では起動を拒否する |
+| [hc-claude](../.local/bin/hc-claude) | 監督役・ワーカーの起動ラッパー。`/etc/dotfiles-role` が `dev` のときだけ `claude --model <fable|opus|sonnet> --effort <high|medium> --permission-mode bypassPermissions --settings session-settings.json --disallowed-tools <役割が使わない道具> --append-system-prompt-file <role>-prompt.md` を exec し（外す道具は下記「使わない道具と skill を外す」）（effort は監督役 high・ワーカー medium。ワーカーは `hc-claude worker --effort <low|medium|high|xhigh|max>` で替えられる。下記「ワーカーの effort」。モデルは、監督役の既定が opus で `hc-claude supervisor --model fable` で fable、ワーカーの既定が opus で `hc-claude worker --model sonnet` で sonnet を選べる。下記「監督役のモデル」「ワーカーのモデル」）、それ以外（admin）では起動を拒否する |
 | [hc-supervisor](../.local/bin/hc-supervisor) | 監督役の起動・状態表示・停止・作り直し。dev でだけ起動する |
 | [hc-permission](../.local/bin/hc-permission) | 事故よけの deny リスト（`hook` / `check`） |
 | [templates/claude-supervisor.md](../.config/herdr-core/templates/claude-supervisor.md) / [claude-worker.md](../.config/herdr-core/templates/claude-worker.md) / [claude-worker-high.md](../.config/herdr-core/templates/claude-worker-high.md) / [claude-worker-sonnet.md](../.config/herdr-core/templates/claude-worker-sonnet.md) | `hc run` のテンプレート（`command: hc-claude supervisor|worker`、Sonnet のワーカーは `hc-claude worker --model sonnet`、effort high は `--model opus --effort high`） |
@@ -182,11 +182,11 @@ claude-token-metrics report --by task --since "$(date +%F)"   # <repo>#<n> の�
 
 ### 監督役のモデル
 
-- 監督役のモデルは Fable（既定）か Opus で、起動のときに選びます（ユーザーの判断、2026-11-27。それまでは opus 固定）。
-- `hc-supervisor start --model <fable|opus>` で選びます。fable はテンプレート `claude-supervisor`、opus は `claude-supervisor-opus`（`hc-claude supervisor --model opus`）で起動し、terminal のラベル `model` に残します。`hc-claude` は、許可しない名前を警告して fable で起動します。
+- 監督役のモデルは Opus（既定）か Fable で、起動のときに選びます（ユーザーの判断、2026-12-12。2026-11-27 から fable だったのを戻した）。
+- `hc-supervisor start --model <opus|fable>` で選びます。opus はテンプレート `claude-supervisor`、fable は `claude-supervisor-fable`（`hc-claude supervisor --model fable`）で起動し、terminal のラベル `model` に残します。`hc-claude` は、許可しない名前を警告して opus で起動します。
 - 監督役が fable のとき、`hc-claude` は `--fallback-model opus` を足します。過負荷やモデルが使えないときは、そのターンだけ Opus に切り替わります。[docs の Fallback model chains](https://code.claude.com/docs/en/model-config) は rate-limit・billing のエラーでは切り替わらないとしているので、使用上限では切り替わらない見込みです。opus の監督役とワーカーには足しません。この変更より前に起動した監督役には、`hc-claude` を起動し直す（`hc-supervisor stop` → `start`）まで効きません。
 - 監督役が fable で使用上限に当たって止まると、Claude Code の `StopFailure` hook（`session-settings.json`、matcher `rate_limit`）が `hc-supervisor on-limit` を呼び、引き継ぎを頼まずに opus で作り直します（`restart --after-limit`。同じ terminal のまま、最初の依頼は `【上限で作り直し】`）。opus の監督役とワーカーでは作り直しません。どちらも `~/.local/share/hc-supervisor/restart.log` に `on-limit:` の行を残します。Fable に戻すのは自動にしないので、上限が戻ったら手で `hc-supervisor restart --model fable` を実行します（#82）。
-- `hc-supervisor restart --model <fable|opus>` は、同じ terminal のままモデルも替えます（`<状態>/<tN>.model` に名前を書き、`hc-claude` が起動し直す claude に渡す）。`--model` を付けなければ、いまのモデルのままです。terminal を作り直す場合は、ラベル `model`（無い・不正なら fable）で起動します。
+- `hc-supervisor restart --model <opus|fable>` は、同じ terminal のままモデルも替えます（`<状態>/<tN>.model` に名前を書き、`hc-claude` が起動し直す claude に渡す）。`--model` を付けなければ、いまのモデルのままです。terminal を作り直す場合は、ラベル `model`（無い・不正なら opus）で起動します。
 - モデルを選べるようになる前に起動した監督役は、同じ terminal のままではモデルを替えられません（古い `hc-claude` が動いているため）。`hc-supervisor stop` → `hc-supervisor start --model ...` で起動し直します。
 
 ### ワーカーのモデル

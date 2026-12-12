@@ -36,7 +36,7 @@ expected="--model opus --effort medium --permission-mode bypassPermissions --set
 [[ "$(args)" == "$expected" ]] && ok 'dev: ワーカーを effort medium・bypassPermissions・hc 用 settings・役割のプロンプトで起動する' \
   || ng "ワーカーの引数が違う: $(args)"
 "$launcher" supervisor
-[[ "$(args)" == "--model fable --effort high "*"--append-system-prompt-file $config/supervisor-prompt.md --fallback-model opus" ]] && ok 'dev: 監督役は fable・effort high・監督役のプロンプトで起動する' \
+[[ "$(args)" == "--model opus --effort high "*"--append-system-prompt-file $config/supervisor-prompt.md" ]] && ok 'dev: 監督役は opus・effort high・監督役のプロンプトで起動する' \
   || ng "監督役の引数が違う: $(args)"
 [[ "$(args)" == *"--settings $config/session-settings.json --disallowed-tools $supervisor_deny --append-system-prompt-file "* ]] \
   && ok '道具: 監督役は使わない道具だけを外す' || ng "監督役の外す道具が違う: $(args)"
@@ -53,11 +53,11 @@ EOF
 
 # 監督役が fable のときだけ --fallback-model opus を足す（opus の監督役とワーカーには足さない）。
 fallback=" --fallback-model opus"
-"$launcher" supervisor '依頼文'
+"$launcher" supervisor --model fable '依頼文'
 [[ "$(args)" == *"/supervisor-prompt.md$fallback 依頼文" ]] && ok '切り替え先: 監督役の fable には --fallback-model opus を足す' \
   || ng "監督役 fable の切り替え先が違う: $(args)"
-"$launcher" supervisor --model opus '依頼文'
-[[ "$(args)" != *--fallback-model* ]] && ok '切り替え先: 監督役の opus には足さない' || ng "監督役 opus に切り替え先が付いた: $(args)"
+"$launcher" supervisor '依頼文'
+[[ "$(args)" != *--fallback-model* ]] && ok '切り替え先: 監督役の opus（既定）には足さない' || ng "監督役 opus に切り替え先が付いた: $(args)"
 worker_bad=0
 for m in opus sonnet; do
   "$launcher" worker --model "$m" '依頼文'
@@ -83,13 +83,13 @@ done
 [[ "$bad_ok" == 1 ]] && ok 'モデル: 許可しない名前（opus・sonnet 以外）は警告して opus で起動する（起動は止めない）'
 "$launcher" supervisor --model opus 2>"$fixture/err"
 [[ "$(args)" == "--model opus --effort high "*"--append-system-prompt-file $config/supervisor-prompt.md" && ! -s "$fixture/err" ]] \
-  && ok 'モデル: 監督役は --model opus で opus を使う（既定は fable）' || ng "監督役の --model opus の扱いが違う: $(args) / $(cat "$fixture/err")"
+  && ok 'モデル: 監督役は --model opus で opus を使う（既定）' || ng "監督役の --model opus の扱いが違う: $(args) / $(cat "$fixture/err")"
 "$launcher" supervisor --model=fable 2>"$fixture/err"
 [[ "$(args)" == "--model fable --effort high "* && ! -s "$fixture/err" ]] \
   && ok 'モデル: 監督役は --model=fable を明示できる' || ng "監督役の --model=fable の扱いが違う: $(args) / $(cat "$fixture/err")"
 "$launcher" supervisor --model sonnet 2>"$fixture/err"
-[[ "$(args)" == "--model fable --effort high "* && "$(args)" != *sonnet* ]] && grep -q '許可していないモデルなので、fable を使います' "$fixture/err" \
-  && ok 'モデル: 監督役に許可しないモデルは、警告して既定の fable で起動する' || ng "監督役の --model の扱いが違う: $(args) / $(cat "$fixture/err")"
+[[ "$(args)" == "--model opus --effort high "* && "$(args)" != *sonnet* ]] && grep -q '許可していないモデルなので、opus を使います' "$fixture/err" \
+  && ok 'モデル: 監督役に許可しないモデルは、警告して既定の opus で起動する' || ng "監督役の --model の扱いが違う: $(args) / $(cat "$fixture/err")"
 
 # effort: ワーカーだけ役割の直後の --effort で替えられる（#53）。既定は medium、値は claude --effort が受け付ける全部。
 effort_tail() { printf '%s' "--effort $1 --permission-mode bypassPermissions --settings $config/session-settings.json --disallowed-tools $worker_deny --append-system-prompt-file $config/worker-prompt.md"; }
@@ -117,19 +117,19 @@ done
 "$launcher" supervisor --effort low --model opus 2>"$fixture/err"
 [[ "$(args)" == "--model opus --effort high "*"/supervisor-prompt.md" && "$(args)" != *"--effort low"* ]] && grep -q '監督役の effort は high のまま' "$fixture/err" \
   && ok 'effort: 監督役への --effort は警告して無視する（high のまま）' || ng "監督役の --effort の扱いが違う: $(args) / $(cat "$fixture/err")"
-python3 - "$repository_root/.config/herdr-core/templates/claude-supervisor.md" "$repository_root/.config/herdr-core/templates/claude-supervisor-opus.md" \
-  "$repository_root/dotfiles.toml" <<'PY' && ok 'テンプレート: claude-supervisor は fable（--model なし）、claude-supervisor-opus は --model opus、どちらも link する' \
+python3 - "$repository_root/.config/herdr-core/templates/claude-supervisor.md" "$repository_root/.config/herdr-core/templates/claude-supervisor-fable.md" \
+  "$repository_root/dotfiles.toml" <<'PY' && ok 'テンプレート: claude-supervisor は opus（--model なし）、claude-supervisor-fable は --model fable、どちらも link する' \
   || ng '監督役のテンプレートが違う'
 import re, sys, tomllib
 def command(path):
     return re.search(r"^command: (.*)$", open(path).read(), re.M).group(1)
 assert command(sys.argv[1]) == "hc-claude supervisor", command(sys.argv[1])
-assert command(sys.argv[2]) == "hc-claude supervisor --model opus", command(sys.argv[2])
+assert command(sys.argv[2]) == "hc-claude supervisor --model fable", command(sys.argv[2])
 # 依頼文の前置き（本文）は同じにする（モデル以外の振る舞いを変えない）。
 body = lambda p: open(p).read().split("---\n", 2)[2]
 assert body(sys.argv[1]) == body(sys.argv[2])
 sources = {c.get("source") for c in tomllib.load(open(sys.argv[3], "rb"))["config"]}
-for name in ("claude-supervisor.md", "claude-supervisor-opus.md"):
+for name in ("claude-supervisor.md", "claude-supervisor-fable.md"):
     assert ".config/herdr-core/templates/" + name in sources, name
 PY
 python3 - "$repository_root/.config/herdr-core/templates/claude-worker.md" "$repository_root/.config/herdr-core/templates/claude-worker-high.md" \
@@ -253,7 +253,7 @@ printf '%s' "$next" >"$HC_CLAUDE_STATE_DIR/t7.model"
 printf '依頼' >"$HC_CLAUDE_STATE_DIR/t7.restart"
 EOF
 chmod +x "$fixture/bin/claude-switch-model"
-HC_TERMINAL_ID=t7 HC_CLAUDE_BIN="$fixture/bin/claude-switch-model" "$launcher" supervisor >/dev/null
+HC_TERMINAL_ID=t7 HC_CLAUDE_BIN="$fixture/bin/claude-switch-model" "$launcher" supervisor --model fable >/dev/null
 mapfile -t runs <"$fixture/bin/switch-runs"
 [[ "${#runs[@]}" == 3 && "${runs[0]}" == *'--fallback-model opus'* && "${runs[1]}" != *--fallback-model* && "${runs[2]}" == *'--fallback-model opus'* ]] \
   && ok '切り替え先: 起動し直しでモデルが替われば、fable のときだけ足す' || ng "起動し直しの切り替え先が違う: ${runs[*]}"

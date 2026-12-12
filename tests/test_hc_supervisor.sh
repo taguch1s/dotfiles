@@ -105,7 +105,7 @@ echo dev >"$HC_CLAUDE_ROLE_FILE"
 reset
 "$launcher" >/dev/null 2>"$fixture/err"
 home="$fixture/home/.local/share/hc-supervisor"
-expected_supervisor="run --bg --timeout 20 --no-parent --keep --name supervisor --label role=supervisor --label model=fable --cwd $home claude-supervisor 監督を開始してください。"
+expected_supervisor="run --bg --timeout 20 --no-parent --keep --name supervisor --label role=supervisor --label model=opus --cwd $home claude-supervisor 監督を開始してください。"
 if [[ "$(runs)" == "$expected_supervisor" ]]; then
   ok 'start: 監督役（role=supervisor、親なし、keep）だけを起動する（watcher はない）'
 else
@@ -137,9 +137,9 @@ grep -q '起動済みです' "$fixture/out" && ! grep -q 'フォルダ信頼' "$
 
 # Claude Code が終わってシェルだけになった terminal（実機: status null、前面は引数なしの zsh）。
 reset
-echo '{"herdr.space":"spSUP","herdr.tab":"tbSUP","model":"opus"}' >"$fixture/labels/supervisor"
+echo '{"herdr.space":"spSUP","herdr.tab":"tbSUP","model":"fable"}' >"$fixture/labels/supervisor"
 MOCK_AGENT_STATE= MOCK_FOREGROUND='["/usr/bin/zsh"]' "$launcher" >"$fixture/out" 2>&1
-[[ "$(cmds)" == 'kill wait rm run label ' && "$(runs)" == *'--label model=opus '*'claude-supervisor-opus 監督を開始してください。' ]] \
+[[ "$(cmds)" == 'kill wait rm run label ' && "$(runs)" == *'--label model=fable '*'claude-supervisor-fable 監督を開始してください。' ]] \
   && grep -q 'シェルだけになっています' "$fixture/out" && grep -q 'フォルダ信頼' "$fixture/out" \
   && grep -q $'^label\x1fsupervisor\x1fherdr.space=spSUP\x1fherdr.tab=tbSUP' "$fixture/hc.log" \
   && ok 'start: シェルだけの terminal はそう出して止め、同じモデル・同じタブで起動し直す' \
@@ -459,7 +459,7 @@ new_claude="$(pgrep -P "$hc_claude_pid" || true)"
 [[ -n "$new_claude" && "$new_claude" != "$old_claude" && "$(tail -n 1 "$fixture/claude.log")" == 'claude 監督を開始してください。' ]] \
   && ok 'restart: 新しい claude を最初の依頼文で起動する' || ng "入れ替え後の claude が違う: $old_claude → $new_claude / $(cat "$fixture/claude.log")"
 [[ ! -e "$fixture/home/.local/state/hc-claude/t9.restart" ]] && ok 'restart: 入れ替えの印は使い終わると消える' || ng '入れ替えの印が残った'
-[[ "$(tail -n 1 "$fixture/claude-model.log")" == fable ]] && ok 'restart: --model がなければ、同じモデル（既定の fable）のまま入れ替える' \
+[[ "$(tail -n 1 "$fixture/claude-model.log")" == opus ]] && ok 'restart: --model がなければ、同じモデル（既定の opus）のまま入れ替える' \
   || ng "入れ替え後のモデルが違う: $(cat "$fixture/claude-model.log")"
 # restart --after-limit（on-limit が使う）: 引き継ぎを頼まず・無くても、同じ terminal のまま opus で起動し直す。
 old_claude="$new_claude"
@@ -501,7 +501,7 @@ reset
 rm -f "$sup_handoff"
 reset
 "$launcher" restart --after-limit >"$fixture/out" 2>&1
-[[ "$(cmds)" == 'ls kill wait rm run label ' && "$(runs)" == *'--label model=opus '*'claude-supervisor-opus 【上限で作り直し】'* ]] \
+[[ "$(cmds)" == 'ls kill wait rm run label ' && "$(runs)" == *'--label model=opus '*'claude-supervisor 【上限で作り直し】'* ]] \
   && ok 'restart --after-limit: 入れ替えられなければ、引き継ぎなしで opus の監督役を作り直す' || ng "--after-limit の作り直しが違う: $(cmds) / $(runs) / $(<"$fixture/out")"
 # terminal を作り直すと、Claude Code に届く文はテンプレートの本文で始まる。監督役のプロンプトは、上限の印を
 # 「最初の依頼の頭」ではなく「最初の依頼の中」で探す決まりにしている。
@@ -517,10 +517,10 @@ on_limit() { printf '%s' "${2:-$limit_input}" | HC_CLAUDE_ROLE="${ROLE:-supervis
 limit_runs() { runs | grep -c 'name supervisor-restart -- env bash -c .*restart\.log --after-limit' || true; }
 echo live >"$fixture/live/supervisor"
 rm -f "$home/restart.log"
-for model in fable none; do
+for model in fable; do
   # 偽の hc run は起動した名前を live に残すので、前の回の supervisor-restart を消しておく。
   rm -f "$fixture/live/supervisor-restart"
-  if [[ "$model" == none ]]; then rm -f "$fixture/labels/supervisor"; else echo '{"model":"fable"}' >"$fixture/labels/supervisor"; fi
+  echo '{"model":"fable"}' >"$fixture/labels/supervisor"
   reset
   on_limit
   [[ "$(limit_runs)" == 1 && "$(cmds)" == 'run ' ]] && grep -q 'on-limit: fable の監督役が使用上限（rate_limit）で止まったので opus で作り直します' "$home/restart.log" \
@@ -533,6 +533,12 @@ reset
 on_limit
 [[ "$(limit_runs)" == 0 ]] && grep -q 'on-limit: opus の監督役が使用上限（rate_limit）で止まりました。切り替え先が無いので、作り直しません' "$home/restart.log" \
   && ok 'on-limit: opus の監督役は作り直さず、restart.log に 1 行残すだけ' || ng "opus の on-limit が違う: $(runs) / $(cat "$home/restart.log")"
+# ラベル model が無い監督役は既定の opus として扱い、作り直さない。
+rm -f "$fixture/labels/supervisor"
+reset
+on_limit
+[[ "$(limit_runs)" == 0 ]] && grep -q 'on-limit: opus の監督役が使用上限' "$home/restart.log" \
+  && ok 'on-limit: ラベル model が無い監督役は既定の opus として扱い、作り直さない' || ng "ラベルなしの on-limit が違う: $(runs) / $(cat "$home/restart.log")"
 echo '{"model":"fable"}' >"$fixture/labels/supervisor"
 reset
 ROLE=worker on_limit

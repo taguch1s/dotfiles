@@ -10,8 +10,8 @@ role_file="${HC_CLAUDE_ROLE_FILE:-/etc/dotfiles-role}"
 
 usage() {
   cat <<'EOF'
-Usage: hc-supervisor [start] [--cwd DIR] [--model fable|opus]
-       hc-supervisor restart [--cwd DIR] [--model fable|opus]
+Usage: hc-supervisor [start] [--cwd DIR] [--model opus|fable]
+       hc-supervisor restart [--cwd DIR] [--model opus|fable]
        hc-supervisor status | stop | board [--brief]
        hc-supervisor board set SECTION < LINES | board add SECTION LINE [--due DATE]
        hc-supervisor board line PREFIX [LINE] [--due DATE] | board check
@@ -24,12 +24,12 @@ start    監督役（名前 supervisor、ラベル role=supervisor）を起動�
          シェル）なら、そう出してその terminal を止め、同じモデル・同じタブで起動し直す（シェルはワーカーの
          hc send の文をコマンドとして実行するため）。状態が無くシェルでもない（起動の途中など）なら、何も
          止めずに理由を出して終了コード 1。案内（フォルダ信頼など）は新しく起動したときだけ出す。
-         モデルは --model で選ぶ（fable か opus。既定は fable）。fable はテンプレート claude-supervisor、
-         opus は claude-supervisor-opus で起動し、ラベル model に残す。
+         モデルは --model で選ぶ（opus か fable。既定は opus）。opus はテンプレート claude-supervisor、
+         fable は claude-supervisor-fable で起動し、ラベル model に残す。
          --cwd の既定は ~/.local/share/hc-supervisor（$HOME はフォルダ信頼が保存されず、
          起動のたびに trust ダイアログが出るため）。
 restart  監督役を作り直す（プロンプトや設定の変更を反映する）。--model を付ければモデルも替える
-         （付けなければ、いまのモデルのまま。terminal を作り直すときはラベル model、無ければ fable）。
+         （付けなければ、いまのモデルのまま。terminal を作り直すときはラベル model、無ければ opus）。
          モデルを選べるようになる前に起動した監督役は、同じ terminal のままではモデルを替えられない
          （hc-supervisor stop → hc-supervisor start --model ... で起動し直す）。
          動いている監督役に引き継ぎ
@@ -75,7 +75,7 @@ capacity 今あと何個ワーカーを起動してよいか（slots）と、効
          docs/herdr-core-orchestration.md の「ワーカーの同時数」。
 on-limit Claude Code の StopFailure hook（session-settings.json、matcher rate_limit）から呼ぶ。標準入力の
          hook 入力の error が rate_limit（使用上限）で、呼んだのが監督役（HC_CLAUDE_ROLE=supervisor、
-         HC_TERMINAL_ID が監督役の terminal）のときだけ動く。監督役のラベル model（無ければ fable）が fable なら、
+         HC_TERMINAL_ID が監督役の terminal）のときだけ動く。監督役のラベル model（無ければ opus）が fable なら、
          別の terminal で restart --after-limit を動かし、引き継ぎを頼まずに opus で作り直す（新しい監督役への
          最初の依頼に、前の監督役が上限で止まり引き継ぎが無いことを書く）。opus なら作り直さない。どちらも
          restart.log に 1 行残す。Fable に戻すのは自動にしない（hc-supervisor restart --model fable）。
@@ -238,7 +238,7 @@ on_limit() {
   json="$(hc get "$name" --json 2>/dev/null)" || return 0
   address="$(json_value field "$json" address)"
   [[ "$HC_TERMINAL_ID" == "$address" || "$HC_TERMINAL_ID" == "$name" ]] || return 0
-  # モデルは監督役のラベル model（start・restart --model が付ける）。無い・不正なら既定（fable）。
+  # モデルは監督役のラベル model（start・restart --model が付ける）。無い・不正なら既定（opus）。
   model="$(json_value label "$json" model)"
   is_supervisor_model "$model" || model="${supervisor_models[0]}"
   mkdir -p "$state_dir"
@@ -1124,7 +1124,7 @@ launched=0
 rebuild_stopped=0
 # 監督役に選べるモデル（hc-claude supervisor の --model と同じ。先頭が既定で、それ以外は
 # claude-supervisor-<モデル> のテンプレートがある）。空なら --model の指定なし。
-supervisor_models=(fable opus)
+supervisor_models=(opus fable)
 supervisor_model=""
 is_supervisor_model() {
   local m

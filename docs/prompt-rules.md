@@ -43,7 +43,7 @@
 ## プロンプトの指紋
 
 ```
-supervisor-prompt.md sha256=f5005b6d213ea25f2375746d1531102cd2e2fce210613a9d357820735a29a2f9
+supervisor-prompt.md sha256=2fcd63f25491e68956c11867c52a9a34aab6557116b3601bcfdfc84a55a4b519
 worker-prompt.md sha256=50a2d10398d95dc92cd712671e79a3bf0c206045bd15256435c9af129f3d6a3c
 ```
 
@@ -132,7 +132,7 @@ worker-prompt.md sha256=50a2d10398d95dc92cd712671e79a3bf0c206045bd15256435c9af12
 
 | 場所 | 追加 | 理由 | 種類 | 外せる条件と確かめ方 |
 |---|---|---|---|---|
-| 節の全体 | 9aef7e0 2026-11-22、c3cd1cb 2026-11-27 | 既知パターンの局所変更を Sonnet に回して使用量を下げる（Issue #33）。監督役の既定 fable はユーザーの判断（2026-11-27）。 | 方針（ユーザー）と道具の使い方 | ワーカーのモデルを 1 つにしたとき |
+| 節の全体 | 9aef7e0 2026-11-22、c3cd1cb 2026-11-27 | 既知パターンの局所変更を Sonnet に回して使用量を下げる（Issue #33）。監督役の既定 opus はユーザーの判断（2026-12-12。2026-11-27 から fable だったのを戻した）。 | 方針（ユーザー）と道具の使い方 | ワーカーのモデルを 1 つにしたとき |
 | 「Opus で effort high」の起動の行と、Full の行の「effort high」 | 2026-12-10 | 設計では high がよいというユーザーの発言（2026-12-10）「demo sekkeideha high nohouga iinndesuyone zissou lebel de sai ga denai noha atarimaedeha」と、記録で比べる案への「ok susumete」（Issue #53、docs/effort-trial.md）。 | 方針（ユーザー） | ユーザーが外すと言ったとき。10 件ほどの報告の後にユーザーが続けるかを決める |
 | 「Sonnet のワーカーで同じ作業が 2 回うまくいかなかったら」 | 9aef7e0 2026-11-22 | 事例は不明（予防）。 | 事故の対策 | ボードの「完了」の差し戻し回数で、Sonnet の 2 回失敗が 1 か月 0 件なら試して外す |
 
