@@ -16,7 +16,7 @@ die() {
 usage() {
   cat <<'EOF'
 Usage: hc-claude supervisor [claude の引数...]
-       hc-claude supervisor [--model fable|opus] [claude の引数...]
+       hc-claude supervisor [--model opus|fable] [claude の引数...]
        hc-claude worker [--model opus|sonnet] [--effort low|medium|high|xhigh|max] [claude の引数...]
        hc-claude topic [claude の引数...]
 
@@ -26,8 +26,8 @@ topic は手動のトピックのセッション（Herdr app のタブから起�
 役割のシステムプロンプトと hc 用の settings を付けて、claude を権限確認なしで起動する。
 dev ディストリ（/etc/dotfiles-role が dev）でだけ動く。
 hc 上の監督役は、hc-supervisor restart で同じ terminal のまま claude を起動し直せる。
-モデルは役割の直後の --model で選べる。監督役は既定が fable で、fable か opus
-（hc のテンプレート claude-supervisor-opus が --model opus を渡す）。ワーカーは既定が opus で、
+モデルは役割の直後の --model で選べる。監督役は既定が opus で、opus か fable
+（hc のテンプレート claude-supervisor-fable が --model fable を渡す）。ワーカーは既定が opus で、
 opus か sonnet（hc のテンプレート claude-worker-sonnet が --model sonnet を渡す）。
 監督役が fable のときは --fallback-model opus を足す（過負荷・モデルが使えないとき用。使用上限では切り替わらない見込み）。
 effort は監督役 high、ワーカーは既定 medium で、ワーカーだけ役割の直後の --effort で替えられる
@@ -99,12 +99,12 @@ case "$role" in
   *) usage >&2; exit 2 ;;
 esac
 
-# モデル: 役割の直後の --model <名前> で選べる。監督役は fable（既定）か opus、ワーカーは opus（既定）か sonnet
-# （監督役の既定を fable にしたのはユーザーの判断、2026-11-27。それまでは opus 固定）。
+# モデル: 役割の直後の --model <名前> で選べる。監督役は opus（既定）か fable、ワーカーは opus（既定）か sonnet
+# 監督役の既定は opus（ユーザー、2026-12-12。2026-11-27 から fable だったのを戻した）。
 # 許可しない名前は、警告して役割の既定で起動する（起動は止めない）。
 # --model は claude にそのまま渡さずここで消費する（claude に --model を二重に渡さない）。
 if [[ "$role" == supervisor ]]; then
-  allowed_models=(fable opus)
+  allowed_models=(opus fable)
 else
   allowed_models=(opus sonnet)
 fi
