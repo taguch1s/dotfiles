@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Herdr の再起動で空のシェルに戻ったタブへ、前に動いていた Claude Code・agy の会話を戻す（Issue #119）。
+
+record: Claude Code・agy の hook から呼ばれ、タブ（HC_TERMINAL_ID）ごとに会話の ID と作業フォルダを残す。
+close: 手での終了を記録する（hc-agy topic が agy の正常終了の後に呼ぶ）。
+restore（既定）: hc ls / hc get で空のシェルに戻ったタブを探し、記録の会話を再開するコマンドを hc send で送る。
+説明は docs/hc-tab-restore.md。
+"""
+
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+SAFE_TERMINAL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+SHELLS = frozenset({"zsh", "bash", "fish", "sh"})
+SKIP_ROLES = frozenset({"supervisor", "worker"})
+# Claude Code の SessionEnd の reason が other のときは closed にしない。terminal ごと止められた
+# セッションは other で終わるので、Herdr・WSL の停止で closed になると戻せなくなる（D-20261215-2322）。
+CLAUDE_KEEP_ACTIVE_REASONS = frozenset({"other"})
+COMMANDS = {
+    "hc-claude-topic": ["hc-claude", "topic", "--resume"],
+    "claude": ["claude", "--resume"],
+    "hc-agy-topic": ["hc-agy", "topic", "--resume"],
+    "agy": ["agy", "--resume"],
+}
+
+
+def state_dir(env):
+    if env.get("HC_TAB_RESTORE_STATE_DIR"):
+        return Path(env["HC_TAB_RESTORE_STATE_DIR"])
+    base = env.get("XDG_STATE_HOME") or str(Path(env.get("HOME") or Path.home()) / ".local" / "state")
+    return Path(base) / "hc-tab-restore"
+
+
+def recorded_terminal(env, agent):
+    """記録してよいタブの ID を返す。hc の外・監督役・ワーカーでは None。"""
+    terminal = env.get("HC_TERMINAL_ID", "")
+    if not SAFE_TERMINAL.match(terminal):
+        return None
+    if env.get("HC_CLAUDE_ROLE") in SKIP_ROLES or env.get("HC_AGY_ROLE") in SKIP_ROLES:
+        return None
+    return terminal
+
+
+def launcher_for(agent, env):
+    if agent == "claude":
+        return "hc-claude-topic" if env.get("HC_CLAUDE_ROLE") == "topic" else "claude"
+    return "hc-agy-topic" if env.get("HC_AGY_ROLE") == "topic" else "agy"
+
+
+def now_text():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def load_record(path):
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def write_record(path, record):
+    """一時ファイルに書いてから置き換える（読み手が書きかけを見ない）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(record, handle, ensure_ascii=False, indent=1)
+            handle.write("\n")
+        os.replace(temp, path)
+    except BaseException:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
+
+
+def record_event(agent, payload, env):
+    """hook の入力から状態ファイルを更新する。書いた記録（何もしなければ None）を返す。"""
+    terminal = recorded_terminal(env, agent)
+    if terminal is None or not isinstance(payload, dict):
+        return None
+    if agent == "claude":
+        event, session, reason = payload.get("hook_event_name"), payload.get("session_id"), payload.get("reason")
+    else:
+        event, session, reason = payload.get("hookEventName"), payload.get("conversationId"), None
+    if not isinstance(session, str) or not SAFE_ID.match(session):
+        return None
+    path = state_dir(env) / f"{terminal}.json"
+    if agent == "claude" and event == "SessionEnd":
+        if reason in CLAUDE_KEEP_ACTIVE_REASONS:
+            return None
+        record = load_record(path)
+        if not record or record.get("agent") != agent or record.get("session_id") != session:
+            return None
+        record.update(status="closed", updated_at=now_text())
+        write_record(path, record)
+        return record
+    # agy は会話を切り替えても SessionStart が来るか確かめられないので、Stop でも上書きする。
+    if event != "SessionStart" and not (agent == "agy" and event == "Stop"):
+        return None
+    cwd = payload.get("cwd")
+    if not isinstance(cwd, str) or not os.path.isabs(cwd):
+        return None
+    record = {"terminal": terminal, "agent": agent, "launcher": launcher_for(agent, env), "session_id": session,
+              "cwd": cwd, "status": "active", "updated_at": now_text()}
+    write_record(path, record)
+    return record
+
+
+def close_terminal(agent, env):
+    terminal = recorded_terminal(env, agent)
+    if terminal is None:
+        return None
+    path = state_dir(env) / f"{terminal}.json"
+    record = load_record(path)
+    if not record or record.get("agent") != agent or record.get("status") == "closed":
+        return None
+    record.update(status="closed", updated_at=now_text())
+    write_record(path, record)
+    return record
+
+
+def resume_command(record):
+    prefix = COMMANDS.get(record.get("launcher"))
+    session = record.get("session_id")
+    cwd = record.get("cwd")
+    if not prefix or not isinstance(session, str) or not SAFE_ID.match(session) or not isinstance(cwd, str):
+        return None
+    return f"cd {shlex.quote(cwd)} && " + " ".join(shlex.quote(part) for part in [*prefix, session])
+
+
+def run_hc(args, env):
+    # 送り主のタブの ID を渡すと、hc が <hc from=…> の印を付けてシェルのコマンドが壊れるおそれがある。
+    clean = {key: value for key, value in env.items() if key != "HC_TERMINAL_ID"}
+    return subprocess.run([env.get("HC_TAB_RESTORE_HC") or "hc", *args], env=clean, capture_output=True,
+                          text=True, timeout=60, check=False)
+
+
+def hc_json(args, env):
+    result = run_hc([*args, "--json"], env)
+    if result.returncode != 0:
+        raise RuntimeError(f"hc {' '.join(args)} が失敗しました: {(result.stderr or result.stdout).strip()}")
+    return json.loads(result.stdout)
+
+
+def plan(terminal, record, info, explicit, include_closed, self_terminal):
+    """(コマンド, スキップの理由) を返す。どちらか一方だけが値を持つ。"""
+    if record is None:
+        return None, "記録がありません"
+    command = resume_command(record)
+    if command is None:
+        return None, "記録が壊れています"
+    if record.get("status") != "active" and not include_closed:
+        return None, "手で終了した記録です（--all で対象にする）"
+    if terminal == self_terminal:
+        return None, f"このコマンドを動かしているタブです（終わった後に手で実行: {command}）"
+    if info.get("state") != "live":
+        return None, f"タブが動いていません（state={info.get('state')}）"
+    if info.get("keep") is not True:
+        return None, "keep のないタブです"
+    labels = info.get("labels") if isinstance(info.get("labels"), dict) else {}
+    if "herdr.tab" not in labels and not explicit:
+        return None, "Herdr app のタブではありません（引数で指定すると対象にする）"
+    foreground = info.get("foreground") if isinstance(info.get("foreground"), dict) else {}
+    name = foreground.get("name")
+    if name not in SHELLS:
+        return None, f"シェル以外が動いています（{name or '不明'}）"
+    if not os.path.isdir(record["cwd"]):
+        return None, f"作業フォルダがありません（{record['cwd']}）。削除した worktree なら戻せません"
+    return command, None
+
+
+def restore(args, env, out):
+    directory = state_dir(env)
+    listing = hc_json(["ls"], env)
+    live = {t.get("address") for t in listing.get("terminals", []) if isinstance(t, dict) and t.get("state") == "live"}
+    if args.terminals:
+        targets = list(dict.fromkeys(args.terminals))
+    else:
+        recorded = sorted(p.stem for p in directory.glob("*.json")) if directory.is_dir() else []
+        targets = [t for t in recorded if t in live]
+    if not targets:
+        print("戻す対象のタブはありません。", file=out)
+        return 0
+    self_terminal = env.get("HC_TERMINAL_ID")
+    failed = 0
+    for terminal in targets:
+        if not SAFE_TERMINAL.match(terminal):
+            print(f"スキップ  {terminal}: タブの ID の形ではありません", file=out)
+            continue
+        record = load_record(directory / f"{terminal}.json")
+        if terminal not in live:
+            command, reason = None, "動いているタブにありません"
+        else:
+            try:
+                info = hc_json(["get", terminal], env)
+            except (RuntimeError, ValueError) as error:
+                command, reason = None, str(error)
+            else:
+                command, reason = plan(terminal, record, info, bool(args.terminals), args.all, self_terminal)
+        if command is None:
+            print(f"スキップ  {terminal}: {reason}", file=out)
+            continue
+        if args.dry_run:
+            print(f"予定      {terminal}: {command}", file=out)
+            continue
+        result = run_hc(["send", terminal, command], env)
+        if result.returncode == 0:
+            print(f"送信      {terminal}: {command}", file=out)
+        else:
+            failed += 1
+            print(f"失敗      {terminal}: {(result.stderr or result.stdout).strip()}", file=out)
+    return 1 if failed else 0
+
+
+USAGE = """\
+usage: hc-tab-restore [restore] [--dry-run] [--all] [terminal ...]
+       hc-tab-restore record --claude|--agy   （hook から。stdin に hook の JSON）
+       hc-tab-restore close --claude|--agy    （手での終了を記録する）"""
+
+
+def parse_restore(argv):
+    parser = argparse.ArgumentParser(prog="hc-tab-restore", usage=USAGE, description=__doc__.splitlines()[0])
+    parser.add_argument("--dry-run", action="store_true", help="hc send せずに、予定とスキップの理由だけを出す")
+    parser.add_argument("--all", action="store_true", help="手で終了した記録（closed）も対象にする")
+    parser.add_argument("terminals", nargs="*", metavar="terminal", help="対象のタブ（t7 など）。省略すると記録のある全タブ")
+    return parser.parse_args(argv)
+
+
+def hook_agent(argv):
+    """record・close の引数から agent を返す。引数が違えば ValueError。"""
+    if len(argv) != 1 or argv[0] not in ("--claude", "--agy"):
+        raise ValueError(f"--claude か --agy を 1 つだけ指定してください: {argv}")
+    return argv[0][2:]
+
+
+def main(argv=None, env=None, stdin=None, stdout=None):
+    argv = sys.argv[1:] if argv is None else argv
+    env = dict(os.environ) if env is None else env
+    stdin = sys.stdin if stdin is None else stdin
+    stdout = sys.stdout if stdout is None else stdout
+    if argv[:1] in (["record"], ["close"]):
+        # hook からの呼び出しは、失敗しても会話を止めない（exit 0）。agy は hook の stdout を JSON として読むので、
+        # agy の record は何があっても {} だけを出す（D-20261215-2322-2）。
+        try:
+            agent = hook_agent(argv[1:])
+            if argv[0] == "record":
+                raw = stdin.read()
+                record_event(agent, json.loads(raw) if raw.strip() else None, env)
+            else:
+                close_terminal(agent, env)
+        except Exception as error:  # noqa: BLE001 - hook は親のセッションを止めない
+            print(f"hc-tab-restore: 記録できませんでした: {error}", file=sys.stderr)
+        if argv[0] == "record" and "--agy" in argv:
+            print("{}", file=stdout)
+        return 0
+    args = parse_restore(argv[1:] if argv[:1] == ["restore"] else argv)
+    try:
+        return restore(args, env, stdout)
+    except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as error:
+        print(f"hc-tab-restore: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

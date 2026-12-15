@@ -60,4 +60,42 @@ grep -qx -- '-i' "$record"
 grep -q 'worker-prompt.md' "$record"
 grep -q -- '- Issue #1 を修正' "$record"
 
+# topic（Herdr app の Antigravity タブ）: dev 以外でも動き、権限を広げない。正常終了でだけ記録を閉じる（Issue #119）
+cat <<'EOF' >"$fake_agy"
+#!/usr/bin/env bash
+printf '%s\n' "$@" >"$FAKE_AGY_RECORD"
+printf '%s\n' "${HC_AGY_ROLE:-}" >"$FAKE_AGY_RECORD.role"
+exit "${FAKE_AGY_STATUS:-0}"
+EOF
+fake_restore="$tmp/hc-tab-restore"
+closed="$tmp/closed.txt"
+cat <<'EOF' >"$fake_restore"
+#!/usr/bin/env bash
+printf '%s %s\n' "$*" "${HC_TERMINAL_ID:-}" >>"$FAKE_CLOSED"
+EOF
+chmod +x "$fake_restore"
+export HC_TAB_RESTORE_BIN="$fake_restore" FAKE_CLOSED="$closed"
+printf 'admin\n' >"$role_file"
+
+HC_TERMINAL_ID=t101 "$script" topic --resume c-1
+grep -qx -- '--resume' "$record"
+grep -qx -- 'c-1' "$record"
+grep -qx -- 'topic' "$record.role"
+if grep -q -- '--dangerously-skip-permissions\|--model' "$record"; then
+  echo 'Expected hc-agy topic not to add permission or model flags' >&2
+  exit 1
+fi
+[[ "$(cat "$closed")" == 'close --agy t101' ]] || { echo "Expected close --agy after normal exit: $(cat "$closed")" >&2; exit 1; }
+
+# 異常終了では閉じず、終了コードをそのまま返す
+rm -f "$closed"
+status=0
+FAKE_AGY_STATUS=3 HC_TERMINAL_ID=t101 "$script" topic || status=$?
+[[ "$status" -eq 3 ]] || { echo "Expected exit status 3, got $status" >&2; exit 1; }
+[[ ! -e "$closed" ]] || { echo 'Expected no close after abnormal exit' >&2; exit 1; }
+
+# hc の外では agy に置き換わるだけ（記録しない）
+(unset HC_TERMINAL_ID; "$script" topic)
+[[ ! -e "$closed" ]] || { echo 'Expected no close outside hc' >&2; exit 1; }
+
 echo 'hc-agy tests passed'

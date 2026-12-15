@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# hc 上の Antigravity CLI（agy）を監督役・ワーカーとして起動する。
-# 権限確認なし（--dangerously-skip-permissions）で動かすので、境界になる dev ディストリ
+# hc 上の Antigravity CLI（agy）を監督役・ワーカー、または手動のセッション（topic）として起動する。
+# 監督役・ワーカーは権限確認なし（--dangerously-skip-permissions）で動かすので、境界になる dev ディストリ
 # （/etc/dotfiles-role が dev）でだけ起動し、それ以外では起動しない。
 # 事故よけの PreToolUse hook（hc-permission）は ~/.gemini/config/hooks.json で効く。
 set -euo pipefail
@@ -17,8 +17,13 @@ usage() {
   cat <<'EOF'
 Usage: hc-agy supervisor [--model <モデル>] [--effort <effort>] [--] [初期依頼文...]
        hc-agy worker [--model <モデル>] [--effort <effort>] [--] [初期依頼文...]
+       hc-agy topic [agy の引数...]
 
-dev ディストリ（/etc/dotfiles-role が dev）でだけ動く。
+topic は手動のセッション（Herdr app の「Antigravity」タブから起動する）。権限確認は agy の既定のまま
+で、dev ディストリの確認もしない。agy が正常に終わったら、タブの会話の記録を閉じる
+（hc-tab-restore が戻さないように。docs/hc-tab-restore.md）。
+
+supervisor・worker は dev ディストリ（/etc/dotfiles-role が dev）でだけ動く。
 引数なしで起動したときは対話モードで立ち上げる（hc テンプレートからの起動向け）。
 初期依頼文を渡したときだけ -i で最初のターンを送る（- 始まりの文は -- の後に書く）。
 既定モデル:
@@ -49,8 +54,25 @@ resolve_model() {
   esac
 }
 
+# 手動のセッション。権限は広げない（--dangerously-skip-permissions・役割のプロンプトを付けない）。
+# hc の中では agy を子として動かし、正常終了（終了コード 0）のときだけ hc-tab-restore close --agy で
+# タブの記録を closed にする。terminal ごと止まったとき（SIGHUP など）はこのシェルも止まるので active が残る。
+run_topic() {
+  export HC_AGY_ROLE=topic
+  if [[ -z "${HC_TERMINAL_ID:-}" ]]; then
+    exec "${HC_AGY_BIN:-agy}" "$@"
+  fi
+  local status=0
+  "${HC_AGY_BIN:-agy}" "$@" || status=$?
+  if [[ "$status" -eq 0 ]]; then
+    "${HC_TAB_RESTORE_BIN:-$HOME/.local/bin/hc-tab-restore}" close --agy || true
+  fi
+  exit "$status"
+}
+
 role="${1:-}"
 case "$role" in
+  topic) shift; run_topic "$@" ;;
   supervisor|worker) shift ;;
   -h|--help) usage; exit 0 ;;
   *) usage >&2; exit 2 ;;

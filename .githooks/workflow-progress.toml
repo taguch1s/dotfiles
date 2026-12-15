@@ -150,6 +150,10 @@ handoff = "issue-107-mlbot-colab-token.md"
 branch = "feature/issue-107-finish-keys"
 handoff = "issue-107-finish-keys.md"
 
+[[issue_branch]]
+branch = "feature/issue-119-hc-tab-restore"
+handoff = "issue-119-hc-tab-restore.md"
+
 [[out_of_scope_branch]]
 branch = "feature/antigravity-cli"
 reason = "Issue の無い依頼（Google AI Pro を試す）"

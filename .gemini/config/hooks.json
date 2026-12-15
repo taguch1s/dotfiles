@@ -21,5 +21,21 @@
         "timeout": 25
       }
     ]
+  },
+  "hc-tab-restore": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "~/.local/bin/hc-tab-restore record --agy",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "~/.local/bin/hc-tab-restore record --agy",
+        "timeout": 10
+      }
+    ]
   }
 }

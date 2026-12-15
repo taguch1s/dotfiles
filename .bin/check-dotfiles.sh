@@ -47,6 +47,7 @@ else
 fi
 PYTHONDONTWRITEBYTECODE=1 python3 "$root/tests/test_hc_permission.py"
 PYTHONDONTWRITEBYTECODE=1 python3 "$root/tests/test_claude_topic_goal.py"
+PYTHONDONTWRITEBYTECODE=1 python3 "$root/tests/test_hc_tab_restore.py"
 PYTHONDONTWRITEBYTECODE=1 python3 "$root/tests/test_claude_token_metrics.py"
 PYTHONDONTWRITEBYTECODE=1 python3 "$root/tests/test_claude_statusline.py"
 PYTHONDONTWRITEBYTECODE=1 python3 "$root/tests/test_manage_dotfiles_configs.py"

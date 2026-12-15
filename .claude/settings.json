@@ -39,6 +39,11 @@
             "type": "command",
             "command": "~/.local/bin/claude-topic-goal",
             "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "~/.local/bin/hc-tab-restore record --claude || true",
+            "timeout": 10
           }
         ]
       }
@@ -104,6 +109,11 @@
           {
             "type": "command",
             "command": "~/.local/bin/claude-token-metrics record || true",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "~/.local/bin/hc-tab-restore record --claude || true",
             "timeout": 10
           }
         ]

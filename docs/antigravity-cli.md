@@ -12,6 +12,7 @@ Herdr app か hc の terminal で、作業するリポジトリに移って `agy
 | --- | --- |
 | 始める | `agy` |
 | 前の会話の続き | `agy -c` |
+| Herdr の再起動で空のシェルに戻ったタブの会話を戻す | `hc-tab-restore`（[hc-tab-restore.md](hc-tab-restore.md)） |
 | ログインしているか | `agy login --status` |
 | ログイン | `agy login --no-browser`（下の注意を読んでから） |
 | ログアウト | `agy logout` |
@@ -34,7 +35,7 @@ API キーは使いません。`settings.json` に `modelProvider` が無けれ�
 | ファイル | 内容 | 置き方 |
 | --- | --- | --- |
 | `~/.gemini/GEMINI.md` | 全プロジェクト共通の指示 | dotfiles へのリンク |
-| `~/.gemini/config/hooks.json` | グローバル hook（`hc-permission`・`dotfiles-autosync`） | dotfiles へのリンク |
+| `~/.gemini/config/hooks.json` | グローバル hook（`hc-permission`・`dotfiles-autosync`・`hc-tab-restore`） | dotfiles へのリンク |
 | `~/.gemini/antigravity-cli/settings.json` | 既定のモデル | 無いときだけコピー。agy が `/model` の選択や許可を書き足すので、後から上書きしない |
 
 既定のモデルは `"model": "Gemini 4 Neon (Medium)"` です。`agy models` の右側の表示名でないと効きません。`gemini-4-neon`・`gemini-4-neon-medium`・`Gemini 4 Neon` と書くと、警告なしで別のモデル（API キーの経路では Gemini 3.1 Pro）で動きます。
@@ -94,7 +95,7 @@ agy が自分で状態を知らせるので（OSC 7501、agy 1.4.0 以降）、h
 
 - モデルの混雑（HTTP 429）で待って再試行している間は `working` のままです。
 - 開発サーバーのような動かし続けるコマンドが残っていても `done` になります（agy の変更履歴による）。
-- 会話の ID は hc に届きません。hc の作り直しで terminal が失われたときは、`agy -c` で続けます。
+- 会話の ID は hc に届きません。hc の作り直しで terminal が失われたときは、hook がタブごとに残した会話の ID から `hc-tab-restore` で戻します（[hc-tab-restore.md](hc-tab-restore.md)）。記録が無いときは `agy -c` で続けます。
 
 ## 入れ直しと更新
 
@@ -130,10 +131,12 @@ Claude Code の設定は変えていないので、戻すものはありませ�
 
 - `PreToolUse`（`run_command`）: `hc-permission hook` が Antigravity 形式（`toolCall.args.CommandLine` → `{"decision": "deny", "reason": ...}`）を自動判別して危険コマンドを止める。
 - `SessionStart`: `dotfiles-autosync --agy-hook` が `dotfiles-main` の更新・リンク同期を行い、結果があれば `injectSteps` で知らせる。
+- `SessionStart`・`Stop`: `hc-tab-restore record --agy` がタブごとに会話の ID と作業フォルダを残す（stdout は `{}` だけ。[hc-tab-restore.md](hc-tab-restore.md)）。
 
 ## worktree と herdr-core（`hc-agy`）
 
 - worktree 起動: `agy-worktree [--start] <branch> [base-ref]`（`codex-worktree` の symlink）。
+- Herdr app の「Antigravity」タブ: `.config/herdr-app/programs.json` で `hc-agy topic` から起動する。権限確認は agy の既定のままで、dev ディストリ以外でも動く。agy が正常に終わったときだけタブの会話の記録を閉じる（`hc-tab-restore` が戻さないように）。
 - herdr-core の監督役・ワーカー: `hc-agy supervisor|worker [--model <モデル>] [--effort <effort>]`（dev ディストリ専用、`--dangerously-skip-permissions` で起動）。
   - テンプレート: `agy-supervisor`（Gemini 4 Neon High）、`agy-worker`（Gemini 4 Neon Medium）、`agy-worker-high`（Gemini 4 Neon High）。
   - プロンプト（`.config/herdr-core/agy/supervisor-prompt.md`・`worker-prompt.md`）は、Claude 用の肥大化したプロンプトをそのまま移植せず、境界・判断方針・報告形式だけに絞ったスリム版を使う。
