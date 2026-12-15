@@ -425,18 +425,18 @@ target = ".config/hc-remote/config.toml"
 mode = "link"
 
 # hc-claude topic（手動のトピックのセッション）の目標と作り直し。説明は docs/topic-sessions.md（Issue #95）
+[[config]]
+name = "Claude トピックの目標 hook"
+source = ".local/bin/claude-topic-goal"
+target = ".local/bin/claude-topic-goal"
+mode = "link"
+executable = true
+
 # Herdr の再起動で空のシェルに戻ったタブへ Claude Code・agy の会話を戻す。説明は docs/hc-tab-restore.md（Issue #119）
 [[config]]
 name = "hc-tab-restore（タブの会話の記録と復旧）"
 source = ".local/bin/hc-tab-restore"
 target = ".local/bin/hc-tab-restore"
-mode = "link"
-executable = true
-
-[[config]]
-name = "Claude トピックの目標 hook"
-source = ".local/bin/claude-topic-goal"
-target = ".local/bin/claude-topic-goal"
 mode = "link"
 executable = true
 
