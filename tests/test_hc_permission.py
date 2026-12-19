@@ -448,6 +448,36 @@ class HookTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0)
                 self.assertEqual(json.loads(result.stdout), {})
 
+    def test_deny_pr_create_with_refs_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            body_file = os.path.join(tmp, "pr.md")
+            with open(body_file, "w", encoding="utf-8") as f:
+                f.write("作業しました。\n\nRefs #807\n")
+            for cmd in (
+                'gh pr create --title "test" --body "Refs #807"',
+                "gh pr create --title 'test' --body \"$(cat <<'EOF'\n概要\n\nRefs #807\nEOF\n)\"",
+                f'gh pr create --title "test" --body-file "{body_file}"',
+            ):
+                with self.subTest(cmd=cmd):
+                    payload = {"tool_name": "Bash", "tool_input": {"command": cmd}}
+                    result = self.run_hook("hook", stdin=json.dumps(payload))
+                    self.assertEqual(result.returncode, 0)
+                    output = json.loads(result.stdout)["hookSpecificOutput"]
+                    self.assertEqual(output["permissionDecision"], "deny")
+                    self.assertIn("Closes", output["permissionDecisionReason"])
+                    self.assertIn("Keep-Open", output["permissionDecisionReason"])
+
+    def test_allow_pr_create_with_closes_or_keep_open(self):
+        for cmd in (
+            'gh pr create --title "test" --body "Closes #807\nRefs #115"',
+            'gh pr create --title "test" --body "Refs #765\nKeep-Open: #765（本検証が残るため）"',
+            'gh pr create --title "chore" --body "update deploy script"',
+        ):
+            with self.subTest(cmd=cmd):
+                payload = {"tool_name": "Bash", "tool_input": {"command": cmd}}
+                result = self.run_hook("hook", stdin=json.dumps(payload))
+                self.assertEqual((result.returncode, result.stdout), (0, ""))
+
 
 if __name__ == "__main__":
     unittest.main()

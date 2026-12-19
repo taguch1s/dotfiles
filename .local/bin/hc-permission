@@ -495,10 +495,72 @@ _AGY_WORKER_RE = re.compile(
 )
 _ALLOW_AGY_WORKER_RE = re.compile(rf"{_START}HC_ALLOW_AGY_WORKER=1(?=\s|$)")
 
+_PR_REFS_ADVICE = (
+    "受け入れ条件が完了・または後続 Issue へ引き継ぎ済みなら Closes #<番号> を使ってください。"
+    "本当に Open のまま残す場合だけ、PR 本文に Keep-Open: #<番号>（残す理由）を明記してください。"
+)
+_PR_REF_RE = re.compile(r"\b(?:refs?|part\s+of|related(?:\s+to)?)\s*:?\s*#\d+", re.IGNORECASE)
+_PR_CLOSE_RE = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*#\d+", re.IGNORECASE)
+_PR_KEEP_OPEN_RE = re.compile(r"\bkeep-open\s*:", re.IGNORECASE)
+
 
 def agy_worker_deny_reason(text: str) -> str | None:
     if _AGY_WORKER_RE.search(text) and not _ALLOW_AGY_WORKER_RE.search(text):
         return "ワーカー起動に hc-agy worker / agy-worker を使おうとしています（既定は hc-claude worker）"
+    return None
+
+
+def _extract_gh_pr_create_bodies(command: str) -> list[str]:
+    """コマンド文字列中の gh pr create から --body / --body-file の本文を取り出す。"""
+    if "gh" not in command or "pr" not in command or "create" not in command:
+        return []
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return []
+    bodies: list[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        if os.path.basename(tokens[i]) == "gh" and i + 2 < n and tokens[i + 1] == "pr" and tokens[i + 2] == "create":
+            j = i + 3
+            while j < n and tokens[j] not in (";", "&&", "||", "|"):
+                tok = tokens[j]
+                if tok in ("--body", "-b") and j + 1 < n:
+                    bodies.append(tokens[j + 1])
+                    j += 2
+                    continue
+                if tok.startswith("--body="):
+                    bodies.append(tok.split("=", 1)[1])
+                elif tok in ("--body-file", "-F") and j + 1 < n:
+                    path = os.path.expanduser(tokens[j + 1])
+                    if path != "-" and os.path.isfile(path):
+                        try:
+                            with open(path, encoding="utf-8", errors="replace") as f:
+                                bodies.append(f.read())
+                        except OSError:
+                            pass
+                    j += 2
+                    continue
+                elif tok.startswith("--body-file="):
+                    path = os.path.expanduser(tok.split("=", 1)[1])
+                    if path != "-" and os.path.isfile(path):
+                        try:
+                            with open(path, encoding="utf-8", errors="replace") as f:
+                                bodies.append(f.read())
+                        except OSError:
+                            pass
+                j += 1
+            i = j
+        else:
+            i += 1
+    return bodies
+
+
+def pr_refs_deny_reason(command: str) -> str | None:
+    for body in _extract_gh_pr_create_bodies(command):
+        if _PR_REF_RE.search(body) and not _PR_CLOSE_RE.search(body) and not _PR_KEEP_OPEN_RE.search(body):
+            return "PR 本文に Refs #... がありますが Closes #... がなく、Issue の閉じ忘れにつながります"
     return None
 
 
@@ -511,6 +573,9 @@ def decide(command: str) -> tuple[str, str] | None:
     reason = agy_worker_deny_reason(text)
     if reason:
         return reason, _AGY_WORKER_ADVICE
+    reason = pr_refs_deny_reason(command)
+    if reason:
+        return reason, _PR_REFS_ADVICE
     reason = send_deny_reason(text)
     return (reason, _SEND_ADVICE) if reason else None
 
