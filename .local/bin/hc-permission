@@ -486,12 +486,31 @@ def send_deny_reason(text: str) -> str | None:
     return None
 
 
+_AGY_WORKER_ADVICE = (
+    "既定の Claude Code ワーカー（hc-claude worker）を使ってください。"
+    "ユーザーから明示指示があるときだけ HC_ALLOW_AGY_WORKER=1 を付けて実行できます。"
+)
+_AGY_WORKER_RE = re.compile(
+    rf"(\bhc-agy\s+worker\b|\bhc\s+run\b{_SEG}\bagy-worker(?:-[a-z0-9-]+)?\b)"
+)
+_ALLOW_AGY_WORKER_RE = re.compile(rf"{_START}HC_ALLOW_AGY_WORKER=1(?=\s|$)")
+
+
+def agy_worker_deny_reason(text: str) -> str | None:
+    if _AGY_WORKER_RE.search(text) and not _ALLOW_AGY_WORKER_RE.search(text):
+        return "ワーカー起動に hc-agy worker / agy-worker を使おうとしています（既定は hc-claude worker）"
+    return None
+
+
 def decide(command: str) -> tuple[str, str] | None:
     """(理由, 次にすること)。止めないなら None。"""
     text = checked_text(command)
     for pattern, reason in DENY_RULES:
         if re.search(pattern, text):
             return reason, _DEFAULT_ADVICE
+    reason = agy_worker_deny_reason(text)
+    if reason:
+        return reason, _AGY_WORKER_ADVICE
     reason = send_deny_reason(text)
     return (reason, _SEND_ADVICE) if reason else None
 

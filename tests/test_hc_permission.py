@@ -421,6 +421,33 @@ class HookTest(unittest.TestCase):
         self.assertEqual(self.run_hook("check", "git reset --hard").returncode, 1)
         self.assertEqual(self.run_hook("check", "git status").returncode, 0)
 
+    def test_deny_agy_worker_by_default(self):
+        for cmd in (
+            "hc run --bg --no-notify --outlive-parent -- hc-agy worker -- 'task'",
+            "hc-agy worker 'task'",
+            "hc run --bg agy-worker 'task'",
+        ):
+            with self.subTest(cmd=cmd):
+                payload = {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}
+                result = self.run_hook("hook", stdin=json.dumps(payload))
+                self.assertEqual(result.returncode, 0)
+                output = json.loads(result.stdout)
+                self.assertEqual(output["decision"], "deny")
+                self.assertIn("hc-claude worker", output["reason"])
+
+    def test_allow_claude_worker_and_explicit_agy_worker(self):
+        for cmd in (
+            "hc run --bg --no-notify --outlive-parent -- hc-claude worker 'task'",
+            "HC_ALLOW_AGY_WORKER=1 hc run --bg -- hc-agy worker 'task'",
+            "hc-agy supervisor 'task'",
+            "echo 'hc-agy worker'",
+        ):
+            with self.subTest(cmd=cmd):
+                payload = {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}
+                result = self.run_hook("hook", stdin=json.dumps(payload))
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(json.loads(result.stdout), {})
+
 
 if __name__ == "__main__":
     unittest.main()
