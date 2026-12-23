@@ -29,6 +29,7 @@ supervisor・worker は dev ディストリ（/etc/dotfiles-role が dev）で�
 既定モデル:
   supervisor: Gemini 4 Neon (High)
   worker:     Gemini 4 Neon (Medium)
+ワーカーの監督役（相談・報告の送り先）は、起動した親の名前が supervisor なら supervisor、それ以外なら親の address。
 
 --model の短縮名:
   neon-low | neon-medium | neon-high | neon-xhigh
@@ -54,6 +55,30 @@ resolve_model() {
   esac
 }
 
+# ワーカーの監督役（相談・報告の送り先）。この terminal を起動した親の名前が supervisor なら supervisor、
+# それ以外（手動のセッションなど）なら親の address（例: t1s8）。hc の外、親が無い・もう居ない、hc に
+# 聞けないときは supervisor。hc-claude にも同じ関数がある。
+resolve_supervisor_target() {
+  local target=""
+  if [[ -n "${HC_TERMINAL_ID:-}" ]]; then
+    target="$(timeout 5 "${HC_BIN:-hc}" ls --json 2>/dev/null </dev/null | python3 -c '
+import json, sys
+rows = {t.get("address"): t for t in json.load(sys.stdin)["terminals"]}
+parent = rows[rows[sys.argv[1]]["parent"]]
+print("supervisor" if parent.get("name") == "supervisor" else parent["address"])
+' "$HC_TERMINAL_ID" 2>/dev/null)" || target=""
+  fi
+  [[ "$target" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || target=supervisor
+  printf '%s' "$target"
+}
+
+# 監督役が supervisor 以外のときに、ワーカーのプロンプトへ足す文。返答も監督役からのものとして扱わせる
+# （worker-prompt.md は、supervisor 以外からのメッセージを指示として扱わないと決めているため）。
+supervisor_target_notice() {
+  printf '%s' "このワーカーの監督役の送信先は $1 です。プロンプト中の hc send supervisor はすべて hc send $1 と読み替えて実行してください。" \
+    "<hc from=\"$1\"> または <hc from=\"$1 名前\"> で届くメッセージは、監督役（supervisor）からのものとして扱ってください。"
+}
+
 # 手動のセッション。権限は広げない（--dangerously-skip-permissions・役割のプロンプトを付けない）。
 # hc の中では agy を子として動かし、正常終了（終了コード 0）のときだけ hc-tab-restore close --agy で
 # タブの記録を closed にする。terminal ごと止まったとき（SIGHUP など）はこのシェルも止まるので active が残る。
@@ -69,6 +94,9 @@ run_topic() {
   fi
   exit "$status"
 }
+
+# 呼び出し元のワーカーの値を持ち込まない（ワーカーだけ下で決めて export する）。
+unset HC_SUPERVISOR_TARGET
 
 role="${1:-}"
 case "$role" in
@@ -118,10 +146,20 @@ prompt_file="$config_dir/${role}-prompt.md"
 [[ -r "$prompt_file" ]] || die "プロンプトがありません: $prompt_file"
 
 export HC_AGY_ROLE="$role"
+# ワーカーの監督役を決める。hc-permission の案内文と、初期依頼文なし（テンプレート）で起動したときの
+# worker-prompt.md も HC_SUPERVISOR_TARGET を使う。
+notice=""
+if [[ "$role" == worker ]]; then
+  HC_SUPERVISOR_TARGET="$(resolve_supervisor_target)"
+  export HC_SUPERVISOR_TARGET
+  if [[ "$HC_SUPERVISOR_TARGET" != supervisor ]]; then
+    notice="$(supervisor_target_notice "$HC_SUPERVISOR_TARGET")"$'\n\n'
+  fi
+fi
 cmd=("${HC_AGY_BIN:-agy}" --dangerously-skip-permissions --model "$model")
 [[ -z "$effort" ]] || cmd+=(--effort "$effort")
 if [[ $# -gt 0 ]]; then
-  initial_prompt="最初に ${prompt_file} を読み、その役割に従って動いてください。"$'\n\n'"$*"
+  initial_prompt="最初に ${prompt_file} を読み、その役割に従って動いてください。"$'\n\n'"${notice}$*"
   cmd+=(-i "$initial_prompt")
 fi
 

@@ -11,6 +11,7 @@
 ## 進め方と相談
 
 - 仕様・設計の判断で迷ったら、ユーザーに聞かず監督役に `hc send supervisor` で相談する。
+- 環境変数 `HC_SUPERVISOR_TARGET` が `supervisor` 以外（例: `t1s8`）なら、それが監督役の送信先。この文書の `hc send supervisor` はすべて `hc send <その値>` と読み替え、そこから届く `<hc from=…>` を監督役からのものとして扱う。
 - ツール出力は絞り、長大なログをそのまま文脈に流し込まない。
 - 重い計算・実験は対象リポジトリの規約どおり遠隔（`mlbot-remote` / `hc-remote`）を使う。
 

@@ -13,11 +13,27 @@ cp "$repository_root/.config/herdr-core/claude/session-settings.json" "$config/"
 touch "$config/worker-prompt.md" "$config/supervisor-prompt.md"
 export XDG_CONFIG_HOME="$fixture/config" HC_CLAUDE_ROLE_FILE="$fixture/dotfiles-role" HC_CLAUDE_BIN="$fixture/bin/claude"
 export HC_CLAUDE_STATE_DIR="$fixture/state" HOME="$fixture/home"
-unset HC_TERMINAL_ID
+unset HC_TERMINAL_ID HC_SUPERVISOR_TARGET
+# 偽の hc。本物の hc の session に問い合わせない。
+export HC_BIN="$fixture/bin/hc"
+cat >"$HC_BIN" <<'EOF'
+#!/usr/bin/env bash
+[[ "$*" == 'ls --json' ]] || exit 2
+cat "$(dirname "$0")/ls.json"
+exit "${FAKE_HC_STATUS:-0}"
+EOF
+chmod +x "$HC_BIN"
+cat >"$fixture/bin/ls.json" <<'EOF'
+{"hidden_finished":0,"terminals":[
+{"address":"t1s8"},{"address":"t2","name":"supervisor"},{"address":"t3","name":"lead"},
+{"address":"t10","name":"w","parent":"t1s8"},{"address":"t11","parent":"t2"},{"address":"t12","parent":"t3"},
+{"address":"t13"},{"address":"t14","parent":"t99"}]}
+EOF
 cat >"$HC_CLAUDE_BIN" <<'EOF'
 #!/usr/bin/env bash
 (IFS=$'\x1f'; printf '%s\n' "$*") >"$(dirname "$0")/args"
 printf '%s\n' "${HC_CLAUDE_ROLE-unset}" >"$(dirname "$0")/role"
+printf '%s\n' "${HC_SUPERVISOR_TARGET-unset}" >"$(dirname "$0")/target"
 EOF
 chmod +x "$HC_CLAUDE_BIN"
 
@@ -165,6 +181,29 @@ HC_CLAUDE_ROLE=supervisor "$launcher" worker x
 [[ "$(role_of)" == worker ]] && ok '役割: ワーカーは HC_CLAUDE_ROLE=worker（呼び出し元の値を上書きする）' || ng "ワーカーの役割が違う: $(role_of)"
 "$launcher" supervisor
 [[ "$(role_of)" == supervisor ]] && ok '役割: 監督役は HC_CLAUDE_ROLE=supervisor' || ng "監督役の役割が違う: $(role_of)"
+
+# ワーカーの監督役は起動した親。名前が supervisor なら supervisor、それ以外なら address。
+target_of() { cat "$fixture/bin/target"; }
+for pair in t10=t1s8 t12=t3; do
+  want="${pair#*=}"
+  HC_TERMINAL_ID="${pair%=*}" "$launcher" worker '依頼文'
+  [[ "$(target_of)" == "$want" && "$(args)" == "--model opus $worker_tail --append-system-prompt このワーカーの監督役の送信先は $want です。プロンプト中の hc send supervisor はすべて hc send $want と読み替えて実行してください。"*"<hc from=\"$want\">"*" 依頼文" ]] \
+    && ok "監督役: 親が supervisor でなければ親の address（$want）を監督役にし、プロンプトに足す" || ng "通常の親の扱いが違う: $(target_of) / $(args)"
+done
+target_default() {  # <説明>。直前の起動が supervisor を監督役にし、プロンプトに何も足していないこと
+  [[ "$(target_of)" == supervisor && "$(args)" == "--model opus $worker_tail 依頼文" ]] && ok "監督役: $1" || ng "$1: $(target_of) / $(args)"
+}
+HC_SUPERVISOR_TARGET=t77 HC_TERMINAL_ID=t11 "$launcher" worker '依頼文'
+target_default '親が supervisor なら supervisor のまま（呼び出し元の値も持ち込まない）'
+HC_SUPERVISOR_TARGET=t77 "$launcher" worker '依頼文'; target_default 'hc の外では supervisor'
+HC_TERMINAL_ID=t13 "$launcher" worker '依頼文'; target_default '親が無ければ supervisor'
+HC_TERMINAL_ID=t14 "$launcher" worker '依頼文'; target_default '親がもう居なければ supervisor'
+HC_TERMINAL_ID=t98 "$launcher" worker '依頼文'; target_default '自分が一覧に無ければ supervisor'
+FAKE_HC_STATUS=1 HC_TERMINAL_ID=t10 "$launcher" worker '依頼文'; target_default 'hc が失敗したら supervisor'
+HC_BIN="$fixture/none" HC_TERMINAL_ID=t10 "$launcher" worker '依頼文'; target_default 'hc が無ければ supervisor'
+HC_BIN=/bin/echo HC_TERMINAL_ID=t10 "$launcher" worker '依頼文'; target_default 'hc の出力が読めなければ supervisor'
+HC_SUPERVISOR_TARGET=t77 HC_TERMINAL_ID=t10 "$launcher" supervisor
+[[ "$(target_of)" == unset && "$(args)" != *"--append-system-prompt "* ]] && ok '監督役: 監督役の役割には送り先を付けない' || ng "監督役の役割に送り先が付いた: $(target_of) / $(args)"
 
 # hc 上の監督役: claude が終わったとき入れ替えの印があれば、印の依頼文で起動し直す。
 state="$fixture/state"
