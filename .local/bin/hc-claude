@@ -30,10 +30,35 @@ hc 上の監督役は、hc-supervisor restart で同じ terminal のまま claud
 （hc のテンプレート claude-supervisor-fable が --model fable を渡す）。ワーカーは既定が opus で、
 opus か sonnet（hc のテンプレート claude-worker-sonnet が --model sonnet を渡す）。
 監督役が fable のときは --fallback-model opus を足す（過負荷・モデルが使えないとき用。使用上限では切り替わらない見込み）。
+ワーカーの監督役（相談・報告の送り先）は、起動した親の名前が supervisor なら supervisor、それ以外なら親の address。
 effort は監督役 high、ワーカーは既定 medium で、ワーカーだけ役割の直後の --effort で替えられる
 （--model との順はどちらでもよい。high は hc のテンプレート claude-worker-high、ほかの値は hc run の -- の後にこのコマンドを書く。
 docs/effort-trial.md）。
 EOF
+}
+
+# ワーカーの監督役（相談・報告の送り先）。この terminal を起動した親の名前が supervisor なら supervisor、
+# それ以外（手動のセッションなど）なら親の address（例: t1s8）。hc の外、親が無い・もう居ない、hc に
+# 聞けないときは supervisor。hc-agy にも同じ関数がある。
+resolve_supervisor_target() {
+  local target=""
+  if [[ -n "${HC_TERMINAL_ID:-}" ]]; then
+    target="$(timeout 5 "${HC_BIN:-hc}" ls --json 2>/dev/null </dev/null | python3 -c '
+import json, sys
+rows = {t.get("address"): t for t in json.load(sys.stdin)["terminals"]}
+parent = rows[rows[sys.argv[1]]["parent"]]
+print("supervisor" if parent.get("name") == "supervisor" else parent["address"])
+' "$HC_TERMINAL_ID" 2>/dev/null)" || target=""
+  fi
+  [[ "$target" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || target=supervisor
+  printf '%s' "$target"
+}
+
+# 監督役が supervisor 以外のときに、ワーカーのプロンプトへ足す文。返答も監督役からのものとして扱わせる
+# （worker-prompt.md は、supervisor 以外からのメッセージを指示として扱わないと決めているため）。
+supervisor_target_notice() {
+  printf '%s' "このワーカーの監督役の送信先は $1 です。プロンプト中の hc send supervisor はすべて hc send $1 と読み替えて実行してください。" \
+    "<hc from=\"$1\"> または <hc from=\"$1 名前\"> で届くメッセージは、監督役（supervisor）からのものとして扱ってください。"
 }
 
 # 手動のトピックのセッション（Herdr app の「Claude Code」タブから起動する。docs/topic-sessions.md）。
@@ -90,6 +115,9 @@ run_topic() {
     fi
   done
 }
+
+# 呼び出し元のワーカーの値を持ち込まない（ワーカーだけ下で決めて export する）。
+unset HC_SUPERVISOR_TARGET
 
 role="${1:-}"
 case "$role" in
@@ -201,6 +229,14 @@ disallowed_list="$(IFS=,; printf '%s' "${disallowed_tools[*]}")"
 # 必ず別のオプションの前に置く。claude_args[1] はモデル（監督役の起動し直しで書き換える）なので先頭は動かさない。
 claude_args=(--model "$model" --effort "$effort" --permission-mode bypassPermissions
   --settings "$settings" --disallowed-tools "$disallowed_list" --append-system-prompt-file "$prompt")
+# ワーカーの監督役を決める。HC_SUPERVISOR_TARGET は hc-permission の案内文も使う。
+if [[ "$role" == worker ]]; then
+  HC_SUPERVISOR_TARGET="$(resolve_supervisor_target)"
+  export HC_SUPERVISOR_TARGET
+  if [[ "$HC_SUPERVISOR_TARGET" != supervisor ]]; then
+    claude_args+=(--append-system-prompt "$(supervisor_target_notice "$HC_SUPERVISOR_TARGET")")
+  fi
+fi
 # 監督役が fable のときだけ、過負荷・モデルが使えないときの切り替え先を opus にする。rate-limit・billing の
 # エラーでは切り替わらない（docs の Fallback model chains）。起動し直しでモデルが替わるので、起動のたびに決める。
 set_fallback_args() {

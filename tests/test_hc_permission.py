@@ -32,6 +32,7 @@ targets = {{
     "wrapped": {{"terminal": shell}},
     "toplevel-argv": {{"status": None, "foreground": None, "argv": ["bash"]}},
     "supervisor": {{"status": {{"app": "claude-code", "state": "working"}}, "foreground": {{"argv": ["zsh"]}}}},
+    "t1s8": {{"status": {{"app": "antigravity", "state": "working"}}, "foreground": {{"argv": ["agy"]}}}},
     "agent": {{"status": {{"app": "claude-code", "state": "idle"}}, "foreground": {{"argv": ["sh", "-c", "hc-claude w"]}}}},
     "booting": {{"status": None, "foreground": {{"argv": ["bash", "/home/x/.local/bin/hc-claude", "w"]}}}},
     "program": {{"status": None, "foreground": {{"argv": ["sleep", "100"]}}}},
@@ -50,6 +51,7 @@ print(json.dumps(targets[name]))
 """
 (Path(FAKE_DIR) / "hc").write_text(FAKE_HC)
 (Path(FAKE_DIR) / "hc").chmod(0o755)
+os.environ.pop("HC_SUPERVISOR_TARGET", None)  # ワーカーの中で実行しても結果を変えない
 os.environ["PATH"] = FAKE_DIR + os.pathsep + os.environ.get("PATH", "")
 LOADER = importlib.machinery.SourceFileLoader("hc_permission", str(SCRIPT))
 SPEC = importlib.util.spec_from_loader("hc_permission", LOADER)
@@ -339,9 +341,30 @@ class RuleTest(unittest.TestCase):
 
 
 class HookTest(unittest.TestCase):
-    def run_hook(self, *args, stdin=""):
+    def run_hook(self, *args, stdin="", env=None):
         return subprocess.run([sys.executable, str(SCRIPT), *args], input=stdin, capture_output=True,
-                              text=True, check=False)
+                              text=True, check=False, env={**os.environ, **(env or {})})
+
+    def deny_text(self, command, target=None):
+        payload = {"tool_name": "Bash", "tool_input": {"command": command}}
+        env = {} if target is None else {"HC_SUPERVISOR_TARGET": target}
+        result = self.run_hook("hook", stdin=json.dumps(payload), env=env)
+        self.assertEqual(result.returncode, 0)
+        return json.loads(result.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+
+    def test_advice_names_supervisor_target(self):
+        for target, expected in ((None, "supervisor"), ("supervisor", "supervisor"), ("t1s8", "t1s8"),
+                                 ("", "supervisor"), ("t1; echo x", "supervisor")):
+            with self.subTest(target=target):
+                self.assertIn(f"監督役（hc send {expected}）", self.deny_text("git push --force", target))
+                reason = self.deny_text("hc send bare 'x'", target)
+                self.assertIn(f"監督役（{expected}）", reason)
+                self.assertEqual("作り直した監督役" in reason, expected == "supervisor")
+
+    def test_send_to_parent_address_passes(self):
+        payload = {"tool_name": "Bash", "tool_input": {"command": 'hc send t1s8 "【相談】w: sudo halt は不要"'}}
+        result = self.run_hook("hook", stdin=json.dumps(payload), env={"HC_SUPERVISOR_TARGET": "t1s8"})
+        self.assertEqual((result.returncode, result.stdout), (0, ""))
 
     def test_deny_output(self):
         payload = {"tool_name": "Bash", "tool_input": {"command": "git push --force"}}
@@ -365,7 +388,7 @@ class HookTest(unittest.TestCase):
         self.assertNotIn("hc send supervisor）に判断を依頼", reason)
 
     def test_no_decision_for_send_to_agent(self):
-        for target in ("supervisor", "booting", "missing"):
+        for target in ("supervisor", "t1s8", "booting", "missing"):
             with self.subTest(target=target):
                 payload = {"tool_name": "Bash", "tool_input": {"command": f"hc send {target} 'sudo halt'"}}
                 result = self.run_hook("hook", stdin=json.dumps(payload))

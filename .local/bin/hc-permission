@@ -389,11 +389,26 @@ _SHELLS = frozenset({"sh", "bash", "zsh", "fish", "dash", "ksh", "nu"})
 _SEND_VALUE_OPTIONS = ("--if", "--timeout")
 # 文字列全体で照合する形では、引用符の中（sh -c 'hc send …' など）も読む。
 _SEND = re.compile(r"(?<![^\s;&|(`'\"])(?:[^\s;&|(`'\"]*/)?hc(?:\s+-[-\w=]*)*\s+send\b(?P<rest>[^;&|\n()`]*)")
-_SEND_ADVICE = (
-    "送らないでください。監督役（supervisor）に送れないときは、送ろうとした報告・相談をそのまま最後の発言として"
-    "画面に書き、ターンを終えてください（作り直した監督役が画面を読みに来ます。別の方法で届けようとしないでください）。"
-    "ほかの送り先なら、hc read で様子を確かめ、エージェントを起動し直してから送ってください。")
-_DEFAULT_ADVICE = "別の方法で進めるか、必要なら監督役（hc send supervisor）に判断を依頼してください。"
+_TARGET = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
+
+
+def _supervisor_target() -> str:
+    """このセッションの監督役の送り先。hc-claude / hc-agy がワーカーの起動時に決める。"""
+    target = os.environ.get("HC_SUPERVISOR_TARGET", "")
+    return target if _TARGET.fullmatch(target) else "supervisor"
+
+
+def _send_advice() -> str:
+    target = _supervisor_target()
+    # 画面を読みに来るのは、hc-supervisor が作り直す supervisor だけ。
+    reread = "作り直した監督役が画面を読みに来ます。" if target == "supervisor" else ""
+    return (f"送らないでください。監督役（{target}）に送れないときは、送ろうとした報告・相談をそのまま最後の発言として"
+            f"画面に書き、ターンを終えてください（{reread}別の方法で届けようとしないでください）。"
+            "ほかの送り先なら、hc read で様子を確かめ、エージェントを起動し直してから送ってください。")
+
+
+def _default_advice() -> str:
+    return f"別の方法で進めるか、必要なら監督役（hc send {_supervisor_target()}）に判断を依頼してください。"
 
 
 def _send_target_index(args: list[str]) -> int | None:
@@ -569,7 +584,7 @@ def decide(command: str) -> tuple[str, str] | None:
     text = checked_text(command)
     for pattern, reason in DENY_RULES:
         if re.search(pattern, text):
-            return reason, _DEFAULT_ADVICE
+            return reason, _default_advice()
     reason = agy_worker_deny_reason(text)
     if reason:
         return reason, _AGY_WORKER_ADVICE
@@ -577,7 +592,7 @@ def decide(command: str) -> tuple[str, str] | None:
     if reason:
         return reason, _PR_REFS_ADVICE
     reason = send_deny_reason(text)
-    return (reason, _SEND_ADVICE) if reason else None
+    return (reason, _send_advice()) if reason else None
 
 
 def deny_reason(command: str) -> str | None:
