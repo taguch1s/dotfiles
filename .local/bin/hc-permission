@@ -29,6 +29,15 @@ import time
 _SEG = r"[^;&|\n]*"  # 同じ単純コマンドの中だけを見る
 _START = r"(^|[\s;&|(`])"  # コマンドの先頭
 
+# tofu / terraform のサブコマンドの位置だけを見る。引数まで見ると、plan -destroy や
+# plan -out=apply.tfplan のような適用しないコマンドまで止まるため。
+_IAC_GAP = r"(?:[ \t]|\\\n)+"
+# サブコマンドの前に置ける全体オプション（-chdir="a b"、-chdir=$(…)/x など）と、それを入れた変数（$OPTS）。
+_IAC_OPTION = (r"(?=-|\"?\$)(?:\"[^\"]*\"|'[^']*'|`[^`]*`|\$\((?:[^()]|\([^()]*\))*\)|\$\{[^{}]*\}|\$(?![({])"
+               r"|\\.|[^\s\"'`;&|$\\])+")
+_IAC = (rf"\b(?:terraform|(?:open)?tofu)(?:[:@][\w.:-]+)?[\"']?{_IAC_GAP}"  # :タグ・@sha256:… はコンテナイメージの形
+        rf"(?:{_IAC_OPTION}{_IAC_GAP})*[\"']?")
+
 # (正規表現, 理由)。コマンド文字列全体に対して照合する（$(...) の中も対象）。
 DENY_RULES: list[tuple[str, str]] = [
     # 一般ユーザーに sudo はない。パスワード入力で止まらないよう、実行させずに返す。
@@ -59,6 +68,11 @@ DENY_RULES: list[tuple[str, str]] = [
      "ruleset・ブランチ保護の変更"),
     (r"\b(npm|pnpm|yarn|bun)\s+publish\b|\bcargo\s+publish\b|\btwine\s+upload\b|\buv\s+publish\b|\bdocker\s+push\b",
      "パッケージ・イメージの公開"),
+    # クラウドの構成（IaC）。適用は、保存済みの plan だけを受け取る iac-apply を通す。
+    (rf"{_IAC}(?:apply|destroy|import|refresh|taint|untaint|force-unlock"
+     rf"|state[\"']?{_IAC_GAP}[\"']?(?:rm|mv|push|replace-provider)|workspace[\"']?{_IAC_GAP}[\"']?delete)(?![\w./-])",
+     "直接の tofu/terraform apply・destroy・state 操作は禁止"
+     "（~/gcp-infra/bin/iac-plan で plan を出し、ユーザー確認後に iac-apply を使う）"),
     # ファイルシステムとシステム。
     # 引用符付きの "$HOME"・"${HOME}" もシェルが展開する（引用符の中の ~ や '$HOME' は展開されないので止めない）。
     (rf"\brm\b{_SEG}\s(/|/\*|~|~/|~/\*|\$HOME|\$HOME/|\$\{{HOME\}}|\"\$(HOME|\{{HOME\}})/?\"/?|\.\.?/?|\*)"

@@ -273,6 +273,90 @@ ALLOWED = [
 ]
 
 
+# tofu / terraform の直接の適用と state の書き換え。
+IAC_DENIED = [
+    "tofu apply",
+    "terraform apply",
+    "tofu apply -auto-approve",
+    "tofu apply tfplan",
+    "tofu destroy",
+    "terraform destroy -auto-approve",
+    "tofu import google_storage_bucket.x x",
+    "tofu refresh",
+    "tofu taint a.b",
+    "tofu untaint a.b",
+    "tofu force-unlock 123",
+    "tofu state rm a.b",
+    "terraform state mv a.b a.c",
+    "tofu state push x.tfstate",
+    "tofu state replace-provider a b",
+    "tofu workspace delete x",
+    # サブコマンドの前の全体オプション。
+    "tofu -chdir=stacks/shared apply",
+    'terraform -chdir="$HOME/a b" destroy',
+    "tofu -chdir='a b' state rm a.b",
+    "tofu -chdir=$(git rev-parse --show-toplevel)/stacks/x apply",
+    "tofu -chdir=$DIR apply",
+    "tofu -chdir=${DIR:-a b} apply",
+    "tofu -chdir=$(dirname $(pwd)) apply",
+    "tofu -chdir=`pwd` apply",
+    "tofu $OPTS apply",
+    'tofu "${OPTS[@]}" apply',
+    "'tofu' 'state' 'rm' a.b",
+    # 呼び方の違い。
+    "~/.local/bin/tofu apply",
+    '"$HOME/.local/bin/tofu" apply',
+    "tofu 'apply'",
+    "tofu   apply",
+    "tofu \\\n  apply",
+    "TF_IN_AUTOMATION=1 tofu apply",
+    "tofu plan -out=tfplan && tofu apply tfplan",
+    "tofu plan; terraform destroy",
+    "yes | tofu apply",
+    "(tofu apply)",
+    "echo $(tofu apply)",
+    "bash -c 'tofu apply'",
+    "timeout 60 tofu apply",
+    "docker run --rm hashicorp/terraform:1.9 apply",
+    "docker run --rm ghcr.io/opentofu/opentofu:1.8 apply",
+]
+
+IAC_ALLOWED = [
+    "tofu plan",
+    "tofu plan -out=tfplan",
+    "tofu validate",
+    "tofu fmt -recursive",
+    "tofu init -upgrade",
+    "tofu show -json tfplan",
+    "tofu output",
+    "tofu state list",
+    "tofu state show a.b",
+    "tofu state pull",
+    "tofu workspace list",
+    "terraform version",
+    "tofu -chdir=stacks/x plan",
+    # 適用しないコマンドの引数に、止める語がある。
+    "tofu plan -destroy",
+    "tofu plan -out=apply.tfplan",
+    "tofu show apply.tfplan",
+    "tofu plan -target=module.import",
+    "tofu -chdir=stacks/import plan",
+    "tofu state show module.destroy.x",
+    "tofu init\n./apply.sh",
+    "tofu plan | grep destroy",
+    "cat terraform/apply.md",
+    # ラッパー。
+    "~/gcp-infra/bin/iac-plan stacks/truevector-audit",
+    "~/gcp-infra/bin/iac-apply stacks/truevector-audit/tfplan",
+    "/home/issei/gcp-infra/bin/iac-apply --allow-destroy stacks/x/tfplan",
+    "iac-apply stacks/tofu/tfplan",
+    # 実行されない文字。
+    "git commit -m 'tofu apply を止める'",
+    "grep -rn 'terraform destroy' docs",
+    'hc send supervisor "tofu apply は実行していない"',
+]
+
+
 def raw_match(command):
     return any(re.search(pattern, command) for pattern, _ in GUARD.DENY_RULES)
 
@@ -282,6 +366,24 @@ class RuleTest(unittest.TestCase):
         for command in DENIED:
             with self.subTest(command=command):
                 self.assertIsNotNone(GUARD.deny_reason(command))
+
+    def test_iac_denied(self):
+        for command in IAC_DENIED:
+            with self.subTest(command=command):
+                self.assertIn("iac-plan", GUARD.deny_reason(command) or "")
+
+    def test_iac_allowed(self):
+        for command in IAC_ALLOWED:
+            with self.subTest(command=command):
+                self.assertIsNone(GUARD.deny_reason(command))
+
+    def test_iac_long_input_is_fast(self):
+        # 全体オプションの照合で後戻りが膨らむと、hook がすべての Bash を待たせる。
+        for unit in ("$(a)", "$(", "$((a))", "${a}", "`a`", "'a'", '"a"', "\\a", "$a", " -a", "a"):
+            with self.subTest(unit=unit):
+                started = time.monotonic()
+                GUARD.deny_reason("tofu -x" + unit * 5000 + " plan")
+                self.assertLess(time.monotonic() - started, 2)
 
     def test_denied_through_strings(self):
         for command in DENIED_THROUGH_STRINGS:
