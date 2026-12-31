@@ -31,6 +31,8 @@ import urllib.parse
 import urllib.request
 
 SCOPE = "https://www.googleapis.com/auth/cloud-platform"
+# 名前（鍵のファイル名）ごとの例外。sidebiz-gsc は Search Console だけを使うので cloud-platform を外し、token が漏れても GCP には届かない
+SCOPES_BY_NAME = {"sidebiz-gsc": "https://www.googleapis.com/auth/webmasters"}
 LIFETIME_S = 3600  # Google の上限（JWT の exp は iat から 1 時間まで）
 # ユーザー本人のログイン（Colab 用）から作る token の範囲。Colab CLI（usage・sessions）と runtime を生かす合図は
 # これで動く（2026-12-12 に確かめた）。cloud-platform を外すので、token が漏れても GCP には届かない（Issue #110）。
@@ -68,7 +70,7 @@ def sign(pem: str, data: bytes, openssl: str) -> bytes:
     return done.stdout
 
 
-def mint(key: dict, now: int, openssl: str, token_uri: str, timeout_s: float) -> tuple[str, int]:
+def mint(key: dict, scope: str, now: int, openssl: str, token_uri: str, timeout_s: float) -> tuple[str, int]:
     """(access token, 期限の UNIX 時刻)。期限は要求を送る前の時刻から数える（短めになる側）。"""
     for field in ("type", "client_email", "private_key", "private_key_id"):
         if not isinstance(key.get(field), str) or not key[field]:
@@ -76,7 +78,7 @@ def mint(key: dict, now: int, openssl: str, token_uri: str, timeout_s: float) ->
     if key["type"] != "service_account":
         raise RuntimeError(f"鍵の type が service_account ではない（{key['type']}）")
     header = {"alg": "RS256", "typ": "JWT", "kid": key["private_key_id"]}
-    claims = {"iss": key["client_email"], "scope": SCOPE, "aud": token_uri,
+    claims = {"iss": key["client_email"], "scope": scope, "aud": token_uri,
               "iat": now, "exp": now + LIFETIME_S}
     signing_input = f"{b64(json.dumps(header).encode())}.{b64(json.dumps(claims).encode())}"
     assertion = f"{signing_input}.{b64(sign(key['private_key'], signing_input.encode(), openssl))}"
@@ -185,7 +187,7 @@ def refresh(args: argparse.Namespace) -> int:
                 if key.get("type") == "authorized_user":
                     token, expiry = mint_user(key, now, args.token_uri, args.timeout)
                 else:
-                    token, expiry = mint(key, now, args.openssl, args.token_uri, args.timeout)
+                    token, expiry = mint(key, SCOPES_BY_NAME.get(name, SCOPE), now, args.openssl, args.token_uri, args.timeout)
                 ensure_dir(target, gid)
                 write_file(os.path.join(target, "token"), token, 0o640, gid)
                 write_file(os.path.join(target, "expiry"), f"{expiry}\n", 0o640, gid)

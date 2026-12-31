@@ -141,6 +141,19 @@ class RefreshTest(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode, path)
             self.assertEqual(path.stat().st_gid, os.getgid(), path)
 
+    def test_only_sidebiz_gsc_gets_the_search_console_scope(self):
+        # sidebiz-gsc は Search Console の範囲だけ。1 回の実行で混ざっても、ほかの SA は cloud-platform のまま
+        cloud = "https://www.googleapis.com/auth/cloud-platform"
+        expected = {name: cloud for name in ("dev-deployer", "dev-infra-viewer", "iac-deployer", "mlbot-colab",
+                                             "sidebiz-deployer", "sidebiz-gsc-other")}
+        expected["sidebiz-gsc"] = "https://www.googleapis.com/auth/webmasters"
+        for name in expected:
+            self.add_key(name)
+        done = self.refresh()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        scopes = {call["claims"]["iss"].split("@")[0]: call["claims"]["scope"] for call in TokenEndpoint.calls}
+        self.assertEqual(scopes, expected)
+
     def test_keeps_a_token_with_enough_time_left_and_force_remints(self):
         self.add_key("dev-deployer")
         self.assertEqual(self.refresh().returncode, 0)
