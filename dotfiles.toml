@@ -576,3 +576,35 @@ name = "スリープ抑止 systemd user service"
 source = ".config/systemd/user/awake-keeper.service"
 target = ".config/systemd/user/awake-keeper.service"
 mode = "link"
+
+[[config]]
+name = "worktree とキャッシュの掃除（worktree-gc）"
+source = ".local/bin/worktree-gc"
+target = ".local/bin/worktree-gc"
+mode = "link"
+executable = true
+
+[[config]]
+name = "gh のラッパー（gh pr merge の後に worktree-gc を呼ぶ）"
+source = ".local/bin/gh"
+target = ".local/bin/gh"
+mode = "link"
+executable = true
+
+[[config]]
+name = "systemd user の PATH（~/.local/bin を先頭にする）"
+source = ".config/environment.d/99-local-bin.conf"
+target = ".config/environment.d/99-local-bin.conf"
+mode = "link"
+
+[[config]]
+name = "worktree-gc の systemd user service"
+source = ".config/systemd/user/worktree-gc.service"
+target = ".config/systemd/user/worktree-gc.service"
+mode = "link"
+
+[[config]]
+name = "worktree-gc の systemd user timer（日曜 03:00 JST）"
+source = ".config/systemd/user/worktree-gc.timer"
+target = ".config/systemd/user/worktree-gc.timer"
+mode = "link"

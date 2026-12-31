@@ -31,6 +31,8 @@ PYTHONDONTWRITEBYTECODE=1 python3 "$root/tests/test_hc_supervisor_resources.py"
 socket_test test_awake_keeper.sh
 without_git_env bash "$root/tests/test_workflow_pre_push.sh"
 without_git_env bash "$root/tests/test_codex_worktree.sh"
+PYTHONDONTWRITEBYTECODE=1 without_git_env python3 "$root/tests/test_worktree_gc.py"
+without_git_env bash "$root/tests/test_gh_shim.sh"
 PYTHONDONTWRITEBYTECODE=1 python3 "$root/tests/test_workflow_progress_validator.py"
 bash "$root/tests/test_setup_hc_remote_gcp.sh"
 bash "$root/tests/test_setup_dev_infra_viewer_gcp.sh"

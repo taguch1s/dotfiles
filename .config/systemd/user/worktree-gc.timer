@@ -1,0 +1,9 @@
+[Unit]
+Description=Run worktree-gc weekly
+
+[Timer]
+OnCalendar=Sun *-*-* 03:00:00 Asia/Tokyo
+Persistent=true
+
+[Install]
+WantedBy=timers.target

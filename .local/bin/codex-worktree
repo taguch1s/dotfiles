@@ -38,7 +38,12 @@ if [[ "$worktree_git_dir" == "$worktree_common_dir" || "$worktree_common_dir" !=
   exit 1
 fi
 flock -u 8
-[[ -z "${CLEANUP_SCRIPT:-}" ]] || "$root/$CLEANUP_SCRIPT" --exclude "$worktree"
+if [[ -n "${CLEANUP_SCRIPT:-}" ]]; then
+  "$root/$CLEANUP_SCRIPT" --exclude "$worktree"
+else
+  # 自前の片付けを持たないリポジトリは共通の worktree-gc を使う。片付けの失敗で起動を止めない
+  "$(dirname "$(readlink -f "$0")")/worktree-gc" --repo "$root" --exclude "$worktree" --no-fetch >&2 || true
+fi
 [[ -z "${SETUP_SCRIPT:-}" ]] || (cd "$worktree" && "$worktree/$SETUP_SCRIPT")
 if [[ "$start" == true ]]; then
   exec 9>"$worktrees_root/.codex-locks/$slug.session.lock"

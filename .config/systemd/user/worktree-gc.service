@@ -1,0 +1,9 @@
+[Unit]
+Description=Remove merged idle git worktrees and their caches, then prune the uv cache
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/worktree-gc --scan-home
+Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
+Nice=19
+IOSchedulingClass=idle

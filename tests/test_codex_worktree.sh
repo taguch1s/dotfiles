@@ -59,6 +59,13 @@ git -C "$primary" restore README.md
 (cd "$primary" && "$launcher" chore/no-issue/second)
 [[ "$(git -C "$fixture/worktrees/chore-no-issue-second" branch --show-current)" == chore/no-issue/second ]]
 
+# CLEANUP_SCRIPT の無いリポジトリでは、共通の worktree-gc がマージ済みの古い worktree を片付ける（作ったばかりのものは残す）
+old="$fixture/project-worktrees/old"
+git -C "$primary" worktree add -q -b chore/no-issue/old "$old" main
+find "$old" "$(git -C "$old" rev-parse --absolute-git-dir)" -exec touch -h -d '3 days ago' {} +
+(cd "$primary" && HOME="$fixture" "$launcher" chore/no-issue/cleans)
+[[ ! -e "$old" && -d "$fixture/worktrees/chore-no-issue-cleans" && -d "$fixture/worktrees/chore-no-issue-second" ]]
+
 stubs="$fixture/stubs"
 mkdir -p "$stubs"
 for agent in codex claude agy; do
