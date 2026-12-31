@@ -1,0 +1,728 @@
+#!/usr/bin/env python3
+"""マージ済みで使われていない一時 worktree と、その再生成できるキャッシュを消す（docs/worktree-gc.md）。
+
+使い方:
+  worktree-gc --scan-home [--dry-run]                     $HOME 直下の全リポジトリ（週次の timer）
+  worktree-gc --repo PATH [--exclude WORKTREE]...         1 つのリポジトリ（codex-worktree）
+  worktree-gc --repo PATH|--repo-url URL --merged-branch BRANCH   マージした直後（gh のラッパー）
+
+どの使い方でも、次の worktree には（本体にもキャッシュにも）触れない:
+  1. 保護ブランチ（main・master・trunk・develop・origin/HEAD の指すブランチ）
+  2. primary checkout（bare を含む）
+  3. 一時 worktree の置き場所（<repo>/.worktrees・.claude/worktrees・tmp/worktrees、$HOME/<名前>-worktrees）の外。
+     <repo> は primary checkout と、保護ブランチの worktree
+  4. git worktree lock 済み、起動 script の session lock が取られている、使っているプロセスがある
+消すものは 2 段階:
+  A. キャッシュだけ: マージ済み、または --cache-idle-days 以上使われていない
+  B. 本体とローカルブランチ: 中身がすべて origin の既定ブランチにあり、未コミットの変更も、
+     キャッシュ・symlink 以外の ignored ファイルも、猶予内の reflog だけのコミットも無い
+判断できないもの（git の失敗など）は残す。
+
+終了コード: 0 = 終わった、75 = --merged-branch の対象が使用中なので残した（後で再試行する）、1 = 失敗、2 = 引数の誤り
+"""
+
+import argparse
+import contextlib
+import fcntl
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+
+CACHES = frozenset(
+    {".venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".hypothesis"}
+)
+PROTECTED_BRANCHES = frozenset({"main", "master", "trunk", "develop"})
+# rebase・merge などの途中の印（git status は clean と答えることがある）
+IN_PROGRESS = ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG")
+EXIT_BUSY = 75
+FETCH_TIMEOUT_S = 60
+UV_PRUNE_TIMEOUT_S = 3600
+ABSENT = ("000000", "0" * 40)  # tree に無い path の (mode, blob)
+CHUNK = 500
+
+
+class GitError(RuntimeError):
+    """git が答えなかった。呼び出し元は worktree を残す。"""
+
+
+def _env() -> dict[str, str]:
+    # hook や起動 script が export した GIT_DIR などで、別のリポジトリを見ないようにする
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    # OPTIONAL_LOCKS=0: git status に index を書き換えさせない（更新時刻を「最後に使った時刻」に使うため）
+    return env | {"GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"}
+
+
+def _raw(cwd: Path, *args: str, timeout: float | None = None) -> subprocess.CompletedProcess[bytes]:
+    # --literal-pathspecs: ":(exclude)*" のような名前を pattern として読ませない
+    # showUntrackedFiles: no に設定されていると、未追跡・ignored のファイルが git status に出ない
+    # ignoreSubmodules・showSignature: 個人の設定で、差分が隠れたり log に行が増えたりしないようにする
+    config = ("status.showUntrackedFiles=normal", "diff.ignoreSubmodules=none", "log.showSignature=false")
+    cmd = ["git", "--literal-pathspecs", *(word for c in config for word in ("-c", c)), *args]
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, stdin=subprocess.DEVNULL, env=_env(), timeout=timeout)
+
+
+def git(cwd: Path, *args: str, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+    done = _raw(cwd, *args, timeout=timeout)
+    return subprocess.CompletedProcess(done.args, done.returncode, os.fsdecode(done.stdout), os.fsdecode(done.stderr))
+
+
+def git_out(cwd: Path, *args: str) -> str:
+    done = git(cwd, *args)
+    if done.returncode != 0:
+        raise GitError(f"git {args[0]} に失敗: {done.stderr.strip()}")
+    return done.stdout
+
+
+# ---- リポジトリと worktree ----
+
+
+@dataclass(frozen=True)
+class Worktree:
+    path: Path
+    head: str
+    branch: str | None
+    locked: bool
+
+
+@dataclass(frozen=True)
+class Repo:
+    git_dir: Path  # 共有の .git（bare でも git を実行できる場所）
+    root: Path  # git_dir の親
+    main: str | None  # マージ済みかを比べる相手（例: refs/remotes/origin/main）
+    protected: frozenset[str]
+    protected_roots: frozenset[Path]  # 保護ブランチの worktree（resolve 済み）
+    primary: frozenset[Path]
+    worktrees: tuple[Worktree, ...]
+
+
+def common_dir(cwd: Path) -> Path | None:
+    done = git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    return Path(done.stdout.removesuffix("\n")).resolve() if done.returncode == 0 else None
+
+
+def open_repo(git_dir: Path) -> Repo:
+    prefix = "refs/remotes/origin/"
+    head = git(git_dir, "symbolic-ref", "--quiet", prefix + "HEAD").stdout.strip()
+    candidates = [head] if head.startswith(prefix) else [prefix + "main", prefix + "master"]
+    main = next((c for c in candidates if git(git_dir, "rev-parse", "--verify", "--quiet", c).returncode == 0), None)
+    worktrees: list[Worktree] = []
+    for record in git_out(git_dir, "worktree", "list", "--porcelain", "-z").split("\0\0"):
+        fields = dict(line.partition(" ")[::2] for line in record.split("\0") if line)
+        if "worktree" in fields:
+            branch = fields.get("branch", "").removeprefix("refs/heads/") or None
+            worktrees.append(Worktree(Path(fields["worktree"]), fields.get("HEAD", ""), branch, "locked" in fields))
+    if not worktrees:
+        raise GitError("git worktree list が空")
+    protected = PROTECTED_BRANCHES | {c.removeprefix(prefix) for c in candidates}
+    return Repo(
+        git_dir=git_dir,
+        root=git_dir.parent,
+        main=main,
+        protected=protected,
+        protected_roots=frozenset(wt.path.resolve() for wt in worktrees if wt.branch in protected),
+        # 先頭は必ず primary（bare のときは bare リポジトリ）
+        primary=frozenset({worktrees[0].path.resolve(), git_dir, git_dir.parent}),
+        worktrees=tuple(worktrees[1:]),
+    )
+
+
+def home_repos(home: Path) -> list[Path]:
+    """$HOME 直下のリポジトリの共有 .git。ドットで始まるディレクトリ（~/.nvm など）と symlink は見ない。"""
+    found: dict[Path, None] = {}
+    for child in sorted(home.iterdir()):
+        if child.name.startswith(".") or child.is_symlink() or not (child / ".git").exists():
+            continue
+        git_dir = common_dir(child)
+        if git_dir is not None:
+            found[git_dir] = None
+    return list(found)
+
+
+def normalize_url(url: str) -> str:
+    """https・ssh・scp 形式の remote URL を「host/owner/repo」にそろえる。"""
+    url = re.sub(r"^[a-z+]+://", "", url.strip().lower())
+    url = re.sub(r"^[^/@]*@", "", url)
+    return re.sub(r"^([^/:]+):(?:\d+/)?", r"\1/", url).rstrip("/").removesuffix(".git")
+
+
+def in_temporary_container(repo: Repo, path: Path, home: Path) -> bool:
+    """path（resolve 済み）が、一時 worktree 専用の置き場所の下にあるか。"""
+    for root in {repo.root, *repo.protected_roots}:
+        for container in (".worktrees", ".claude/worktrees", "tmp/worktrees"):
+            base = root / container
+            if path != base and path.is_relative_to(base):
+                return True
+    if not path.is_relative_to(home):
+        return False
+    parts = path.relative_to(home).parts
+    return len(parts) >= 2 and re.fullmatch(r"[^.].*-worktrees", parts[0]) is not None
+
+
+def protected_reason(repo: Repo, wt: Worktree, exclude: frozenset[Path], home: Path) -> str | None:
+    """本体にもキャッシュにも触れない理由。"""
+    real = wt.path.resolve()
+    if wt.branch in repo.protected:
+        return f"保護ブランチ {wt.branch}"
+    if real in repo.primary or any(p.is_relative_to(real) for p in repo.primary):
+        return "primary checkout"
+    if not in_temporary_container(repo, real, home):
+        return "一時 worktree の置き場所の外"
+    if real in exclude:
+        return "--exclude の指定"
+    if wt.locked:
+        return "git worktree lock 済み"
+    if not wt.path.is_dir():
+        return "ディレクトリが無い"
+    return None
+
+
+# ---- 使用中か ----
+
+
+@contextlib.contextmanager
+def session_lock(wt: Worktree) -> Iterator[bool]:
+    """codex-worktree の session lock。取れたら（または lock file が無ければ）True で、抜けるまで持つ。"""
+    lock = wt.path.parent / ".codex-locks" / f"{wt.path.name}.session.lock"
+    if not lock.exists():
+        yield True
+        return
+    with lock.open() as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
+def using_process(wt: Worktree) -> str | None:
+    """cwd・実行ファイルが worktree の中か、引数に worktree の path があるプロセス。
+
+    他の uid（sudo など）の cwd・実行ファイルは読めないので、引数だけで判断する。"""
+    names = {str(wt.path), str(wt.path.resolve())}
+    # /x/foo が /x/foo-bar に当たらないように、続きの文字を見る
+    mention = re.compile("|".join(re.escape(n) + r"(?![\w-])" for n in names))
+    me = os.getpid()
+    for pid in os.listdir("/proc"):  # /proc が読めなければ例外になり、呼び出し元が worktree を残す
+        if not pid.isdigit() or int(pid) == me:
+            continue
+        with contextlib.suppress(OSError):  # 調べる間に終わったプロセス
+            for link in ("cwd", "exe"):
+                with contextlib.suppress(OSError):
+                    target = os.readlink(f"/proc/{pid}/{link}")
+                    if any(target == n or target.startswith(n + "/") for n in names):
+                        return f"pid {pid}（{link}）"
+            with open(f"/proc/{pid}/cmdline", "rb") as handle:
+                if any(mention.search(os.fsdecode(arg)) for arg in handle.read().split(b"\0")):
+                    return f"pid {pid}（引数）"
+    return None
+
+
+def worktree_git_dir(wt: Worktree) -> Path:
+    return Path(git_out(wt.path, "rev-parse", "--absolute-git-dir").removesuffix("\n"))
+
+
+def last_activity(wt: Worktree) -> float:
+    git_dir = worktree_git_dir(wt)
+    times = [p.lstat().st_mtime for p in wt.path.iterdir()]
+    times += [p.stat().st_mtime for p in (git_dir / "HEAD", git_dir / "index") if p.exists()]
+    return max(times)
+
+
+# ---- マージ済みか（mlbot-dev の .agents/worktree_cleanup.py と同じ判定） ----
+
+
+def _states(cwd: Path, commit: str, paths: list[str]) -> dict[str, tuple[str, str]] | None:
+    """commit での各 path の (mode, blob)。無い path は ABSENT。"""
+    out = dict.fromkeys(paths, ABSENT)
+    for i in range(0, len(paths), CHUNK):
+        ls = git(cwd, "ls-tree", "-z", "--full-tree", commit, "--", *paths[i : i + CHUNK])
+        if ls.returncode != 0:
+            return None
+        for entry in ls.stdout.split("\0"):
+            meta, _, path = entry.partition("\t")
+            if path in out:
+                mode, _, sha = meta.split(" ")
+                out[path] = (mode, sha)
+    return out
+
+
+def _main_states(cwd: Path, main: str, since: str, paths: list[str]) -> dict[str, list[tuple[str, str]]] | None:
+    """since..main の各コミット（merge を含む）が各 path に残した (mode, blob)。新しい順。"""
+    out: dict[str, list[tuple[str, str]]] = {p: [] for p in paths}
+    for i in range(0, len(paths), CHUNK):
+        log = git(
+            cwd, "log", "--raw", "-z", "--no-abbrev", "--no-renames", "--full-history", "-m",
+            "--format=", f"{since}..{main}", "--", *paths[i : i + CHUNK],
+        )  # fmt: skip
+        if log.returncode != 0:
+            return None
+        fields = iter(log.stdout.split("\0"))
+        for meta in fields:  # ":old_mode new_mode old_blob new_blob status" の次が path
+            meta = meta.strip()
+            if not meta.startswith(":"):
+                continue
+            path = next(fields, "")
+            parts = meta[1:].split(" ")
+            if len(parts) == 5 and path in out and (parts[1], parts[3]) not in out[path]:
+                out[path].append((parts[1], parts[3]))
+    return out
+
+
+def _contains(cwd: Path, main: str, base: str, mine: str) -> bool:
+    """main の blob が base → mine の変更をすでに含むか（mine を 3-way merge しても main が変わらない）。"""
+    merged = _raw(cwd, "merge-file", "-p", "--object-id", main, base, mine)
+    if merged.returncode != 0:
+        return False
+    current = _raw(cwd, "cat-file", "blob", main)
+    return current.returncode == 0 and merged.stdout == current.stdout
+
+
+def _path_in_main(cwd: Path, base: tuple[str, str], mine: tuple[str, str], main: list[tuple[str, str]]) -> bool:
+    if mine in main:
+        return True
+    if ABSENT in (base, mine):  # 追加・削除したファイルは、完全に一致するときだけ
+        return False
+    return any(m[0] == mine[0] and _contains(cwd, m[1], base[1], mine[1]) for m in main)
+
+
+def in_main(cwd: Path, main: str, commit: str) -> bool:
+    """commit が（main との merge base から）変えたファイルの中身が、すべて main にあるか。
+
+    今の main か、merge base より後の main のコミットにあればよい（squash や、その後の変更に対応する）。
+    patch ID（git cherry）は空白の違いと merge コミットを無視するので使わない。git が答えないときは False。
+    """
+    if git(cwd, "merge-base", "--is-ancestor", commit, main).returncode == 0:
+        return True
+    base = git(cwd, "merge-base", commit, main)
+    if base.returncode != 0:
+        return False
+    since = base.stdout.strip()
+    paths = _changed(cwd, since, commit)
+    if paths is None:
+        return False
+    differ: list[str] = []
+    for i in range(0, len(paths), CHUNK):
+        part = _changed(cwd, main, commit, *paths[i : i + CHUNK])
+        if part is None:
+            return False
+        differ += part
+    if not differ:
+        return True
+    mine, old = _states(cwd, commit, differ), _states(cwd, since, differ)
+    states = _main_states(cwd, main, since, differ)
+    if mine is None or old is None or states is None:
+        return False
+    return all(_path_in_main(cwd, old[p], mine[p], states[p]) for p in differ)
+
+
+def _changed(cwd: Path, old: str, new: str, *paths: str) -> list[str] | None:
+    diff = git(cwd, "diff", "--name-only", "--no-renames", "-z", old, new, "--", *paths)
+    return None if diff.returncode != 0 else sorted(p for p in diff.stdout.split("\0") if p)
+
+
+def _copied_on_branch(cwd: Path, main: str, commit: str, head: str) -> bool:
+    """head の履歴に commit の写し（rebase・amend が作るもの）があるか: 同じファイルを変え、
+    それぞれが commit の変更をすでに含む。"""
+    parents = git(cwd, "rev-list", "--parents", "-n", "1", commit).stdout.split()
+    if len(parents) != 2:
+        return False  # merge・root のコミットは中身（in_main）でだけ判断する
+    parent = parents[1]
+    mine = _changed(cwd, parent, commit)
+    base = git(cwd, "merge-base", commit, main)
+    if not mine or base.returncode != 0:
+        return False
+    before, after = _states(cwd, parent, mine), _states(cwd, commit, mine)
+    others = git(cwd, "rev-list", "--no-merges", f"{base.stdout.strip()}..{head}")
+    if before is None or after is None or others.returncode != 0:
+        return False
+    for other in others.stdout.split():
+        if _changed(cwd, f"{other}^", other) != mine:
+            continue
+        copy = _states(cwd, other, mine)
+        if copy is not None and all(
+            after[p] == copy[p]
+            or (
+                ABSENT not in (before[p], after[p], copy[p])
+                and after[p][0] == copy[p][0]
+                and _contains(cwd, copy[p][1], before[p][1], after[p][1])
+            )
+            for p in mine
+        ):
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class Leftover:
+    """HEAD の reflog からしか辿れず、中身が main にもブランチにも無いコミット。"""
+
+    newest: float  # 作った・HEAD が指した最も新しい時刻
+    after_head: bool  # 今の HEAD のコミットより後に作ったものがある
+
+
+def reflog_leftover(wt: Worktree, main: str) -> Leftover | None:
+    entries: list[tuple[str, int]] = []  # 新しい順の (sha, HEAD が指した時刻)
+    for line in git_out(wt.path, "log", "-g", "--date=unix", "--format=%H %gd", "HEAD", "--").splitlines():
+        sha, _, selector = line.partition(" ")
+        entries.append((sha, int(selector.rpartition("{")[2].rstrip("}"))))
+    if not entries:
+        return None
+    shas = sorted({sha for sha, _ in entries})
+    commits: dict[str, int] = {}  # 残っているコミット → committer date
+    listing = git_out(wt.path, "log", "--no-walk=unsorted", "--format=%H %ct", wt.head).split()
+    head_time = int(listing[1])
+    for line in git_out(wt.path, "log", "--format=%H %ct", *shas, "--not", main, wt.head, "--").splitlines():
+        sha, _, stamp = line.partition(" ")
+        if not (in_main(wt.path, main, sha) or _copied_on_branch(wt.path, main, sha, wt.head)):
+            commits[sha] = int(stamp)
+    if not commits:
+        return None
+    # 今の HEAD が最初に現れた位置より新しい側（index が小さい側）にあれば、HEAD より後の作業
+    first_seen = max((i for i, (sha, _) in enumerate(entries) if sha == wt.head), default=0)
+    return Leftover(
+        newest=max([*commits.values(), *(t for sha, t in entries if sha in commits)]),
+        after_head=any(sha in commits for sha, _ in entries[:first_seen])
+        or any(stamp > head_time for stamp in commits.values()),
+    )
+
+
+# ---- 消してよい中身か ----
+
+
+def status_entries(wt: Worktree) -> tuple[bool, list[str]]:
+    """(未コミットの変更があるか, ignored の path)。-z なので日本語の path もそのまま読める。"""
+    dirty, ignored = False, []
+    fields = iter(git_out(wt.path, "status", "-z", "--porcelain", "--ignored=traditional").split("\0"))
+    for entry in fields:
+        if entry.startswith("!! "):
+            ignored.append(entry[3:].rstrip("/"))
+        elif entry:
+            dirty = True
+            if entry[0] in "RC" or entry[1:2] in ("R", "C"):
+                next(fields, None)  # 元の名前
+    return dirty, ignored
+
+
+def is_cache_path(rel: str) -> bool:
+    return any(part in CACHES or part.endswith(".egg-info") for part in Path(rel).parts)
+
+
+def _raise(error: OSError) -> None:
+    raise error
+
+
+def holds_data(path: Path) -> bool:
+    """ignored の path に、キャッシュと symlink 以外のファイルがあるか。"""
+    if path.is_symlink():
+        return False
+    if not path.is_dir():
+        return True
+    for here, dirs, files, _ in _walk(path):
+        if any(not (Path(here) / f).is_symlink() for f in files):
+            return True
+        dirs[:] = [d for d in dirs if d not in CACHES]
+    return False
+
+
+def nested_repo(wt: Worktree) -> Path | None:
+    """worktree の中にある別の git リポジトリ。チェックアウトしたファイルが無いものは git status に出ないので、自分で探す。"""
+    for here, dirs, _, is_repo in _walk(wt.path):
+        if Path(here) == wt.path:
+            dirs[:] = [d for d in dirs if d != ".git"]
+        elif is_repo:
+            return Path(here).relative_to(wt.path)
+    return None
+
+
+def _walk(top: Path) -> Iterator[tuple[str, list[str], list[str], bool]]:
+    for here, dirs, files in os.walk(top, followlinks=False, onerror=_raise):
+        yield here, dirs, files, ".git" in dirs or ".git" in files
+
+
+def measure(cache: Path) -> tuple[int, bool]:
+    """(使っている byte 数, 中に別の git リポジトリがあるか)。"""
+    size, has_repo = 0, False
+    for here, _, files, is_repo in _walk(cache):
+        has_repo = has_repo or is_repo
+        size += sum((Path(here) / f).lstat().st_blocks * 512 for f in files)
+    return size, has_repo
+
+
+def data_reason(wt: Worktree) -> str | None:
+    """git worktree remove で失われる中身。ignored のファイルは --force 無しでも黙って消されるので、ここで止める。"""
+    dirty, ignored = status_entries(wt)
+    if dirty:
+        return "未コミットの変更がある"
+    hidden = [
+        line[2:]
+        for line in git_out(wt.path, "ls-files", "-v", "-z").split("\0")
+        # 小文字 = assume-unchanged、S = skip-worktree。変更しても git status に出ない
+        if line and (line[0].islower() or (line[0] == "S" and os.path.lexists(wt.path / line[2:])))
+    ]
+    if hidden:
+        return f"git status に出ない設定のファイルがある: {_names(hidden)}"
+    kept = [rel for rel in ignored if not is_cache_path(rel) and holds_data(wt.path / rel)]
+    if kept:
+        return f"キャッシュでも symlink でもない ignored ファイルがある: {_names(kept)}"
+    inner = nested_repo(wt)
+    return f"別の git リポジトリが中にある: {inner}" if inner else None
+
+
+def _names(names: list[str]) -> str:
+    shown = ", ".join(n.encode(errors="replace").decode() for n in names[:3])
+    return shown + (f" ほか {len(names) - 3} 件" if len(names) > 3 else "")
+
+
+def body_reason(wt: Worktree, main: str, merged_mode: bool, grace_days: float, now: float) -> str | None:
+    """マージ済みの worktree の本体を残す理由。"""
+    git_dir = worktree_git_dir(wt)
+    if any((git_dir / name).exists() for name in IN_PROGRESS):
+        return "rebase・merge などの途中"
+    left = reflog_leftover(wt, main)
+    if left is not None:
+        if merged_mode and left.after_head:
+            return "マージしたコミットより後に作った、reflog だけのコミットがある"
+        if not merged_mode and now - left.newest < grace_days * 86400:
+            return f"reflog だけのコミットがある（{grace_days:g} 日の猶予内）"
+    return data_reason(wt)
+
+
+def find_caches(wt: Worktree) -> list[Path]:
+    """消してよいキャッシュのディレクトリ。symlink・別のリポジトリ・ignored のデータの中は見ない。"""
+    real = wt.path.resolve()
+    data = {wt.path / rel for rel in status_entries(wt)[1] if not is_cache_path(rel)}
+    found: list[Path] = []
+    for here, dirs, _, is_repo in _walk(wt.path):
+        if is_repo and Path(here) != wt.path:
+            dirs[:] = []
+            continue
+        descend = []
+        for name in dirs:
+            path = Path(here) / name
+            if name == ".git" or path.is_symlink() or path in data:
+                continue
+            if name not in CACHES:
+                descend.append(name)
+            elif path.resolve().is_relative_to(real) and not git_out(
+                wt.path, "ls-files", "-z", "--", str(path.relative_to(wt.path))
+            ):
+                found.append(path)
+        dirs[:] = descend
+    return found
+
+
+# ---- 実行 ----
+
+
+@dataclass(frozen=True)
+class Options:
+    home: Path
+    exclude: frozenset[Path] = frozenset()
+    merged_branch: str | None = None
+    dry_run: bool = False
+    min_age_hours: float = 24
+    cache_idle_days: float = 7
+    reflog_grace_days: float = 14
+
+
+@dataclass(frozen=True)
+class Outcome:
+    message: str
+    changed: bool = False
+    busy: bool = False
+    failed: bool = False
+
+
+def _size(size: int) -> str:
+    return f"{size / 2**30:.1f} GiB" if size >= 2**30 else f"{size / 2**20:.0f} MiB"
+
+
+def clean_caches(wt: Worktree, dry_run: bool) -> str | None:
+    total, count = 0, 0
+    real = wt.path.resolve()
+    for path in find_caches(wt):
+        size, has_repo = measure(path)
+        if has_repo:
+            continue
+        if not dry_run:
+            # 消す直前にも、symlink でなく worktree の中にあることを確かめる
+            if path.is_symlink() or not path.resolve().is_relative_to(real):
+                continue
+            shutil.rmtree(path)
+        total += size
+        count += 1
+    if not count:
+        return None
+    return f"キャッシュ {count} 個（{_size(total)}）を{'消す予定' if dry_run else '消した'}"
+
+
+def remove_worktree(repo: Repo, wt: Worktree) -> str:
+    # --force は付けない（未コミットの変更があれば git も断る）
+    git_out(repo.git_dir, "worktree", "remove", str(wt.path))
+    if wt.branch is None:
+        return "worktree を消した"
+    ref = git(repo.git_dir, "rev-parse", "--verify", "--quiet", f"refs/heads/{wt.branch}")
+    # 中身はマージ済みと確かめた。確かめたコミットのままのときだけ、ブランチも消す
+    if ref.stdout.strip() == wt.head and git(repo.git_dir, "branch", "-D", "--", wt.branch).returncode == 0:
+        return f"worktree とブランチ {wt.branch} を消した"
+    return f"worktree を消した（ブランチ {wt.branch} は残した）"
+
+
+def handle(repo: Repo, wt: Worktree, opts: Options, now: float) -> Outcome:
+    why = protected_reason(repo, wt, opts.exclude, opts.home)
+    if why:
+        return Outcome(f"残す: {why}")
+    if repo.main is None:
+        return Outcome("残す: origin の既定ブランチが分からない")
+    with session_lock(wt) as free:
+        if not free:
+            return Outcome("残す: 使用中（起動 script の session lock）", busy=True)
+        process = using_process(wt)
+        if process:
+            return Outcome(f"残す: 使用中（{process}）", busy=True)
+        merged_mode = opts.merged_branch is not None
+        idle_hours = (now - last_activity(wt)) / 3600
+        if not merged_mode and idle_hours < opts.min_age_hours:
+            return Outcome(f"残す: {max(0.0, idle_hours):.1f} 時間前に使われた")
+        merged = in_main(wt.path, repo.main, wt.head)
+        if merged:
+            why = body_reason(wt, repo.main, merged_mode, opts.reflog_grace_days, now)
+        else:
+            why = f"{repo.main.removeprefix('refs/remotes/')} に未マージ"
+        # 判定の間に使われ始めていないか、消す直前にもう一度見る
+        process = using_process(wt)
+        if process:
+            return Outcome(f"残す: 使用中（{process}）", busy=True)
+        if git_out(wt.path, "rev-parse", "HEAD").strip() != wt.head:
+            return Outcome("残す: 判定の間に HEAD が動いた", busy=True)
+        if why is None:
+            if opts.dry_run:
+                return Outcome(f"worktree とブランチ {wt.branch or '-'} を消す予定", changed=True)
+            return Outcome(remove_worktree(repo, wt), changed=True)
+        cleaned = None
+        if merged or (not merged_mode and idle_hours >= opts.cache_idle_days * 24):
+            cleaned = clean_caches(wt, opts.dry_run)
+        return Outcome(f"{cleaned}。本体は残す: {why}" if cleaned else f"残す: {why}", changed=bool(cleaned))
+
+
+def collect(repo: Repo, opts: Options, now: float | None = None) -> list[tuple[Worktree, Outcome]]:
+    now = time.time() if now is None else now
+    report = []
+    for wt in repo.worktrees:
+        if opts.merged_branch is not None and wt.branch != opts.merged_branch:
+            continue
+        try:
+            outcome = handle(repo, wt, opts, now)
+        except (GitError, OSError, ValueError, IndexError) as error:
+            outcome = Outcome(f"残す: 失敗（{error}）", failed=True)
+        report.append((wt, outcome))
+    return report
+
+
+def say(message: str) -> None:
+    print(f"worktree-gc: {message}".encode(errors="replace").decode(), flush=True)
+
+
+def fetch(git_dir: Path) -> None:
+    """失敗しても続ける（古い origin で比べると、マージ済みと判断するものが減るだけ）。"""
+    try:
+        done = git(git_dir, "fetch", "--quiet", "--prune", "origin", timeout=FETCH_TIMEOUT_S)
+        error = done.stderr.strip() if done.returncode != 0 else ""
+    except subprocess.TimeoutExpired:
+        error = f"{FETCH_TIMEOUT_S} 秒で終わらない"
+    if error:
+        say(f"{git_dir.parent.name}: git fetch に失敗したので、手元の origin で判定する（{error}）")
+
+
+def prune_uv_cache(dry_run: bool) -> bool:
+    """どの .venv からも使われていない uv のキャッシュを消す。--force は使わない（使用中の確認を外すため）。"""
+    if dry_run:
+        say("uv cache prune を実行する予定")
+        return True
+    try:
+        done = subprocess.run(
+            ["uv", "cache", "prune"], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=UV_PRUNE_TIMEOUT_S
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        say(f"uv cache prune を実行できない（{error}）")
+        return False
+    lines = done.stderr.strip().splitlines()
+    say(f"uv cache prune: {lines[-1] if lines else 'ok'}")
+    return done.returncode == 0
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--scan-home", action="store_true", help="$HOME 直下の全リポジトリ。最後に uv cache prune も行う")
+    target.add_argument("--repo", type=Path, help="リポジトリの path（linked worktree でもよい）")
+    target.add_argument("--repo-url", help="$HOME 直下のうち、origin がこの URL のリポジトリ")
+    parser.add_argument("--merged-branch", help="マージしたブランチ。その worktree だけを、待ち時間なしで片付ける")
+    parser.add_argument("--exclude", action="append", type=Path, default=[], help="触れない worktree")
+    parser.add_argument("--dry-run", action="store_true", help="消さずに、消すものと残す理由を全部出す（fetch もしない）")
+    parser.add_argument("--no-fetch", action="store_true", help="git fetch をしない（呼び出し元が済ませたとき）")
+    parser.add_argument("--verbose", action="store_true", help="残した worktree の理由も出す")
+    parser.add_argument("--min-age-hours", type=float, default=24)
+    parser.add_argument("--cache-idle-days", type=float, default=7)
+    parser.add_argument("--reflog-grace-days", type=float, default=14)
+    args = parser.parse_args(argv)
+    if args.merged_branch == "":
+        parser.error("--merged-branch が空")
+
+    home = Path.home().resolve()
+    opts = Options(
+        home=home,
+        exclude=frozenset(p.resolve() for p in args.exclude),
+        merged_branch=args.merged_branch,
+        dry_run=args.dry_run,
+        min_age_hours=args.min_age_hours,
+        cache_idle_days=args.cache_idle_days,
+        reflog_grace_days=args.reflog_grace_days,
+    )
+    if args.repo is not None:
+        git_dir = common_dir(args.repo) if args.repo.is_dir() else None
+        if git_dir is None:
+            say(f"git リポジトリではない: {args.repo}")
+            return 1
+        repos = [git_dir]
+    else:
+        repos = home_repos(home)
+        if args.repo_url is not None:
+            wanted = normalize_url(args.repo_url)
+            repos = [
+                r for r in repos if normalize_url(git(r, "config", "--get", "remote.origin.url").stdout) == wanted
+            ]
+
+    show_all = args.dry_run or args.verbose or args.merged_branch is not None
+    failed = busy = False
+    for git_dir in repos:
+        try:
+            if not (args.dry_run or args.no_fetch):
+                fetch(git_dir)
+            repo = open_repo(git_dir)
+        except (GitError, OSError) as error:
+            say(f"{git_dir.parent.name}: 失敗（{error}）")
+            failed = True
+            continue
+        for wt, outcome in collect(repo, opts):
+            failed = failed or outcome.failed
+            busy = busy or outcome.busy
+            if show_all or outcome.changed or outcome.failed:
+                say(f"{git_dir.parent.name}: {wt.path}: {outcome.message}")
+    # 数十秒かかることがあるので、週次の --scan-home だけで行う。.venv を消した後でないと空かない
+    if args.scan_home and args.merged_branch is None:
+        failed = not prune_uv_cache(args.dry_run) or failed
+    if failed:
+        return 1
+    return EXIT_BUSY if busy and args.merged_branch is not None else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

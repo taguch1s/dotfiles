@@ -79,6 +79,7 @@ make sync       # ~/.claude/settings.json の dotfiles 管理の hook・statusLi
 # Herdr の再起動で空のシェルに戻ったタブへ Claude Code・agy の会話を戻す hc-tab-restore は docs/hc-tab-restore.md
 # Google AI Pro で Antigravity CLI（agy）を使う手順（ログイン・既定のモデル・状態表示・やめ方）は docs/antigravity-cli.md
 # Claude Code のセッション開始時に dotfiles-main の fast-forward・新しいリンク・make sync を自動で行う（docs/dotfiles-autosync.md）
+# マージ済みの worktree と .venv などを自動で消す worktree-gc（gh pr merge の直後と週次）は docs/worktree-gc.md
 make doctor     # コマンド、リンク、ステータススクリプトを検証
 make diff       # コピー・同期管理の設定とローカル設定の差分を表示
 make check      # PR・コミット前の検査（bootstrap 後は commit 時にも自動実行）

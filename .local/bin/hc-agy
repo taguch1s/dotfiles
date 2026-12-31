@@ -5,6 +5,9 @@
 # 事故よけの PreToolUse hook（hc-permission）は ~/.gemini/config/hooks.json で効く。
 set -euo pipefail
 
+# 非対話シェルでは /usr/bin が先に並ぶ。~/.local/bin の gh・gcloud のラッパーが必ず先に見つかるようにする。
+[[ "$PATH" == "$HOME/.local/bin:"* ]] || export PATH="$HOME/.local/bin:$PATH"
+
 role_file="${HC_AGY_ROLE_FILE:-/etc/dotfiles-role}"
 config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/herdr-core/agy"
 

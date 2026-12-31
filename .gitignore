@@ -87,6 +87,8 @@
 !/.local/bin/hc-remote
 !/.local/bin/agent-handoff-dir
 !/.local/bin/gcloud
+!/.local/bin/gh
+!/.local/bin/worktree-gc
 !/.local/bin/colab
 !/.local/libexec/
 !/.local/libexec/agent-browser-guard.ps1

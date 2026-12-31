@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# gh（dotfiles の worktree-gc 連携）: 本物の gh をそのまま呼び、`gh pr merge` でマージが済んだときだけ、
+# そのブランチの一時 worktree を worktree-gc で片付ける。~/.local/bin/gh にリンクして使う（docs/worktree-gc.md）。
+# - `pr merge` 以外は、本物の gh に置き換わる（exec）。
+# - gh の標準出力・終了コードは変えない。片付けの結果は標準エラーに出し、失敗しても gh の結果のまま終わる。
+set -uo pipefail
+
+marker='gh（dotfiles の worktree-gc 連携）'
+
+real_gh=""  # PATH にある、このスクリプト以外の最初の gh
+while IFS= read -r candidate; do
+  # 別の checkout にある写しも飛ばす（互いを本物と取り違えて呼び合い続ける）。
+  # 本物の gh は数十 MB の実行ファイルなので、grep するのは script（#! で始まるもの）だけにする。
+  magic=""
+  IFS= read -r -N 2 magic <"$candidate" 2>/dev/null || true
+  if [[ "$magic" == '#!' ]] && grep -qsF "$marker" "$candidate"; then continue; fi
+  real_gh="$candidate"
+  break
+done < <(type -ap gh)
+[[ -n "$real_gh" ]] || { printf '%s: PATH に本物の gh がない\n' "$marker" >&2; exit 127; }
+
+args=("$@")
+words=()      # サブコマンドと位置引数
+repo_args=()  # -R / --repo（pr view にも渡す）
+delete_branch=""  # -d / --delete-branch があれば 1
+for ((i = 0; i < ${#args[@]}; i++)); do
+  arg="${args[i]}"
+  case "$arg" in
+    -h|--help) exec "$real_gh" "$@" ;;
+    --) words+=("${args[@]:i+1}"); break ;;
+    --repo=*) repo_args=("$arg") ;;
+    --repo) i=$((i + 1)); repo_args=(--repo "${args[i]:-}") ;;
+    --body|--body-file|--subject|--author-email|--match-head-commit) i=$((i + 1)) ;;
+    --delete-branch|--delete-branch=*) delete_branch=1 ;;
+    --*) ;;
+    -?*)
+      # 短いフラグはまとめて書ける（-sd、-dR owner/repo）。値を取るフラグの後ろは、残りか次の引数が値になる
+      for ((j = 1; j < ${#arg}; j++)); do
+        flag="${arg:j:1}"
+        [[ "$flag" == d ]] && delete_branch=1
+        [[ "$flag" == [AbFtR] ]] || continue
+        value="${arg:j+1}"
+        [[ -n "$value" ]] || { i=$((i + 1)); value="${args[i]:-}"; }
+        [[ "$flag" != R ]] || repo_args=(--repo "${value#=}")
+        break
+      done
+      ;;
+    *) words+=("$arg") ;;
+  esac
+  [[ "${words[0]:-pr}" == pr && "${words[1]:-merge}" == merge ]] || exec "$real_gh" "$@"
+done
+[[ "${#words[@]}" -ge 2 ]] || exec "$real_gh" "$@"
+
+# 番号を省いたときは今のブランチの PR。--delete-branch の後はブランチが変わるので、先に控える
+target="${words[2]:-}"
+[[ -n "$target" ]] || target="$(git symbolic-ref --quiet --short HEAD 2>/dev/null)" || target=""
+
+status=0
+"$real_gh" "$@" || status=$?
+# --delete-branch は、worktree が使っているローカルブランチを消せないと、マージが済んでいても 0 以外で終わる。
+# そのときも先へ進み、マージされたかは下の pr view で決める
+[[ -n "$target" && ( "$status" -eq 0 || -n "$delete_branch" ) ]] || exit "$status"
+
+# ここから先は何が起きても、本物の gh の終了コードのまま終わる
+trap 'exit "$status"' INT TERM HUP
+gc="${WORKTREE_GC_BIN:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/worktree-gc}"
+[[ -x "$gc" ]] || exit "$status"
+
+# --auto・merge queue は、マージされる前に 0 で終わる。本当にマージされたかを確かめる
+info="$(timeout 5 "$real_gh" pr view "$target" "${repo_args[@]}" --json state,headRefName,url \
+  --jq '[.state, .headRefName, .url] | @tsv' </dev/null 2>/dev/null)" || exit "$status"
+IFS=$'\t' read -r state branch url <<<"$info"
+[[ "$state" == MERGED && -n "$branch" && "$url" == */pull/* ]] || exit "$status"
+
+gc_args=(--repo-url "${url%%/pull/*}" --merged-branch "$branch")
+gc_status=0
+# --foreground: 時間切れのとき worktree-gc だけを止め、実行中の git worktree remove は最後まで終わらせる
+timeout --foreground 120 "$gc" "${gc_args[@]}" </dev/null >&2 || gc_status=$?
+if [[ "$gc_status" -eq 75 ]]; then
+  # マージの直後は、まだワーカーがその worktree にいる。監督役が閉じた後にもう一度だけ試す（残れば週次の timer が消す）
+  systemd-run --user --quiet --collect --on-active=90s --timer-property=AccuracySec=5s --setenv=PATH="$PATH" \
+    "$gc" "${gc_args[@]}" </dev/null >/dev/null 2>&1 || true
+fi
+exit "$status"
