@@ -9,7 +9,8 @@
 どの使い方でも、次の worktree には（本体にもキャッシュにも）触れない:
   1. 保護ブランチ（main・master・trunk・develop・origin/HEAD の指すブランチ）
   2. primary checkout（bare を含む）
-  3. 一時 worktree の置き場所（<repo>/.worktrees・.claude/worktrees・tmp/worktrees、$HOME/<名前>-worktrees）の外
+  3. 一時 worktree の置き場所（<repo>/.worktrees・.claude/worktrees・tmp/worktrees、$HOME/<名前>-worktrees）の外。
+     <repo> は primary checkout と、保護ブランチの worktree
   4. git worktree lock 済み、起動 script の session lock が取られている、使っているプロセスがある
 消すものは 2 段階:
   A. キャッシュだけ: マージ済み、または --cache-idle-days 以上使われていない
@@ -95,6 +96,7 @@ class Repo:
     root: Path  # git_dir の親
     main: str | None  # マージ済みかを比べる相手（例: refs/remotes/origin/main）
     protected: frozenset[str]
+    protected_roots: frozenset[Path]  # 保護ブランチの worktree（resolve 済み）
     primary: frozenset[Path]
     worktrees: tuple[Worktree, ...]
 
@@ -117,11 +119,13 @@ def open_repo(git_dir: Path) -> Repo:
             worktrees.append(Worktree(Path(fields["worktree"]), fields.get("HEAD", ""), branch, "locked" in fields))
     if not worktrees:
         raise GitError("git worktree list が空")
+    protected = PROTECTED_BRANCHES | {c.removeprefix(prefix) for c in candidates}
     return Repo(
         git_dir=git_dir,
         root=git_dir.parent,
         main=main,
-        protected=PROTECTED_BRANCHES | {c.removeprefix(prefix) for c in candidates},
+        protected=protected,
+        protected_roots=frozenset(wt.path.resolve() for wt in worktrees if wt.branch in protected),
         # 先頭は必ず primary（bare のときは bare リポジトリ）
         primary=frozenset({worktrees[0].path.resolve(), git_dir, git_dir.parent}),
         worktrees=tuple(worktrees[1:]),
@@ -149,10 +153,11 @@ def normalize_url(url: str) -> str:
 
 def in_temporary_container(repo: Repo, path: Path, home: Path) -> bool:
     """path（resolve 済み）が、一時 worktree 専用の置き場所の下にあるか。"""
-    for container in (".worktrees", ".claude/worktrees", "tmp/worktrees"):
-        base = repo.root / container
-        if path != base and path.is_relative_to(base):
-            return True
+    for root in {repo.root, *repo.protected_roots}:
+        for container in (".worktrees", ".claude/worktrees", "tmp/worktrees"):
+            base = root / container
+            if path != base and path.is_relative_to(base):
+                return True
     if not path.is_relative_to(home):
         return False
     parts = path.relative_to(home).parts

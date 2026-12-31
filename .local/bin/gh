@@ -22,6 +22,7 @@ done < <(type -ap gh)
 args=("$@")
 words=()      # サブコマンドと位置引数
 repo_args=()  # -R / --repo（pr view にも渡す）
+delete_branch=""  # -d / --delete-branch があれば 1
 for ((i = 0; i < ${#args[@]}; i++)); do
   arg="${args[i]}"
   case "$arg" in
@@ -30,11 +31,13 @@ for ((i = 0; i < ${#args[@]}; i++)); do
     --repo=*) repo_args=("$arg") ;;
     --repo) i=$((i + 1)); repo_args=(--repo "${args[i]:-}") ;;
     --body|--body-file|--subject|--author-email|--match-head-commit) i=$((i + 1)) ;;
+    --delete-branch|--delete-branch=*) delete_branch=1 ;;
     --*) ;;
     -?*)
       # 短いフラグはまとめて書ける（-sd、-dR owner/repo）。値を取るフラグの後ろは、残りか次の引数が値になる
       for ((j = 1; j < ${#arg}; j++)); do
         flag="${arg:j:1}"
+        [[ "$flag" == d ]] && delete_branch=1
         [[ "$flag" == [AbFtR] ]] || continue
         value="${arg:j+1}"
         [[ -n "$value" ]] || { i=$((i + 1)); value="${args[i]:-}"; }
@@ -54,18 +57,20 @@ target="${words[2]:-}"
 
 status=0
 "$real_gh" "$@" || status=$?
-[[ "$status" -eq 0 && -n "$target" ]] || exit "$status"
+# --delete-branch は、worktree が使っているローカルブランチを消せないと、マージが済んでいても 0 以外で終わる。
+# そのときも先へ進み、マージされたかは下の pr view で決める
+[[ -n "$target" && ( "$status" -eq 0 || -n "$delete_branch" ) ]] || exit "$status"
 
-# ここから先は何が起きても、成功した gh の終了コード 0 で終わる
-trap 'exit 0' INT TERM HUP
+# ここから先は何が起きても、本物の gh の終了コードのまま終わる
+trap 'exit "$status"' INT TERM HUP
 gc="${WORKTREE_GC_BIN:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/worktree-gc}"
-[[ -x "$gc" ]] || exit 0
+[[ -x "$gc" ]] || exit "$status"
 
 # --auto・merge queue は、マージされる前に 0 で終わる。本当にマージされたかを確かめる
 info="$(timeout 5 "$real_gh" pr view "$target" "${repo_args[@]}" --json state,headRefName,url \
-  --jq '[.state, .headRefName, .url] | @tsv' </dev/null 2>/dev/null)" || exit 0
+  --jq '[.state, .headRefName, .url] | @tsv' </dev/null 2>/dev/null)" || exit "$status"
 IFS=$'\t' read -r state branch url <<<"$info"
-[[ "$state" == MERGED && -n "$branch" && "$url" == */pull/* ]] || exit 0
+[[ "$state" == MERGED && -n "$branch" && "$url" == */pull/* ]] || exit "$status"
 
 gc_args=(--repo-url "${url%%/pull/*}" --merged-branch "$branch")
 gc_status=0
@@ -76,4 +81,4 @@ if [[ "$gc_status" -eq 75 ]]; then
   systemd-run --user --quiet --collect --on-active=90s --timer-property=AccuracySec=5s --setenv=PATH="$PATH" \
     "$gc" "${gc_args[@]}" </dev/null >/dev/null 2>&1 || true
 fi
-exit 0
+exit "$status"

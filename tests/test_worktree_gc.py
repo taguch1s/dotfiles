@@ -102,8 +102,8 @@ class Fixture(unittest.TestCase):
 
 
 class ProtectionTest(Fixture):
-    def test_bare_repository_with_linked_main_checkout_is_never_touched(self) -> None:
-        # dotfiles と同じ形: ~/dot/.git が bare、~/dot-main が [main] の linked worktree
+    def bare_with_linked_main(self) -> tuple[Path, Path]:
+        """dotfiles と同じ形: ~/dot/.git が bare、~/dot-main が [main] の linked worktree。"""
         dot = self.home / "dot"
         dot.mkdir()
         run_git(dot, "clone", "-q", "--bare", str(self.remote), str(dot / ".git"))
@@ -111,6 +111,10 @@ class ProtectionTest(Fixture):
         run_git(dot, "fetch", "-q", "origin")
         main = self.home / "dot-main"
         run_git(dot, "worktree", "add", "-q", str(main), "main")
+        return dot, main
+
+    def test_bare_repository_with_linked_main_checkout_is_never_touched(self) -> None:
+        dot, main = self.bare_with_linked_main()
         # 置き場所の Allowlist に入っていても、保護ブランチだけで守られる
         inside = self.home / "dot-worktrees/trunk"
         run_git(dot, "worktree", "add", "-q", "-b", "trunk", str(inside), "main")
@@ -121,6 +125,25 @@ class ProtectionTest(Fixture):
                 self.assertTrue(all("保護ブランチ" in o.message for o in report.values()), report)
         self.assert_kept(main, venvs[0])
         self.assert_kept(inside, venvs[1])
+
+    def test_containers_inside_a_protected_worktree_are_cleaned_but_not_the_worktree(self) -> None:
+        dot, main = self.bare_with_linked_main()
+        main_venv = self.venv(main)
+        child = main / ".claude/worktrees/child"
+        outside = main / "sub/other"  # 保護ブランチの worktree の中でも、置き場所の外なら触れない
+        side = self.home / "dot-side"  # 保護ブランチでない worktree の中は、置き場所と認めない
+        nested = side / ".claude/worktrees/nested"
+        for path in (child, outside, side, nested):
+            run_git(dot, "worktree", "add", "-q", "-b", path.name, str(path), "main")
+        report = self.gc(repo=main, later_days=400)
+        self.assertTrue(report["child"].changed, report)
+        self.assertFalse(child.exists())
+        self.assertEqual(run_git(dot, "branch", "--list", "child"), "")
+        self.assertIn("保護ブランチ", report["dot-main"].message)
+        self.assert_kept(main, main_venv, main / "a.txt")
+        for path in (outside, side, nested):
+            self.assertIn("置き場所の外", report[path.name].message)
+            self.assert_kept(path)
 
     def test_default_branch_of_origin_is_protected(self) -> None:
         run_git(self.repo, "push", "-q", "origin", "main:release")

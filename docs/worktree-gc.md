@@ -10,8 +10,11 @@
 | 毎週日曜 03:00 JST | `worktree-gc.timer` → `worktree-gc --scan-home` | `$HOME` 直下の全リポジトリ。最後に `uv cache prune` |
 | `codex-worktree`・`claude-worktree`・`agy-worktree` での作成時 | `worktree-gc --repo …`（リポジトリに `CLEANUP_SCRIPT` が無いとき） | そのリポジトリ |
 
-GitHub の画面でマージしたもの、`gh pr merge` が 0 以外で終わったもの（`--delete-branch` で、worktree が使っている
-ローカルブランチを消せなかったときなど）は、週次の実行が片付けます。
+`--delete-branch`（`-d`）を付けた `gh pr merge` は、worktree が使っているローカルブランチを消せないと、マージが済んでいても
+0 以外で終わります。このときも GitHub で `MERGED` と確かめられれば、直後に片付けます。終了コードは本物の `gh` のままです。
+
+GitHub の画面でマージしたもの、`--delete-branch` なしの `gh pr merge` が 0 以外で終わったもの、`MERGED` と確かめられなかった
+もの（`--auto` など）は、週次の実行が片付けます。
 
 ## 何を消すか
 
@@ -31,6 +34,7 @@ GitHub の画面でマージしたもの、`gh pr merge` が 0 以外で終わ�
    `/home/issei/dotfiles-main` は bare リポジトリ `/home/issei/dotfiles` の linked worktree で、消すと `$HOME` のリンクがすべて切れます。
 2. primary checkout。
 3. 一時 worktree の置き場所（`<repo>/.worktrees/`・`<repo>/.claude/worktrees/`・`<repo>/tmp/worktrees/`・`~/<名前>-worktrees/`）の外にあるもの。
+   `<repo>` は primary checkout と、保護ブランチの worktree（`dotfiles-main/.claude/worktrees/` など）です。
 4. 使用中のもの: `git worktree lock` 済み、起動 script の session lock、cwd・実行ファイル・引数のどれかがその worktree を指すプロセス。
 5. symlink の先。`uv cache prune` には `--force` を付けません。
 

@@ -91,6 +91,22 @@ done
 run GH_STATUS=4 -- pr merge 5 --squash
 [[ "$status" == 4 && "$gh_log" == 'pr merge 5 --squash' && -z "$gc_log" ]] && ok 'gh の失敗をそのまま返す' || ng "失敗: status=$status gh=[$gh_log]"
 
+# 4b. --delete-branch はマージ後にローカルブランチを消せず失敗することがある。MERGED のときだけ片付け、終了コードは変えない
+for flags in -sd --delete-branch; do
+  run GH_STATUS=1 STATE=MERGED -- pr merge 5 "$flags"
+  [[ "$status" == 1 && "$out" == REAL-OUT && "$gc_log" == "$merged_gc" ]] \
+    && ok "ブランチを消せなくても、マージ済みなら片付ける（$flags）" || ng "$flags MERGED: status=$status out=[$out] gc=[$gc_log]"
+  run GH_STATUS=1 STATE=OPEN -- pr merge 5 "$flags"
+  [[ "$status" == 1 && "$out" == REAL-OUT && -z "$gc_log" ]] \
+    && ok "マージされていなければ片付けない（$flags）" || ng "$flags OPEN: status=$status out=[$out] gc=[$gc_log]"
+done
+for vars in VIEW_STATUS=1 GC_STATUS=1 GC_STATUS=75 WORKTREE_GC_BIN="$fixture/none"; do
+  run GH_STATUS=3 "$vars" -- pr merge 5 -sd
+  [[ "$status" == 3 ]] && ok "片付けの結果で終了コードを変えない（${vars%%=*}）" || ng "-sd $vars: status=$status"
+done
+run GH_STATUS=1 -- pr merge 5 -bd  # d は -b の値
+[[ "$status" == 1 && "$gh_log" == 'pr merge 5 -bd' && -z "$gc_log" ]] && ok '-b の値の d を -d と取り違えない' || ng "-bd: gh=[$gh_log]"
+
 # 5. worktree-gc が失敗しても、無くても 0
 run GC_STATUS=1 -- pr merge 5
 [[ "$status" == 0 && -n "$gc_log" && -z "$systemd_log" ]] && ok 'worktree-gc の失敗でも 0' || ng "gc 失敗: status=$status systemd=[$systemd_log]"
